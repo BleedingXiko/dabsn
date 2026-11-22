@@ -725,102 +725,117 @@ std::vector<torch::Tensor> three_way_read_bwd(
   const float induct_gain = static_cast<float>(induct_gain_d);
   const float neg_inf = -std::numeric_limits<float>::infinity();
 
+  // One score per (query, entry) feeds all three reads (short and permanent
+  // share the allow mask; permanent adds the cocktail term), and the three
+  // softmax gradients combine into one score gradient before the key/query/
+  // value updates -- the forward's restructure applied to the backward. Each
+  // inactive read (not eligible, zero gain, empty row) contributes exactly
+  // nothing, as before.
   #pragma omp parallel for schedule(static) if (B > 1)
   for (int64_t bi = 0; bi < B; ++bi) {
-    std::vector<float> weights(N, 0.0f);
-    std::vector<float> go_dot_value(N, 0.0f);
+    std::vector<float> kd(N), sc(N), pc(N), cd(N), ws(N), wp(N), wi(N), dv(N), dn(N);
     for (int64_t ti = 0; ti < T; ++ti) {
       const float* qbt = qp + (bi * T + ti) * H;
       const float* cbt = cp + (bi * T + ti) * C;
       const float* go = gop + (bi * T + ti) * H;
       float* gqbt = gqp + (bi * T + ti) * H;
       float* gcbt = gcp + (bi * T + ti) * C;
+      const bool* am = allowp + (bi * T + ti) * N;
+      const bool* im = iallowp + (bi * T + ti) * N;
+      const bool elig = eligp[bi * T + ti];
+      const bool ielig = ieligp[bi * T + ti];
+      const bool use_s = elig && short_gain != 0.0f;
+      const bool use_p = elig && pad_gain != 0.0f;
+      const bool use_i = ielig && induct_gain != 0.0f;
+      if (!use_s && !use_p && !use_i) continue;
 
-      auto do_read_bwd = [&](bool perm, const float* values, float* gvalues,
-                             const bool* mask, bool eligible, float gain, float* ggain) {
-        if (!eligible || gain == 0.0f) return;
-        float max_score = neg_inf;
-        for (int64_t ni = 0; ni < N; ++ni) {
-          weights[ni] = 0.0f;
-          go_dot_value[ni] = 0.0f;
-          if (!mask[(bi * T + ti) * N + ni]) continue;
-          const float* kbv = kbp + (bi * N + ni) * H;
-          float kdot = 0.0f;
-          for (int64_t hi = 0; hi < H; ++hi) kdot += qbt[hi] * kbv[hi];
-          float score = kdot * scale + kbg[bi * N + ni] + adm[bi * N + ni];
-          if (perm) {
-            const float* cbv = cbp + (bi * N + ni) * C;
-            float cdot = 0.0f;
-            for (int64_t ci = 0; ci < C; ++ci) cdot += cbt[ci] * cbv[ci];
-            score += cdot * cocktail_gain;
-          }
-          max_score = std::max(max_score, score);
+      float ms = neg_inf, mp = neg_inf, mi = neg_inf;
+      for (int64_t ni = 0; ni < N; ++ni) {
+        const bool a = am[ni] && (use_s || use_p);
+        const bool in = im[ni] && use_i;
+        if (!a && !in) continue;
+        const float* kbv = kbp + (bi * N + ni) * H;
+        const float k = dot8(qbt, kbv, H);
+        const float s0 = k * scale + kbg[bi * N + ni] + adm[bi * N + ni];
+        kd[ni] = k;
+        sc[ni] = s0;
+        if (a) {
+          const float* cbv = cbp + (bi * N + ni) * C;
+          float c = 0.0f;
+          for (int64_t ci = 0; ci < C; ++ci) c += cbt[ci] * cbv[ci];
+          cd[ni] = c;
+          pc[ni] = s0 + c * cocktail_gain;
+          if (use_s) ms = std::max(ms, s0);
+          if (use_p) mp = std::max(mp, pc[ni]);
         }
-        if (max_score == neg_inf) return;
-
-        float denom = 0.0f;
-        for (int64_t ni = 0; ni < N; ++ni) {
-          if (!mask[(bi * T + ti) * N + ni]) continue;
-          const float* kbv = kbp + (bi * N + ni) * H;
-          float kdot = 0.0f;
-          for (int64_t hi = 0; hi < H; ++hi) kdot += qbt[hi] * kbv[hi];
-          float score = kdot * scale + kbg[bi * N + ni] + adm[bi * N + ni];
-          if (perm) {
-            const float* cbv = cbp + (bi * N + ni) * C;
-            float cdot = 0.0f;
-            for (int64_t ci = 0; ci < C; ++ci) cdot += cbt[ci] * cbv[ci];
-            score += cdot * cocktail_gain;
-          }
-          float e = std::exp(score - max_score);
-          weights[ni] = e;
-          denom += e;
+        if (in) mi = std::max(mi, s0);
+      }
+      const bool act_s = use_s && ms != neg_inf;
+      const bool act_p = use_p && mp != neg_inf;
+      const bool act_i = use_i && mi != neg_inf;
+      float zs = 0.0f, zp = 0.0f, zi = 0.0f;
+      for (int64_t ni = 0; ni < N; ++ni) {
+        ws[ni] = 0.0f; wp[ni] = 0.0f; wi[ni] = 0.0f;
+        if (am[ni]) {
+          if (act_s) { ws[ni] = std::exp(sc[ni] - ms); zs += ws[ni]; }
+          if (act_p) { wp[ni] = std::exp(pc[ni] - mp); zp += wp[ni]; }
         }
-        if (denom <= 0.0f) return;
-
-        float dot_go_read = 0.0f;
-        for (int64_t ni = 0; ni < N; ++ni) {
-          if (!mask[(bi * T + ti) * N + ni]) continue;
-          weights[ni] /= denom;
-          const float* val = values + (bi * N + ni) * H;
-          float d = 0.0f;
-          for (int64_t hi = 0; hi < H; ++hi) {
-            d += go[hi] * val[hi];
-            gvalues[(bi * N + ni) * H + hi] += gain * weights[ni] * go[hi];
-          }
-          go_dot_value[ni] = d;
-          dot_go_read += weights[ni] * d;
+        if (im[ni] && act_i) { wi[ni] = std::exp(sc[ni] - mi); zi += wi[ni]; }
+      }
+      const float is = (act_s && zs > 0.0f) ? 1.0f / zs : 0.0f;
+      const float ip = (act_p && zp > 0.0f) ? 1.0f / zp : 0.0f;
+      const float ii = (act_i && zi > 0.0f) ? 1.0f / zi : 0.0f;
+      float rs = 0.0f, rp = 0.0f, ri = 0.0f;
+      for (int64_t ni = 0; ni < N; ++ni) {
+        ws[ni] *= is; wp[ni] *= ip; wi[ni] *= ii;
+        dv[ni] = 0.0f; dn[ni] = 0.0f;
+        const float cv = short_gain * ws[ni] + pad_gain * wp[ni];
+        const float cn = induct_gain * wi[ni];
+        if (ws[ni] != 0.0f || wp[ni] != 0.0f) {
+          const float* val = wbp + (bi * N + ni) * H;
+          dv[ni] = dot8(go, val, H);
+          rs += ws[ni] * dv[ni];
+          rp += wp[ni] * dv[ni];
+          float* gv = gwbp + (bi * N + ni) * H;
+          for (int64_t hi = 0; hi < H; ++hi) gv[hi] += cv * go[hi];
         }
-        ggain[bi] += dot_go_read;
-
-        for (int64_t ni = 0; ni < N; ++ni) {
-          if (!mask[(bi * T + ti) * N + ni]) continue;
-          const float dz = gain * weights[ni] * (go_dot_value[ni] - dot_go_read);
-          const float* kbv = kbp + (bi * N + ni) * H;
-          float kdot = 0.0f;
-          for (int64_t hi = 0; hi < H; ++hi) {
-            kdot += qbt[hi] * kbv[hi];
-            gqbt[hi] += dz * scale * kbv[hi];
-            gkbp[(bi * N + ni) * H + hi] += dz * scale * qbt[hi];
-          }
-          gkbgp[bi * N + ni] += dz;
-          gadmp[bi * N + ni] += dz;
-          gscalep[bi] += dz * kdot;
-          if (perm) {
-            const float* cbv = cbp + (bi * N + ni) * C;
-            float cdot = 0.0f;
-            for (int64_t ci = 0; ci < C; ++ci) {
-              cdot += cbt[ci] * cbv[ci];
-              gcbt[ci] += dz * cocktail_gain * cbv[ci];
-              gcbp[(bi * N + ni) * C + ci] += dz * cocktail_gain * cbt[ci];
-            }
-            gcocktail_gainp[bi] += dz * cdot;
-          }
+        if (wi[ni] != 0.0f) {
+          const float* val = wnp + (bi * N + ni) * H;
+          dn[ni] = dot8(go, val, H);
+          ri += wi[ni] * dn[ni];
+          float* gv = gwnp + (bi * N + ni) * H;
+          for (int64_t hi = 0; hi < H; ++hi) gv[hi] += cn * go[hi];
         }
-      };
-
-      do_read_bwd(false, wbp, gwbp, allowp, eligp[bi * T + ti], short_gain, gshortp);
-      do_read_bwd(true, wbp, gwbp, allowp, eligp[bi * T + ti], pad_gain, gpadp);
-      do_read_bwd(false, wnp, gwnp, iallowp, ieligp[bi * T + ti], induct_gain, ginductp);
+      }
+      if (act_s && zs > 0.0f) gshortp[bi] += rs;
+      if (act_p && zp > 0.0f) gpadp[bi] += rp;
+      if (act_i && zi > 0.0f) ginductp[bi] += ri;
+      for (int64_t ni = 0; ni < N; ++ni) {
+        const float dzs = short_gain * ws[ni] * (dv[ni] - rs);
+        const float dzp = pad_gain * wp[ni] * (dv[ni] - rp);
+        const float dzi = induct_gain * wi[ni] * (dn[ni] - ri);
+        if (ws[ni] == 0.0f && wp[ni] == 0.0f && wi[ni] == 0.0f) continue;
+        const float dz = dzs + dzp + dzi;
+        const float* kbv = kbp + (bi * N + ni) * H;
+        float* gk = gkbp + (bi * N + ni) * H;
+        const float a = dz * scale;
+        for (int64_t hi = 0; hi < H; ++hi) {
+          gqbt[hi] += a * kbv[hi];
+          gk[hi] += a * qbt[hi];
+        }
+        gkbgp[bi * N + ni] += dz;
+        gadmp[bi * N + ni] += dz;
+        gscalep[bi] += dz * kd[ni];
+        if (wp[ni] != 0.0f) {
+          const float* cbv = cbp + (bi * N + ni) * C;
+          const float b = dzp * cocktail_gain;
+          for (int64_t ci = 0; ci < C; ++ci) {
+            gcbt[ci] += b * cbv[ci];
+            gcbp[(bi * N + ni) * C + ci] += b * cbt[ci];
+          }
+          gcocktail_gainp[bi] += dzp * cd[ni];
+        }
+      }
     }
   }
 
@@ -839,14 +854,16 @@ std::vector<torch::Tensor> three_way_read_bwd(
 // PRE-update carried states (bpre, epre, cpre) needed to recompute each step in
 // backward. Returns {U, novel, p, ay, write, energy(=epre), saturation(=cpost),
 //                     bpre, cpre}.
-std::vector<torch::Tensor> dabsn_core_scan_fwd_train(
+// ``GA_t``: the caller's (H, 2H) transpose of ``GA_w`` (reused across calls
+// by inference), or an empty tensor to transpose here.
+std::vector<torch::Tensor> dabsn_core_scan_fwd_train_t(
     torch::Tensor Wx, torch::Tensor Wgx, torch::Tensor GA_w,
     torch::Tensor beta, torch::Tensor log_kappa, torch::Tensor logit_recover,
     torch::Tensor k_s, torch::Tensor k_y, torch::Tensor k_b, torch::Tensor k_n, torch::Tensor k_bias,
     torch::Tensor r_s, torch::Tensor r_y, torch::Tensor r_b, torch::Tensor r_n, torch::Tensor r_bias,
     torch::Tensor logit_c_decay, torch::Tensor k_c, torch::Tensor r_c,
     torch::Tensor initial_b, torch::Tensor initial_e, torch::Tensor initial_c,
-    double gate_alpha_d, double lam_d, double c_suppress_d) {
+    double gate_alpha_d, double lam_d, double c_suppress_d, torch::Tensor GA_t) {
 
   Wx = Wx.contiguous(); Wgx = Wgx.contiguous(); GA_w = GA_w.contiguous();
   initial_b = initial_b.contiguous(); initial_e = initial_e.contiguous(); initial_c = initial_c.contiguous();
@@ -862,6 +879,13 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train(
   torch::Tensor bpre  = torch::empty({B, T, H}, opts);   // b entering step t
   torch::Tensor cpre  = torch::empty({B, T, H}, opts);   // c entering step t
   torch::Tensor gatepre = torch::empty({B, T, H}, opts); // gate preactivation
+  // Transcendental values the reverse scan needs, saved instead of recomputed
+  // (the same values; the backward then evaluates no tanh/exp).
+  torch::Tensor tbt = torch::empty({B, T, H}, opts);   // tanh(b)
+  torch::Tensor tkt = torch::empty({B, T, H}, opts);   // tanh(k_sig)
+  torch::Tensor ekt = torch::empty({B, T, H}, opts);   // exp(tanh(k_sig)/2)
+  torch::Tensor trt = torch::empty({B, T, H}, opts);   // tanh(r_sig)
+  torch::Tensor ert = torch::empty({B, T, H}, opts);   // exp(tanh(r_sig)/2)
   torch::Tensor bfinal = torch::empty({B, H}, opts);
   torch::Tensor efinal = torch::empty({B, H}, opts);
   torch::Tensor cfinal = torch::empty({B, H}, opts);
@@ -869,7 +893,9 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train(
   const float* Wxp  = Wx.data_ptr<float>();
   const float* Wgxp = Wgx.data_ptr<float>();
   const float* GA   = GA_w.data_ptr<float>();
-  torch::Tensor GAT_tensor = GA_w.transpose(0, 1).contiguous();
+  torch::Tensor GAT_tensor = (GA_t.defined() && GA_t.dim() == 2 && GA_t.size(0) == GA_w.size(1)
+                              && GA_t.size(1) == GA_w.size(0))
+      ? GA_t.contiguous() : GA_w.transpose(0, 1).contiguous();
   const float* GAT = GAT_tensor.data_ptr<float>();   // (H, 2H) for recurrent_matvec
   const float* betap = beta.data_ptr<float>();
   const float* logk  = log_kappa.data_ptr<float>();
@@ -891,6 +917,9 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train(
   float* Wp = wout.data_ptr<float>(); float* Ep = eout.data_ptr<float>();
   float* Cp = cout.data_ptr<float>(); float* Bpre = bpre.data_ptr<float>();
   float* Cpre = cpre.data_ptr<float>(); float* Gatepre = gatepre.data_ptr<float>();
+  float* TBp = tbt.data_ptr<float>(); float* TKp = tkt.data_ptr<float>();
+  float* EKp = ekt.data_ptr<float>(); float* TRp = trt.data_ptr<float>();
+  float* ERp = ert.data_ptr<float>();
   float* Bfinal = bfinal.data_ptr<float>();
   float* Efinal = efinal.data_ptr<float>();
   float* Cfinal = cfinal.data_ptr<float>();
@@ -932,8 +961,17 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train(
       torch::Tensor r_sig = r_s * s + r_y * y + r_b * tb + r_n * energy_nov + r_bias;
       k_sig = k_sig + k_c * c;
       r_sig = r_sig + r_c * c;
-      torch::Tensor k_t = kappa * torch::exp(0.5 * torch::tanh(k_sig));
-      torch::Tensor r_t = torch::clamp(recover * torch::exp(0.5 * torch::tanh(r_sig)), 0.0, 1.0);
+      torch::Tensor tk = torch::tanh(k_sig);
+      torch::Tensor ek = torch::exp(0.5 * tk);
+      torch::Tensor tr = torch::tanh(r_sig);
+      torch::Tensor er = torch::exp(0.5 * tr);
+      torch::Tensor k_t = kappa * ek;
+      torch::Tensor r_t = torch::clamp(recover * er, 0.0, 1.0);
+      tbt.select(1, t).copy_(tb);
+      tkt.select(1, t).copy_(tk);
+      ekt.select(1, t).copy_(ek);
+      trt.select(1, t).copy_(tr);
+      ert.select(1, t).copy_(er);
       torch::Tensor p = s * e;
       torch::Tensor write = p * ay;
       torch::Tensor bn = (1.0 - gate_alpha_t) * b + beta + lam_t * write;
@@ -950,7 +988,16 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train(
       b = bn;
       e = en;
     }
-    return {U, novel, pout, ayout, wout, eout, cout, bpre, cpre, b, e, c, gatepre};
+    return {U, novel, pout, ayout, wout, eout, cout, bpre, cpre, b, e, c, gatepre,
+            tbt, tkt, ekt, trt, ert};
+  }
+
+  // Time-invariant per-unit parameter transforms, once (bitwise the same).
+  std::vector<float> c_decay_v(H), kappa_v(H), recover_v(H);
+  for (int64_t i = 0; i < H; ++i) {
+    c_decay_v[i] = sigmoidf(lcd[i]);
+    kappa_v[i] = softplusf(logk[i]);
+    recover_v[i] = sigmoidf(logr[i]);
   }
 
   #pragma omp parallel for schedule(static) if (B > 1)
@@ -976,7 +1023,7 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train(
         Gatepre[off + i] = gate_pre;
         float s = hardsigmoidf(gate_pre);
         float novelty = std::tanh(std::fabs(ay[i] - b0));
-        float c_decay = sigmoidf(lcd[i]);
+        float c_decay = c_decay_v[i];
         float stress = novelty * (1.0f - e0);
         float cpost = c_decay * c0 + (1.0f - c_decay) * stress;
         float novelty_eff = novelty * (1.0f - c_suppress * cpost);
@@ -985,9 +1032,14 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train(
         float k_sig = ks[i] * s + ky[i] * y[i] + kb[i] * tb + kn[i] * energy_nov + kbias[i];
         float r_sig = rs[i] * s + ry[i] * y[i] + rb[i] * tb + rn[i] * energy_nov + rbias[i];
         k_sig += kcp[i] * cpost; r_sig += rcp[i] * cpost;
-        float kappa = softplusf(logk[i]), recover = sigmoidf(logr[i]);
-        float k_t = kappa * std::exp(0.5f * std::tanh(k_sig));
-        float r_t = std::min(std::max(recover * std::exp(0.5f * std::tanh(r_sig)), 0.0f), 1.0f);
+        float kappa = kappa_v[i], recover = recover_v[i];
+        const float tk = std::tanh(k_sig);
+        const float ek = std::exp(0.5f * tk);
+        const float tr = std::tanh(r_sig);
+        const float er = std::exp(0.5f * tr);
+        float k_t = kappa * ek;
+        float r_t = std::min(std::max(recover * er, 0.0f), 1.0f);
+        TBp[off + i] = tb; TKp[off + i] = tk; EKp[off + i] = ek; TRp[off + i] = tr; ERp[off + i] = er;
         float p = s * e0;
         float write = p * ay[i];
         float bn = (1.0f - gate_alpha) * b0 + betap[i] + lam * (p * ay[i]);
@@ -1004,7 +1056,8 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train(
       Cfinal[bi * H + i] = c[i];
     }
   }
-  return {U, novel, pout, ayout, wout, eout, cout, bpre, cpre, bfinal, efinal, cfinal, gatepre};
+  return {U, novel, pout, ayout, wout, eout, cout, bpre, cpre, bfinal, efinal, cfinal, gatepre,
+          tbt, tkt, ekt, trt, ert};
 }
 
 // Backward: reverse-time scan. Grad inputs are for the 7 forward outputs
@@ -1017,6 +1070,9 @@ std::vector<torch::Tensor> dabsn_core_scan_bwd(
     torch::Tensor gWrite, torch::Tensor gEnergy, torch::Tensor gCort,
     torch::Tensor gFinalB, torch::Tensor gFinalE, torch::Tensor gFinalC,
     torch::Tensor bpre, torch::Tensor epre, torch::Tensor cpre,
+    torch::Tensor Utape, torch::Tensor AYtape, torch::Tensor GATEtape,
+    torch::Tensor NOVtape, torch::Tensor CPOSTtape, torch::Tensor TBtape, torch::Tensor TKtape,
+    torch::Tensor EKtape, torch::Tensor TRtape, torch::Tensor ERtape,
     torch::Tensor Wx, torch::Tensor Wgx, torch::Tensor GA_w,
     torch::Tensor beta, torch::Tensor log_kappa, torch::Tensor logit_recover,
     torch::Tensor k_s, torch::Tensor k_y, torch::Tensor k_b, torch::Tensor k_n, torch::Tensor k_bias,
@@ -1030,13 +1086,28 @@ std::vector<torch::Tensor> dabsn_core_scan_bwd(
   gFinalB = gFinalB.contiguous(); gFinalE = gFinalE.contiguous(); gFinalC = gFinalC.contiguous();
   Wx = Wx.contiguous(); Wgx = Wgx.contiguous(); GA_w = GA_w.contiguous();
   bpre = bpre.contiguous(); epre = epre.contiguous(); cpre = cpre.contiguous();
+  Utape = Utape.contiguous(); AYtape = AYtape.contiguous(); GATEtape = GATEtape.contiguous();
+  const float* Utp = Utape.data_ptr<float>();
+  const float* AYp = AYtape.data_ptr<float>();
+  const float* GTp = GATEtape.data_ptr<float>();
+  NOVtape = NOVtape.contiguous(); CPOSTtape = CPOSTtape.contiguous();
+  TBtape = TBtape.contiguous(); TKtape = TKtape.contiguous(); EKtape = EKtape.contiguous();
+  TRtape = TRtape.contiguous(); ERtape = ERtape.contiguous();
+  const float* NVp = NOVtape.data_ptr<float>(); const float* CPp = CPOSTtape.data_ptr<float>();
+  const float* TBp = TBtape.data_ptr<float>(); const float* TKp = TKtape.data_ptr<float>();
+  const float* EKp = EKtape.data_ptr<float>(); const float* TRp = TRtape.data_ptr<float>();
+  const float* ERp = ERtape.data_ptr<float>();
 
   const int64_t B = Wx.size(0), T = Wx.size(1), H = Wx.size(2);
   auto opts = Wx.options().dtype(torch::kFloat32);
 
   torch::Tensor dWx  = torch::zeros({B, T, H}, opts);
   torch::Tensor dWgx = torch::zeros({B, T, H}, opts);
-  torch::Tensor dGA_b = torch::zeros({B, 2 * H, H}, opts);   // per-batch, reduced at end
+  // dGA = sum_t [dug_t; day_t] (x) y_t is formed after the scan as ONE GEMM over
+  // these tapes: per-step rank-1 updates of the 2H x H gradient were the
+  // backward's dominant cost (a full read-modify-write of dGA every step).
+  torch::Tensor GUA = torch::empty({B, T, 2 * H}, opts);
+  torch::Tensor YT = torch::empty({B, T, H}, opts);
   torch::Tensor dpar_b = torch::zeros({B, 17, H}, opts);     // per-batch param-vector grads
   torch::Tensor dscal_b = torch::zeros({B, 3}, opts);        // alpha, lam, c_suppress
   torch::Tensor dInitialB = torch::empty({B, H}, opts);
@@ -1069,13 +1140,24 @@ std::vector<torch::Tensor> dabsn_core_scan_bwd(
   const float* gFCp = gFinalC.data_ptr<float>();
 
   float* dWxp = dWx.data_ptr<float>(); float* dWgxp = dWgx.data_ptr<float>();
-  float* dGAp = dGA_b.data_ptr<float>(); float* dparp = dpar_b.data_ptr<float>();
+  float* GUAp = GUA.data_ptr<float>(); float* YTp = YT.data_ptr<float>();
+  float* dparp = dpar_b.data_ptr<float>();
   float* dscp = dscal_b.data_ptr<float>();
   float* dIBp = dInitialB.data_ptr<float>();
   float* dIEp = dInitialE.data_ptr<float>();
   float* dICp = dInitialC.data_ptr<float>();
   // dpar rows: 0 beta,1 log_kappa,2 logit_recover,3 k_s,4 k_y,5 k_b,6 k_n,7 k_bias,
   //            8 r_s,9 r_y,10 r_b,11 r_n,12 r_bias,13 logit_c_decay,14 k_c,15 r_c, (16 unused)
+
+  // Per-unit parameter transforms are time-invariant: computed once here, not
+  // per (lane, step) -- the same functions of the same inputs (bitwise equal).
+  std::vector<float> c_decay_v(H), kappa_v(H), kappa_p_v(H), recover_v(H);
+  for (int64_t i = 0; i < H; ++i) {
+    c_decay_v[i] = sigmoidf(lcd[i]);
+    kappa_v[i] = softplusf(logk[i]);
+    kappa_p_v[i] = sigmoidf(logk[i]);
+    recover_v[i] = sigmoidf(logr[i]);
+  }
 
   #pragma omp parallel for schedule(static) if (B > 1)
   for (int64_t bi = 0; bi < B; ++bi) {
@@ -1086,37 +1168,40 @@ std::vector<torch::Tensor> dabsn_core_scan_bwd(
       gc[i] = gFCp[bi * H + i];
     }
     std::vector<float> y(H), ug(H), ay(H), gugv(H), gayv(H), gyv(H);
-    float* dGA = dGAp + bi * 2 * H * H;
     float* dpar = dparp + bi * 17 * H;
     for (int64_t t = T - 1; t >= 0; --t) {
       const float* wx  = Wxp  + (bi * T + t) * H;
       const float* wgx = Wgxp + (bi * T + t) * H;
       int64_t off = (bi * T + t) * H;
-      // recompute y, ug, ay for this step
-      for (int64_t i = 0; i < H; ++i) y[i] = std::tanh(wx[i] + Bpre[off + i]);
-      recurrent_matvec(GAT, y.data(), ug.data(), ay.data(), H);
+      // y, ay and the gate pre-activation are the forward's saved tapes
+      // (identical values; no tanh or recurrent matvec recompute).
+      const float* ut = Utp + (bi * T + t) * 2 * H;
+      const float* gt = GTp + off;
+      for (int64_t i = 0; i < H; ++i) {
+        y[i] = ut[i];
+        ay[i] = AYp[off + i];
+      }
       for (int64_t i = 0; i < H; ++i) {
         float b0 = Bpre[off + i], e0 = Epre[off + i], c0 = Cpre[off + i];
         // ---- recompute forward locals ----
-        float xs = wgx[i] + ug[i];
+        float xs = gt[i];
         float s = hardsigmoidf(xs);
         float hsp = (xs > -3.0f && xs < 3.0f) ? (1.0f / 6.0f) : 0.0f;
         float dnv = ay[i] - b0; float adn = std::fabs(dnv);
         float sgn = (dnv > 0.0f) ? 1.0f : ((dnv < 0.0f) ? -1.0f : 0.0f);
-        float novelty = std::tanh(adn);
-        float c_decay = sigmoidf(lcd[i]);
+        (void)adn;
+        // The forward's own values (saved tapes): no tanh/exp in the reverse.
+        float novelty = NVp[off + i];
+        float c_decay = c_decay_v[i];
         float stress = novelty * (1.0f - e0);
-        float cpost = c_decay * c0 + (1.0f - c_decay) * stress;
+        float cpost = CPp[off + i];
         float novelty_eff = novelty * (1.0f - c_suppress * cpost);
         float energy_nov = novelty_eff;
-        float tb = std::tanh(b0);
-        float k_sig = ks[i]*s + ky[i]*y[i] + kb[i]*tb + kn[i]*energy_nov + kbias[i];
-        float r_sig = rs[i]*s + ry[i]*y[i] + rb[i]*tb + rn[i]*energy_nov + rbias[i];
-        k_sig += kcp[i]*cpost; r_sig += rcp[i]*cpost;
-        float kappa = softplusf(logk[i]); float kappa_p = sigmoidf(logk[i]);
-        float recover = sigmoidf(logr[i]);
-        float tk = std::tanh(k_sig); float ek = std::exp(0.5f * tk); float k_t = kappa * ek;
-        float tr = std::tanh(r_sig); float er = std::exp(0.5f * tr); float r_pre = recover * er;
+        float tb = TBp[off + i];
+        float kappa = kappa_v[i]; float kappa_p = kappa_p_v[i];
+        float recover = recover_v[i];
+        float tk = TKp[off + i]; float ek = EKp[off + i]; float k_t = kappa * ek;
+        float tr = TRp[off + i]; float er = ERp[off + i]; float r_pre = recover * er;
         float r_t = std::min(std::max(r_pre, 0.0f), 1.0f);
         float rclamp = (r_pre > 0.0f && r_pre < 1.0f) ? 1.0f : 0.0f;
         float p = s * e0;
@@ -1203,15 +1288,18 @@ std::vector<torch::Tensor> dabsn_core_scan_bwd(
         ge[i] = ge0;          // e carry for previous step (en path already none; this is e0)
         gc[i] = gc0;          // c carry for previous step
       }
-      // matvec backward: gy += Ug^T @ gug + A^T @ gay ; dGA += outer(gug,y)/outer(gay,y)
+      // matvec backward: gy += Ug^T @ gug + A^T @ gay (dGA after the scan).
+      float* gua = GUAp + (bi * T + t) * 2 * H;
+      float* yt = YTp + (bi * T + t) * H;
       for (int64_t i = 0; i < H; ++i) {
         float gu_i = gugv[i], ga_i = gayv[i];
-        float* dGu = dGA + i * H;
-        float* dGa = dGA + (H + i) * H;
+        gua[i] = gu_i;
+        gua[H + i] = ga_i;
+        yt[i] = y[i];
+        const float* gu_row = GA + i * H;
+        const float* ga_row = GA + (H + i) * H;
         for (int64_t j = 0; j < H; ++j) {
-          dGu[j] += gu_i * y[j];
-          dGa[j] += ga_i * y[j];
-          gyv[j] += GA[i*H + j] * gu_i + GA[(H+i)*H + j] * ga_i;
+          gyv[j] += gu_row[j] * gu_i + ga_row[j] * ga_i;
         }
       }
       // y = tanh(wx + b0): finish dWx and add y-path to b0 carry
@@ -1228,7 +1316,7 @@ std::vector<torch::Tensor> dabsn_core_scan_bwd(
     }
   }
 
-  torch::Tensor dGA_w = dGA_b.sum(0);
+  torch::Tensor dGA_w = GUA.reshape({B * T, 2 * H}).t().mm(YT.reshape({B * T, H}));
   torch::Tensor dpar = dpar_b.sum(0);     // (17, H)
   torch::Tensor dscal = dscal_b.sum(0);   // (3,)
   return {dWx, dWgx, dGA_w,
@@ -1706,6 +1794,214 @@ torch::Tensor local_field_gather_bwd_cpu(
   return grad_inputs;
 }
 
+
+
+// ---------------------------------------------------------------------------
+// LONG memory scan, CPU inference (FP32): the expectation, prediction-error,
+// retention and long recurrences of kernels/long.py fused_long_scan_from_state
+// in one pass, elementwise in the same operation order (``-ffp-contract=off``).
+// Returns (long [B,T,H], long_final, expected_final, retention_final).
+std::vector<torch::Tensor> dabsn_long_scan_infer_cpu(
+    torch::Tensor write, torch::Tensor plasticity,
+    torch::Tensor l0, torch::Tensor e0, torch::Tensor r0,
+    double retain_d, double eretain_d, double rdecay_d, double rstrength_d) {
+  write = write.contiguous(); plasticity = plasticity.contiguous();
+  l0 = l0.contiguous(); e0 = e0.contiguous(); r0 = r0.contiguous();
+  const int64_t B = write.size(0), T = write.size(1), H = write.size(2);
+  const float retain = (float)retain_d, er = (float)eretain_d, rd = (float)rdecay_d,
+              rs = (float)rstrength_d;
+  const float one_er = 1.0f - er, one_rd = 1.0f - rd, one_retain = 1.0f - retain;
+  torch::Tensor out = torch::empty({B, T, H}, write.options());
+  torch::Tensor lf = torch::empty({B, H}, write.options());
+  torch::Tensor ef = torch::empty({B, H}, write.options());
+  torch::Tensor rf = torch::empty({B, H}, write.options());
+  const float* W = write.data_ptr<float>(); const float* Pp = plasticity.data_ptr<float>();
+  const float* L0 = l0.data_ptr<float>(); const float* E0 = e0.data_ptr<float>();
+  const float* R0 = r0.data_ptr<float>();
+  float* O = out.data_ptr<float>(); float* LF = lf.data_ptr<float>();
+  float* EF = ef.data_ptr<float>(); float* RF = rf.data_ptr<float>();
+  for (int64_t b = 0; b < B; ++b) {
+    for (int64_t h = 0; h < H; ++h) {
+      float L = L0[b * H + h], E = E0[b * H + h], R = R0[b * H + h];
+      for (int64_t t = 0; t < T; ++t) {
+        const int64_t i = (b * T + t) * H + h;
+        const float w = W[i];
+        const float e_prev = E;
+        E = er * E + one_er * w;
+        const float pe = std::tanh(std::fabs(w - e_prev));
+        const float ps = Pp[i] * pe;
+        R = rd * R + one_rd * (1.0f - pe);
+        const float eff = retain + one_retain * rs * R;
+        const float upd = (1.0f - eff) * (ps * w);
+        L = eff * L + upd;
+        O[i] = L;
+      }
+      LF[b * H + h] = L; EF[b * H + h] = E; RF[b * H + h] = R;
+    }
+  }
+  return {out, lf, ef, rf};
+}
+
+// ---------------------------------------------------------------------------
+// CPU decode read (inference, FP32): the whole query-bank read for few query
+// rows in one call -- per-entry key bias and admission from the stored tag
+// means, bank cocktail, causal prefix-max admission, admitted-first stable
+// order (with the empty-admission rule of the Python path: the first entry of
+// the order stays valid), then for each query row the three masked softmaxes
+// over raw rows / row norms and one coefficient-weighted sum of bank rows.
+// Same equations and accumulation order as read.py ``forward_query_bank`` +
+// ``_bank_read_by_rows``; only reduction order inside dot products differs.
+// Returns (retrieved [B,Q,H], counts [B] int64 clamped >= 1, n_max [1] int64).
+std::vector<torch::Tensor> dabsn_bank_read_decode_cpu(
+    torch::Tensor expr,          // [B,Q,H] raw expression rows
+    torch::Tensor q_tags,        // [B,Q,4] energy, saturation, novelty, plasticity means
+    torch::Tensor bank_write,    // [B,N,H]
+    torch::Tensor bank_tags,     // [B,N,4] energy, saturation, novelty, plasticity means
+    torch::Tensor bank_valid,    // [B,N] bool
+    torch::Tensor bank_pos,      // [B,N] int64
+    torch::Tensor query_start,   // [B] int64
+    double scale_d, double p_gain_d, double nov_gain_d, double null_bias_d,
+    double adm_p_d, double adm_nov_d, double adm_sat_d, double adm_energy_d, double adm_bias_d,
+    double window_d, double sg_d, double pg_d, double ig_d, double cg_d) {
+  expr = expr.contiguous(); q_tags = q_tags.contiguous(); bank_write = bank_write.contiguous();
+  bank_tags = bank_tags.contiguous(); bank_valid = bank_valid.contiguous();
+  bank_pos = bank_pos.contiguous(); query_start = query_start.contiguous();
+  const int64_t B = expr.size(0), Q = expr.size(1), H = expr.size(2), N = bank_write.size(1);
+  const float scale = (float)scale_d, p_gain = (float)p_gain_d, nov_gain = (float)nov_gain_d,
+              null_bias = (float)null_bias_d, adm_p = (float)adm_p_d, adm_nov = (float)adm_nov_d,
+              adm_sat = (float)adm_sat_d, adm_energy = (float)adm_energy_d,
+              adm_bias = (float)adm_bias_d, window = (float)window_d, sg = (float)sg_d,
+              pg = (float)pg_d, ig = (float)ig_d, cg = (float)cg_d;
+  const float hidden = (float)H;
+  const float* X = expr.data_ptr<float>();
+  const float* QT = q_tags.data_ptr<float>();
+  const float* W = bank_write.data_ptr<float>();
+  const float* BT = bank_tags.data_ptr<float>();
+  const bool* V = bank_valid.data_ptr<bool>();
+  const int64_t* P = bank_pos.data_ptr<int64_t>();
+  const int64_t* QS = query_start.data_ptr<int64_t>();
+  torch::Tensor out = torch::zeros({B, Q, H}, expr.options());
+  torch::Tensor counts_t = torch::empty({B}, bank_pos.options());
+  float* O = out.data_ptr<float>();
+  int64_t* C = counts_t.data_ptr<int64_t>();
+
+  // Per entry: kba = key_bias + admission, cocktail, admitted flag; order.
+  std::vector<float> kba(B * N), adm(B * N), ck(B * N * 4), winv(B * N);
+  std::vector<int64_t> order(B * N);
+  int64_t n_max = 1;
+  for (int64_t b = 0; b < B; ++b) {
+    float run_max = -std::numeric_limits<float>::infinity();
+    std::vector<char> member(N);
+    int64_t count = 0;
+    for (int64_t n = 0; n < N; ++n) {
+      const float* t = BT + (b * N + n) * 4;  // energy, saturation, novelty, plasticity
+      const float logp = std::log1p(t[3] * hidden);
+      const float key_bias = p_gain * logp + nov_gain * t[2] + null_bias;
+      const float a = adm_p * logp + adm_nov * t[2] + adm_sat * t[1] + adm_energy * t[0] + adm_bias;
+      adm[b * N + n] = a;
+      kba[b * N + n] = key_bias + a;
+      const float cn = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2] + t[3] * t[3]);
+      const float cd = std::max(cn, 1.0e-12f);
+      for (int k = 0; k < 4; ++k) ck[(b * N + n) * 4 + k] = t[k] / cd;
+      const bool valid = V[b * N + n];
+      if (valid) run_max = std::max(run_max, a);
+      const float floor_v = run_max - window;
+      member[n] = (valid && a >= floor_v) ? 1 : 0;
+      count += member[n];
+      const float* w = W + (b * N + n) * H;
+      float sq = 0.0f;
+      for (int64_t h = 0; h < H; ++h) sq += w[h] * w[h];
+      winv[b * N + n] = 1.0f / std::max(std::sqrt(sq), 1.0e-12f);
+    }
+    int64_t k = 0;
+    for (int64_t n = 0; n < N; ++n) if (member[n]) order[b * N + k++] = n;
+    for (int64_t n = 0; n < N; ++n) if (!member[n]) order[b * N + k++] = n;
+    C[b] = std::max<int64_t>(count, 1);
+    n_max = std::max(n_max, count);
+  }
+
+  std::vector<float> qn(H), qc(4), sshort, sperm, coef(N);
+  sshort.resize(n_max); sperm.resize(n_max);
+  std::vector<char> allow(n_max), induct(n_max);
+  for (int64_t b = 0; b < B; ++b) {
+    const int64_t cnt = C[b];
+    for (int64_t r = 0; r < Q; ++r) {
+      const float* x = X + (b * Q + r) * H;
+      float sq = 0.0f;
+      for (int64_t h = 0; h < H; ++h) sq += x[h] * x[h];
+      const float xd = std::max(std::sqrt(sq), 1.0e-12f);
+      for (int64_t h = 0; h < H; ++h) qn[h] = x[h] / xd;
+      const float* qt = QT + (b * Q + r) * 4;
+      const float qcn = std::max(std::sqrt(qt[0] * qt[0] + qt[1] * qt[1] + qt[2] * qt[2] + qt[3] * qt[3]), 1.0e-12f);
+      for (int k = 0; k < 4; ++k) qc[k] = qt[k] / qcn;
+      bool any_allow = false, any_induct = false;
+      float max_s = -std::numeric_limits<float>::infinity(), max_p = max_s, max_i = max_s;
+      for (int64_t j = 0; j < n_max; ++j) {
+        const int64_t n = order[b * N + j];
+        const bool valid = j < cnt;
+        const int64_t rel = P[b * N + n] - QS[b];
+        allow[j] = valid && rel <= r;
+        induct[j] = valid && rel < r;
+        const float* w = W + (b * N + n) * H;
+        float d = 0.0f;
+        for (int64_t h = 0; h < H; ++h) d += qn[h] * w[h];
+        const float raw = d * winv[b * N + n];
+        const float s = raw * scale + kba[b * N + n];
+        const float* c = ck.data() + (b * N + n) * 4;
+        const float cc = qc[0] * c[0] + qc[1] * c[1] + qc[2] * c[2] + qc[3] * c[3];
+        const float p = s + cc * cg;
+        sshort[j] = s; sperm[j] = p;
+        if (allow[j]) { any_allow = true; max_s = std::max(max_s, s); max_p = std::max(max_p, p); }
+        if (induct[j]) { any_induct = true; max_i = std::max(max_i, s); }
+      }
+      float zs = 0.0f, zp = 0.0f, zi = 0.0f;
+      for (int64_t j = 0; j < n_max; ++j) {
+        if (allow[j]) { zs += std::exp(sshort[j] - max_s); zp += std::exp(sperm[j] - max_p); }
+        if (induct[j]) zi += std::exp(sshort[j] - max_i);
+      }
+      std::fill(coef.begin(), coef.end(), 0.0f);
+      for (int64_t j = 0; j < n_max; ++j) {
+        const int64_t n = order[b * N + j];
+        float ws = 0.0f, wp = 0.0f;
+        if (any_allow && allow[j]) {
+          ws = std::exp(sshort[j] - max_s) / zs;
+          wp = std::exp(sperm[j] - max_p) / zp;
+        }
+        coef[n] += sg * ws + pg * wp;
+      }
+      for (int64_t j = 0; j < n_max; ++j) {
+        const int64_t n = order[b * N + j];
+        const int64_t f = std::min<int64_t>(n + 1, N - 1);
+        float wi = 0.0f;
+        if (any_induct && induct[j]) wi = std::exp(sshort[j] - max_i) / zi;
+        coef[f] += ig * wi;
+      }
+      float* o = O + (b * Q + r) * H;
+      for (int64_t n = 0; n < N; ++n) {
+        const float cf = coef[n];
+        const float* w = W + (b * N + n) * H;
+        for (int64_t h = 0; h < H; ++h) o[h] += cf * w[h];
+      }
+    }
+  }
+  torch::Tensor nmax_t = torch::full({1}, std::max<int64_t>(n_max, 1), bank_pos.options());
+  return {out, counts_t, nmax_t};
+}
+
+std::vector<torch::Tensor> dabsn_core_scan_fwd_train(
+    torch::Tensor Wx, torch::Tensor Wgx, torch::Tensor GA_w,
+    torch::Tensor beta, torch::Tensor log_kappa, torch::Tensor logit_recover,
+    torch::Tensor k_s, torch::Tensor k_y, torch::Tensor k_b, torch::Tensor k_n, torch::Tensor k_bias,
+    torch::Tensor r_s, torch::Tensor r_y, torch::Tensor r_b, torch::Tensor r_n, torch::Tensor r_bias,
+    torch::Tensor logit_c_decay, torch::Tensor k_c, torch::Tensor r_c,
+    torch::Tensor initial_b, torch::Tensor initial_e, torch::Tensor initial_c,
+    double gate_alpha_d, double lam_d, double c_suppress_d) {
+  return dabsn_core_scan_fwd_train_t(
+      Wx, Wgx, GA_w, beta, log_kappa, logit_recover, k_s, k_y, k_b, k_n, k_bias,
+      r_s, r_y, r_b, r_n, r_bias, logit_c_decay, k_c, r_c, initial_b, initial_e, initial_c,
+      gate_alpha_d, lam_d, c_suppress_d, torch::Tensor());
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dabsn_core_scan_cpu", &dabsn_core_scan_cpu,
         "Fused DABSN core scan (CPU/OpenMP, fp32 forward)");
@@ -1717,6 +2013,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Fused diagonal linear recurrence (CPU/OpenMP, fp32 forward)");
   m.def("linrec_backward_cpu", &linrec_backward_cpu,
         "Fused diagonal linear recurrence backward (CPU/OpenMP, fp32)");
+  m.def("dabsn_long_scan_infer_cpu", &dabsn_long_scan_infer_cpu,
+        "LONG memory scan, CPU FP32 inference");
+  m.def("dabsn_bank_read_decode_cpu", &dabsn_bank_read_decode_cpu,
+        "CPU decode query-bank read (admission + three-way row read), FP32 inference");
+  m.def("dabsn_core_scan_fwd_train_t", &dabsn_core_scan_fwd_train_t,
+        "DABSN core scan forward-train with a caller-provided recurrent transpose");
   m.def("dabsn_core_scan_fwd_train", &dabsn_core_scan_fwd_train,
         "DABSN core scan forward-train with state trajectory");
   m.def("dabsn_core_scan_bwd", &dabsn_core_scan_bwd,

@@ -346,8 +346,10 @@ def _long_backward_op(w: Tensor, p: Tensor, l0: Optional[Tensor], e0: Optional[T
     f = dict(device=w.device, dtype=torch.float32)
     init = l0 is not None
     final = glf is not None
-    dw = torch.empty((B, T, H), **f)
-    dp = torch.empty((B, T, H), **f)
+    # Input gradients are stored in their inputs' dtypes: the kernel's store
+    # rounds exactly as the ``.to(dtype)`` the autograd wrapper would apply.
+    dw = torch.empty((B, T, H), device=w.device, dtype=w.dtype)
+    dp = torch.empty((B, T, H), device=w.device, dtype=p.dtype)
     dl0, de0, dr0 = (torch.empty((B, H) if init else (0,), **f) for _ in range(3))
     grid = _grid(B, H)
     dpar = torch.empty((grid[0], 4), **f)
@@ -365,12 +367,16 @@ def _long_backward_fake(w, p, l0, e0, r0, lr, le, ld, ls, out, eprev, rseq, gout
     f = torch.float32
     B, T, H = w.shape
     st = (B, H) if l0 is not None else (0,)
-    return [w.new_empty((B, T, H), dtype=f), w.new_empty((B, T, H), dtype=f),
+    return [w.new_empty((B, T, H), dtype=w.dtype), w.new_empty((B, T, H), dtype=p.dtype),
             w.new_empty(st, dtype=f), w.new_empty(st, dtype=f), w.new_empty(st, dtype=f),
             w.new_empty((4,), dtype=f)]
 
 
 def _long_setup(ctx, inputs, output) -> None:
+    # Outputs nobody differentiates (the two tapes, usually the final state)
+    # arrive as None instead of materialized zero [B,T,H] tensors; the
+    # backward treats None as zero.
+    ctx.set_materialize_grads(False)
     w, p, l0, e0, r0, lr, le, ld, ls = inputs[:9]
     ctx.init = l0 is not None
     states = (l0, e0, r0) if ctx.init else ()

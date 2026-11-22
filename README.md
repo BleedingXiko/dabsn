@@ -252,11 +252,31 @@ reads, and grouped Capacity GEMMs use 16-bit operands under FP16/BF16 autocast
 with FP32 accumulation. The online core retains FP32 operands and tapes.
 FP32 GEMMs follow `torch.get_float32_matmul_precision()`.
 
+Where several exact CUDA routes exist for a shape (core scan layouts; fused
+or chunked read), the faster one is measured on first use per shape bucket
+and cached per GPU in `~/.cache/dabsn/autotune.json`, the way cuDNN benchmark
+mode picks convolution algorithms. Nothing is measured during CUDA-graph
+capture, compilation or `torch.distributed` runs. The large-batch core layout
+replays its timestep loop as one CUDA graph per shape, so its speed does not
+depend on the host's kernel-launch rate. No variable needs to be set; the
+ones below are overrides. Under `torch.distributed`, ranks read the cached
+routes but never measure (every rank must take the same route), so for
+multi-GPU training run one single-process step of the same shapes first to
+fill the cache.
+
 ```bash
 export DABSN_TRAIN_READ_BACKEND=fused    # fused | dense_chunked | dense | flash
 export DABSN_INFER_READ_BACKEND=fused    # fused | auto
 export DABSN_LONG_BACKEND=fused          # fused | linrec
 export DABSN_CORE_PERSISTENT=1           # 0 restores earlier core routes
+export DABSN_AUTOTUNE=1                  # 0: fixed thresholds instead of measured routes
+export DABSN_STEPWISE_GRAPH=1            # 0: launch every core timestep
+export DABSN_READ_CHUNKED_RAW=1          # 0: chunked read on normalized copies
+export DABSN_CPU_INFER_DIRECT=1          # 0: CPU inference through the registered op
+export DABSN_CPU_DECODE_READ=1           # 0: CPU decode read in PyTorch ops
+export DABSN_CPU_LONG_NATIVE=1           # 0: CPU long-memory inference scan in PyTorch ops
+export DABSN_ONLINE_OPERANDS=fp32         # bf16_forward | bf16: online core products with bf16 operands (opt-in)
+export DABSN_READ_CHUNK_SCORES=33554432  # scores per chunked-read block (default sized to GPU memory)
 ```
 
 Component measurements on an **NVIDIA A40**, forward + backward without an

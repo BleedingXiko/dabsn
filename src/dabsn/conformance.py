@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
@@ -324,14 +325,31 @@ def check_component(
         for _ in range(2):
             binding.module(sample)
             graph(sample)
-        started = time.perf_counter()
-        for _ in range(10):
-            binding.module(sample)
-        direct = time.perf_counter() - started
-        started = time.perf_counter()
-        for _ in range(10):
-            graph(sample)
-        composed = time.perf_counter() - started
+        # Ten times the fastest per-call time over 21 interleaved call pairs.
+        # Host stalls only ever add time: a container whose CPU quota is below
+        # the intra-op thread count is frozen for the rest of each 100 ms
+        # scheduler period (measured: ~90 ms stalls on 40% of periods), and
+        # those stalls phase-lock onto one side of an interleaved pair, so even
+        # medians moved 12x. The fastest call is the run without a stall; a
+        # real per-call composition overhead is present in every call,
+        # including the fastest. The cyclic collector is paused while timing.
+        direct_times: list[float] = []
+        composed_times: list[float] = []
+        collector_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for _ in range(21):
+                started = time.perf_counter()
+                binding.module(sample)
+                direct_times.append(time.perf_counter() - started)
+                started = time.perf_counter()
+                graph(sample)
+                composed_times.append(time.perf_counter() - started)
+        finally:
+            if collector_was_enabled:
+                gc.enable()
+        direct = min(direct_times) * 10
+        composed = min(composed_times) * 10
         # This local smoke check records gross accidental overhead. Formal <=1%
         # release gates use synchronized repeated trials and confidence bounds.
         if composed > direct * 5 + 1.0e-3:

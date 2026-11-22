@@ -671,6 +671,27 @@ def _prepared_single_page_read(
             + induct_gain.to(dtype) * reduce(short_scores, induct_allow, successors)).to(query.dtype)
 
 
+def _fused_pages(query: Tensor, bank: PreparedAdmittedBank) -> tuple[int, int] | None:
+    """(pages, entries) when a multi-page bank can be read in one fused pass:
+    CUDA, and the one-query layout of its entries (FP32 write + successor)
+    fits ``DABSN_PREPARED_FUSED_BYTES`` (default 1 GiB). Measured: the
+    pagewise merge launches ~17 kernels per page (1,117 for a 16K-entry bank,
+    19 ms per 64-token query). Larger banks keep the page-bounded workspace."""
+    import os
+
+    if not query.is_cuda or os.environ.get("DABSN_PREPARED_FUSED", "1") != "1":
+        return None
+    if torch.compiler.is_compiling() or query.dtype == torch.float64:
+        return None
+    total = len(bank.pages) * bank.page_size
+    entries = total if bank.read_entry_bound is None else max(1, min(total, bank.read_entry_bound))
+    batch, _, hidden = query.shape
+    budget = int(os.environ.get("DABSN_PREPARED_FUSED_BYTES", str(1 << 30)))
+    if batch * entries * hidden * 8 > budget:
+        return None
+    return -(-entries // bank.page_size), entries
+
+
 @torch.no_grad()
 def prepared_three_way_read(
     query: Tensor,
@@ -710,6 +731,15 @@ def prepared_three_way_read(
             page.scalar_features[:, :capacity], page.inverse_write_norm[:, :capacity],
             page.admission[:, :capacity], page.key_bias[:, :capacity], page.valid[:, :capacity],
             scale, cocktail_gain, short_gain, pad_gain, induct_gain,
+        )
+    fused = _fused_pages(query, bank)
+    if fused is not None:
+        from .kernels.read_decode import prepared_read_decode
+
+        return prepared_read_decode(
+            query, query_cocktail, query_starts, bank.pages[: fused[0]], fused[1], scale=scale,
+            short_gain=short_gain, pad_gain=pad_gain, induct_gain=induct_gain,
+            cocktail_gain=cocktail_gain,
         )
     compute_dtype = torch.float32 if query.dtype in {torch.float16, torch.bfloat16} else query.dtype
     q = query.to(compute_dtype)

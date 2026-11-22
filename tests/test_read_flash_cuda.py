@@ -191,6 +191,35 @@ def test_fused_long_memory_matches_reference(carried, expand, T):
         assert (a - e).abs().item() < 1e-5 * scalar_scale
 
 
+@pytest.mark.parametrize("T", [41, 700])
+def test_fused_long_backward_bf16_stores_equal_rounded_fp32(T):
+    """bf16 inputs: the reverse stores dw/dp in bf16. The kernel upcasts its
+    inputs, so the same values given as FP32 yield the FP32 gradients; their
+    bf16 rounding must equal the bf16 stores bit for bit. Negative control:
+    the FP32 gradients themselves are not bf16-representable."""
+    from dabsn.kernels.long_fused import _long_backward_op, _long_op
+
+    torch.manual_seed(1)
+    B, H = 3, 37
+    w = torch.randn(B, T, H, device="cuda").to(torch.bfloat16)
+    p = torch.rand(B, T, H, device="cuda").to(torch.bfloat16)
+    logits = [torch.tensor([v], device="cuda") for v in (0.7, 1.3, -0.4, 0.9)]
+    gout = torch.randn(B, T, H, device="cuda")
+
+    def grads(ww, pp):
+        out, _lf, _ef, _rf, eprev, rseq = _long_op(ww, pp, None, None, None, *logits,
+                                                   torch.float32, True)
+        return _long_backward_op(ww, pp, None, None, None, *logits, out, eprev, rseq, gout,
+                                 None, None, None)
+
+    low = grads(w, p)
+    full = grads(w.float(), p.float())
+    assert low[0].dtype == torch.bfloat16 and low[1].dtype == torch.bfloat16
+    assert torch.equal(low[0], full[0].to(torch.bfloat16))
+    assert torch.equal(low[1], full[1].to(torch.bfloat16))
+    assert not torch.equal(full[0], full[0].to(torch.bfloat16).float())
+
+
 @pytest.mark.parametrize("mode", ["seq", "field"])
 @pytest.mark.parametrize("B,T,H,frac", [(3, 150, 40, 0.4), (2, 97, 130, 0.2), (2, 64, 32, 1.0)])
 def test_token_read_matches_gathered_fp64_reference(mode, B, T, H, frac):

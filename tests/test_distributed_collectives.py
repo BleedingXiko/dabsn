@@ -124,6 +124,7 @@ def _rank_main(rank: int, world: int, kind: str, out_path: str) -> int:
         torch.save(
             {"grads": grads, "loss": float(loss.detach()), "report": state.report()}, out_path
         )
+        dist.barrier()  # every rank done before teardown
         return 0
     finally:
         dist.destroy_process_group()
@@ -344,6 +345,7 @@ def _tp_rank_main(rank: int, world: int, out_path: str) -> int:
             },
             out_path,
         )
+        dist.barrier()  # every rank done before teardown
         return 0
     finally:
         dist.destroy_process_group()
@@ -407,6 +409,7 @@ def _tp_core_rank_main(rank: int, world: int, out_path: str) -> int:
             },
             out_path,
         )
+        dist.barrier()  # every rank done before teardown
         return 0
     finally:
         dist.destroy_process_group()

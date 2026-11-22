@@ -1872,8 +1872,25 @@ def barrier(state: DistributedState) -> None:
         torch_dist.barrier()
 
 
-def cleanup_distributed(state: DistributedState) -> None:
-    if state.enabled and torch_dist.is_initialized():
+def cleanup_distributed(state: DistributedState, *, barrier_timeout_s: float = 60.0) -> None:
+    """Tear down the process group.
+
+    On gloo, destroying a group while a peer is still finishing its last
+    exchange can abort that peer's communication thread at exit ("terminate
+    called without an active exception"), so gloo ranks first meet at a
+    monitored barrier with a timeout: a rank that already failed delays
+    teardown by at most ``barrier_timeout_s``, never forever. Other backends
+    are torn down directly, as before. The group is destroyed either way."""
+    if not (state.enabled and torch_dist.is_initialized()):
+        return
+    try:
+        if torch_dist.get_backend() == "gloo":
+            import datetime
+
+            torch_dist.monitored_barrier(timeout=datetime.timedelta(seconds=barrier_timeout_s))
+    except Exception:  # a peer already gone: tear down regardless
+        pass
+    finally:
         torch_dist.destroy_process_group()
 
 

@@ -82,6 +82,8 @@ __all__ = [
     "load_prepared",
     "embed_in_checkpoint",
     "extract_from_checkpoint",
+    "GraphedDecoder",
+    "make_graphed_decoder",
 ]
 
 FORMAT = "dabsn_memory_v1"
@@ -120,6 +122,9 @@ class LayerMemory:
     core: tuple[Tensor, Tensor, Tensor]
     long: tuple[Tensor, Tensor, Tensor]
     capacity: Tensor | None = None
+    # Spare-capacity bank buffers this layer's bank views into (incremental
+    # extension, e.g. token-by-token decode). Runtime only: never serialized.
+    _growth: "_BankGrowth | None" = field(default=None, repr=False, compare=False)
 
     @property
     def entries(self) -> int:
@@ -276,24 +281,117 @@ def _chunks(total: int, size: int | None) -> Iterator[tuple[int, int]]:
         yield start, min(total, start + size)
 
 
-def _ingest_block(
+class _BankStore:
+    """One block's bank for one ``_run`` call, allocated once at its final size.
+
+    The final length (carried entries plus this call's tokens) is known before
+    the first chunk, so every chunk is written in place and the read receives a
+    prefix view: the same values ``torch.cat`` would build, without copying the
+    whole bank on every chunk (O(N) per call instead of O(N^2)). The carried
+    memory's own tensors are copied once, never mutated.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = int(capacity)
+        self.buffers: dict[str, Tensor] | None = None
+        self.filled = 0
+
+    def append(self, layer: LayerMemory | None, chunk: dict[str, Tensor]) -> dict[str, Tensor]:
+        steps = int(chunk["write"].shape[1])
+        if self.buffers is None:
+            carried = layer.bank if layer is not None and layer.bank else None
+            self.filled = 0 if carried is None else int(carried["write"].shape[1])
+            if self.filled + steps > self.capacity:
+                raise RuntimeError("memory bank store sized too small")
+            self.buffers = {}
+            for key in BANK_FIELDS:
+                value = chunk[key]
+                buffer = value.new_empty((value.shape[0], self.capacity) + tuple(value.shape[2:]))
+                if carried is not None:
+                    buffer[:, : self.filled].copy_(carried[key])
+                self.buffers[key] = buffer
+        if self.filled + steps > self.capacity:
+            raise RuntimeError("memory bank store sized too small")
+        stop = self.filled + steps
+        for key in BANK_FIELDS:
+            self.buffers[key][:, self.filled:stop].copy_(chunk[key])
+        self.filled = stop
+        return {key: buffer[:, :stop] for key, buffer in self.buffers.items()}
+
+
+class _BankGrowth:
+    """Bank buffers with spare capacity, shared by the memories that view them.
+
+    Extending a carried memory appends in place when that memory is the tip
+    (``filled`` equals its entry count) and there is room: every existing view
+    ends at or before ``filled``, so writing past it changes no visible value.
+    Otherwise (no room, or a sibling already extended the same parent) the
+    bank is copied into a new buffer with 25% headroom -- amortized O(1) copies
+    per appended token instead of the O(N) ``torch.cat`` per call.
+    """
+
+    def __init__(self, buffers: dict[str, Tensor], filled: int) -> None:
+        self.buffers = buffers
+        self.filled = int(filled)
+
+    @property
+    def capacity(self) -> int:
+        return int(self.buffers["write"].shape[1])
+
+
+def _append_bank(
+    layer: LayerMemory | None, chunk: dict[str, Tensor], extend: bool
+) -> tuple[dict[str, Tensor], _BankGrowth | None]:
+    """The bank a read sees after ``chunk``: carried entries then the chunk's.
+
+    Same values as ``torch.cat``; storage policy only (see :class:`_BankGrowth`).
+    A read-only query (``extend=False``) writes scratch slots past the tip and
+    leaves ``filled`` alone, so no visible entry ever changes."""
+    if layer is None or not layer.bank:
+        return chunk, None
+    if any(layer.bank[key].dtype != chunk[key].dtype for key in BANK_FIELDS):
+        # Mixed precision: keep torch.cat's dtype promotion exactly.
+        return {key: torch.cat([layer.bank[key], chunk[key]], dim=1) for key in BANK_FIELDS}, None
+    n = layer.entries
+    steps = int(chunk["write"].shape[1])
+    growth = layer._growth
+    if growth is not None and growth.filled == n and n + steps <= growth.capacity:
+        for key in BANK_FIELDS:
+            growth.buffers[key][:, n:n + steps].copy_(chunk[key])
+        if extend:
+            growth.filled = n + steps
+            return {key: buf[:, :n + steps] for key, buf in growth.buffers.items()}, growth
+        return {key: buf[:, :n + steps] for key, buf in growth.buffers.items()}, None
+    if not extend:
+        return {key: torch.cat([layer.bank[key], chunk[key]], dim=1) for key in BANK_FIELDS}, None
+    need = n + steps
+    capacity = need + max(64, need // 4)
+    buffers = {}
+    for key in BANK_FIELDS:
+        old = layer.bank[key]
+        buf = old.new_empty((old.shape[0], capacity) + tuple(old.shape[2:]))
+        buf[:, :n].copy_(old)
+        buf[:, n:need].copy_(chunk[key])
+        buffers[key] = buf
+    growth = _BankGrowth(buffers, need)
+    return {key: buf[:, :need] for key, buf in buffers.items()}, growth
+
+
+def _block_step(
     block: DABSNBlock,
     inputs: Tensor,
-    layer: LayerMemory | None,
-    position: int,
-) -> tuple[Tensor, LayerMemory]:
-    """Run one block over ``inputs``, extending ``layer``'s bank.
-
-    Mirrors :meth:`DABSNBlock.forward` -- core, read, ``state_to_hidden`` -- but
-    from carried state and against the accumulated bank. ``block.forward`` is
-    deliberately not reused: it owns no carry and must stay capture-clean.
-    """
-    batch = inputs.shape[0]
-    core_state = (
-        layer.core
-        if layer is not None
-        else block.core.initial_state(batch, device=inputs.device, dtype=inputs.dtype)
-    )
+    core_state,
+    long_state,
+    capacity_state: Tensor | None,
+    append,
+    *,
+    query_start: int | Tensor,
+    bank_valid_mask: Tensor | None = None,
+    static_width: bool = False,
+):
+    """One block over ``inputs`` from carried state: core, read against the bank
+    ``append(chunk)`` returns (carried entries then this chunk's), Capacity,
+    ``state_to_hidden``. Returns (hidden, bank, core, long, capacity)."""
     result, final_core = block.core.forward_from_state(
         inputs,
         initial_state=core_state,
@@ -311,16 +409,11 @@ def _ingest_block(
         "energy_mean": energy.mean(dim=-1),
         "saturation_mean": saturation.mean(dim=-1),
     }
-    bank = (
-        chunk
-        if layer is None
-        else {key: torch.cat([layer.bank[key], chunk[key]], dim=1) for key in BANK_FIELDS}
-    )
+    bank = append(chunk)
 
     # Hand the read back full-width tapes without owning full-width memory: a
-    # stride-0 expand of the stored mean is a view, and ``.mean(-1)`` over H
-    # copies of m returns m. Costs ~2e-7, an order below the float32 rounding
-    # the carry already carries.
+    # stride-0 expand of the stored mean is a view; the read takes a broadcast
+    # tape's mean as the stored value itself (``read._tag_mean``).
     hidden_dim = int(write.shape[-1])
 
     def widen(name: str) -> Tensor:
@@ -344,25 +437,69 @@ def _ingest_block(
         bank_p=widen("plasticity"),
         bank_energy=widen("energy"),
         bank_saturation=widen("saturation"),
-        query_start=position,
-        initial_long_state=None if layer is None else layer.long,
+        query_start=query_start,
+        bank_valid_mask=bank_valid_mask,
+        initial_long_state=long_state,
         return_long_state=True,
+        _static_bank_width=static_width,
     )
     fused = y + block.read_gain * retrieved
     capacity = None
     if block.capacity_module is not None:
-        if layer is not None and layer.capacity is None:
-            raise ValueError("carried memory is missing Capacity features")
         contribution, capacity = block.capacity_module.forward_sequence(
-            inputs, initial_features=None if layer is None else layer.capacity, return_state=True
+            inputs, initial_features=capacity_state, return_state=True
         )
         fused = fused + contribution
-    elif layer is not None and layer.capacity is not None:
-        raise ValueError("carried memory contains Capacity features for a disabled layer")
     dabsn_output = block.state_to_hidden(fused)
     hidden = block._finish_block(inputs, dabsn_output)
     hidden = block.forward_mlp(hidden)
-    return hidden, LayerMemory(bank=bank, core=final_core, long=final_long, capacity=capacity)
+    return hidden, bank, final_core, final_long, capacity
+
+
+def _ingest_block(
+    block: DABSNBlock,
+    inputs: Tensor,
+    layer: LayerMemory | None,
+    position: int,
+    store: _BankStore | None = None,
+    extend: bool = True,
+) -> tuple[Tensor, LayerMemory]:
+    """Run one block over ``inputs``, extending ``layer``'s bank.
+
+    Mirrors :meth:`DABSNBlock.forward` -- core, read, ``state_to_hidden`` -- but
+    from carried state and against the accumulated bank. ``block.forward`` is
+    deliberately not reused: it owns no carry and must stay capture-clean.
+    """
+    batch = inputs.shape[0]
+    core_state = (
+        layer.core
+        if layer is not None
+        else block.core.initial_state(batch, device=inputs.device, dtype=inputs.dtype)
+    )
+    if block.capacity_module is not None:
+        if layer is not None and layer.capacity is None:
+            raise ValueError("carried memory is missing Capacity features")
+    elif layer is not None and layer.capacity is not None:
+        raise ValueError("carried memory contains Capacity features for a disabled layer")
+    growth: list[_BankGrowth | None] = [None]
+
+    def append(chunk: dict[str, Tensor]) -> dict[str, Tensor]:
+        if store is not None:
+            return store.append(layer, chunk)
+        bank, growth[0] = _append_bank(layer, chunk, extend)
+        return bank
+
+    hidden, bank, final_core, final_long, capacity = _block_step(
+        block,
+        inputs,
+        core_state,
+        None if layer is None else layer.long,
+        None if layer is None else layer.capacity,
+        append,
+        query_start=position,
+    )
+    return hidden, LayerMemory(bank=bank, core=final_core, long=final_long, capacity=capacity,
+                               _growth=growth[0])
 
 
 def _ingest_prepared_block(
@@ -502,11 +639,20 @@ def _run(
 
     position = memory.position
     outputs: list[Tensor] = []
+    chunks = list(_chunks(int(ids.shape[1]), chunk_size))
+    # Several chunks: allocate each block's bank once at its final size.
+    stores: list[_BankStore | None] = [
+        _BankStore((0 if layer is None else layer.entries) + int(ids.shape[1]))
+        if len(chunks) > 1 else None
+        for layer in state
+    ]
     with torch.no_grad():
-        for start, stop in _chunks(int(ids.shape[1]), chunk_size):
+        for start, stop in chunks:
             hidden = model.embed(ids[:, start:stop])
             for index, block in enumerate(blocks):
-                hidden, state[index] = _ingest_block(block, hidden, state[index], position)
+                hidden, state[index] = _ingest_block(
+                    block, hidden, state[index], position, stores[index], extend
+                )
                 if index == backbone.mlp_depth_index:
                     for mlp in cast(list[nn.Module], list(backbone.middle_mlps)):
                         hidden = mlp(hidden)
@@ -524,6 +670,237 @@ def _run(
         # with, not one grown by the query tokens.
         result = memory
     return torch.cat(outputs, dim=1), result
+
+
+def _autocast_only_parameters(model: nn.Module, step, restore) -> list:
+    """Run one ``step`` recording how each floating parameter is consumed. A
+    parameter consumed only by autocast's cast to the active 16-bit dtype is
+    swapped (``.data``) for that cast, made once; the caller restores the
+    originals after capture and keeps the casts alive (the graph reads them).
+    Returns (parameter, original, cast) triples, also kept on
+    ``step.__self__._precast_originals``. A parameter with any other recorded
+    use, or none, is left alone."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    owner = getattr(step, "__self__", None)
+    if not torch.is_autocast_enabled("cuda"):
+        if owner is not None:
+            owner._precast_originals = []
+        return []
+    target = torch.get_autocast_dtype("cuda")
+    params = {p.data_ptr(): p for p in model.parameters()
+              if p.is_floating_point() and p.dtype == torch.float32 and p.is_cuda}
+    uses: dict[int, set] = {ptr: set() for ptr in params}
+
+    class Recorder(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            cast = (func is torch.ops.aten._to_copy.default
+                    and kwargs.get("dtype") == target)
+            for value in list(args) + list(kwargs.values()):
+                items = value if isinstance(value, (list, tuple)) else (value,)
+                for item in items:
+                    if isinstance(item, Tensor) and item.data_ptr() in uses:
+                        uses[item.data_ptr()].add("cast" if cast else str(func))
+            return func(*args, **kwargs)
+
+    with Recorder():
+        step()
+    restore()
+    swapped = []
+    for ptr, parameter in params.items():
+        if uses[ptr] == {"cast"}:
+            original = parameter.data
+            casted = original.to(target)
+            parameter.data = casted
+            swapped.append((parameter, original, casted))
+    if owner is not None:
+        owner._precast_originals = swapped
+    return swapped
+
+
+class GraphedDecoder:
+    """Token-by-token decode against carried memory as one CUDA graph replay.
+
+    Each layer's bank lives in a fixed-capacity, zero-filled buffer; the new
+    token's entries are written in-graph at a device-side slot, the read sees
+    the full static width with the unfilled tail masked invalid (zero weight;
+    admission and the causal mask are unchanged), and the carried core, long
+    and Capacity states advance in-graph. Same equations as
+    ``forward_with_memory(..., extend=True)`` one token at a time -- parity to
+    FP32 summation order (tests/test_memory_graphed_decode_cuda.py). Opt-in:
+    nothing else changes when it is not used.
+    """
+
+    def __init__(self, model: DABSNSequenceLM, memory: DABSNMemory, capacity: int) -> None:
+        from .runtime.graph import _pin_capture_safe_recompute, _suspend_nested_scan_graphs
+
+        _require_seq_geometry(model)
+        _check_fingerprint(memory, model)
+        if not memory.layers:
+            raise ValueError("graphed decode needs a non-empty memory (ingest a prompt first)")
+        backbone = _legacy_backbone(model)
+        self.model = model
+        self.blocks = cast(list[DABSNBlock], list(backbone.blocks))
+        self.backbone = backbone
+        entries = memory.entries
+        if any(layer.entries != entries for layer in memory.layers) or entries != memory.position:
+            raise ValueError("graphed decode expects one bank entry per ingested token")
+        self.capacity = int(capacity)
+        if self.capacity <= entries:
+            raise ValueError(f"capacity {capacity} must exceed the {entries} carried entries")
+        device = memory.layers[0].bank["write"].device
+        if device.type != "cuda":
+            raise ValueError("graphed decode requires CUDA memory")
+        self.batch = memory.batch_size
+        self.fingerprint = dict(memory.fingerprint)
+        self.banks: list[dict[str, Tensor]] = []
+        for layer in memory.layers:
+            bufs = {}
+            for key in BANK_FIELDS:
+                value = layer.bank[key]
+                buf = value.new_zeros((value.shape[0], self.capacity) + tuple(value.shape[2:]))
+                buf[:, :entries].copy_(value)
+                bufs[key] = buf
+            self.banks.append(bufs)
+        self.core = [tuple(t.clone() for t in layer.core) for layer in memory.layers]
+        self.long = [tuple(t.clone() for t in layer.long) for layer in memory.layers]
+        self.caps = [None if layer.capacity is None else layer.capacity.clone()
+                     for layer in memory.layers]
+        self.filled = torch.full((1,), entries, device=device, dtype=torch.int64)
+        self.slots = torch.arange(self.capacity, device=device)
+        self.ids = torch.zeros((self.batch, 1), device=device, dtype=torch.int64)
+        self.logits: Tensor | None = None
+        self._host_filled = entries
+
+        from .kernels.core_persistent import recurrent_cache
+
+        restore_scan = _suspend_nested_scan_graphs()
+        restore_recompute = _pin_capture_safe_recompute(model)
+        scope = recurrent_cache()
+        scope.__enter__()
+        try:
+            # Warmups advance the state; restore it after each (the carried
+            # states are small; a warmup writes only bank column ``entries``,
+            # which is re-zeroed -- no bank-sized snapshot).
+            snapshot = self._state_tensors()
+            saved = [t.clone() for t in snapshot]
+
+            def restore() -> None:
+                for t, v in zip(snapshot, saved):
+                    t.copy_(v)
+                for bufs in self.banks:
+                    for buf in bufs.values():
+                        buf[:, entries].zero_()
+
+            side = torch.cuda.Stream(device=device)
+            side.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(side), torch.no_grad():
+                # Under 16-bit autocast a captured graph re-casts every FP32
+                # weight on each replay (the autocast cast cache is unusable
+                # under capture): measured 3.15 vs 1.10 ms/token at H4096.
+                # Parameters whose every use in a step is autocast's cast to
+                # the 16-bit dtype are cast once here instead -- the identical
+                # values, without the per-token copy.
+                self._precast = _autocast_only_parameters(model, self._body, restore)
+                for _ in range(2):
+                    self._body()
+                    restore()
+            torch.cuda.current_stream(device).wait_stream(side)
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.no_grad(), torch.cuda.graph(self.graph):
+                self.logits = self._body()
+            restore()
+            # Cached operands the graph read (e.g. the core's recurrent matrix)
+            # stay alive with the graph even if the cache later rebuilds them.
+            from .kernels.core_persistent import cached_recurrent_operands
+
+            self._keep = cached_recurrent_operands()
+        finally:
+            # The graph reads the 16-bit copies (kept alive in ``_precast``);
+            # the model's own parameters go back to their FP32 storage.
+            for parameter, original, _ in getattr(self, "_precast_originals", []):
+                parameter.data = original
+            scope.__exit__(None, None, None)
+            restore_recompute()
+            restore_scan()
+
+    def _state_tensors(self) -> list[Tensor]:
+        """Everything a step advances except the bank buffers."""
+        out = [self.filled]
+        for core, long, cap in zip(self.core, self.long, self.caps):
+            out.extend(core)
+            out.extend(long)
+            if cap is not None:
+                out.append(cap)
+        return out
+
+    def _body(self) -> Tensor:
+        model, backbone = self.model, self.backbone
+        slot = self.filled
+        torch._assert_async(slot < self.capacity, "graphed decode bank capacity exhausted")
+        valid = (self.slots <= slot).unsqueeze(0).expand(self.batch, -1)
+        query_start = slot.expand(self.batch)
+        hidden = model.embed(self.ids)
+        for index, block in enumerate(self.blocks):
+            bufs = self.banks[index]
+
+            def append(chunk: dict[str, Tensor], bufs=bufs) -> dict[str, Tensor]:
+                for key in BANK_FIELDS:
+                    bufs[key].index_copy_(1, slot, chunk[key].to(bufs[key].dtype))
+                return bufs
+
+            hidden, _, core, long, cap = _block_step(
+                block, hidden, self.core[index], self.long[index], self.caps[index], append,
+                query_start=query_start, bank_valid_mask=valid, static_width=True)
+            for static, value in zip(self.core[index], core):
+                static.copy_(value)
+            for static, value in zip(self.long[index], long):
+                static.copy_(value)
+            if cap is not None:
+                cast(Tensor, self.caps[index]).copy_(cap)
+            if index == backbone.mlp_depth_index:
+                for mlp in cast(list[nn.Module], list(backbone.middle_mlps)):
+                    hidden = mlp(hidden)
+        logits = model.project_sequence(hidden)
+        self.filled.add_(1)
+        return logits
+
+    def step(self, ids: Tensor) -> Tensor:
+        """Logits ``[B, 1, vocab]`` for one token per lane; extends the memory.
+        The returned tensor is the graph's static output (overwritten by the
+        next step): clone it to keep it."""
+        if tuple(ids.shape) != (self.batch, 1):
+            raise ValueError(f"ids must be [{self.batch}, 1]; got {tuple(ids.shape)}")
+        if self._host_filled >= self.capacity:
+            raise RuntimeError("graphed decode bank capacity exhausted")
+        self.ids.copy_(ids)
+        self.graph.replay()
+        self._host_filled += 1
+        return cast(Tensor, self.logits)
+
+    def memory(self) -> DABSNMemory:
+        """The carried memory so far (copies; the decoder keeps running)."""
+        n = self._host_filled
+        layers = [
+            LayerMemory(
+                bank={key: buf[:, :n].clone() for key, buf in bufs.items()},
+                core=cast(tuple[Tensor, Tensor, Tensor], tuple(t.clone() for t in core)),
+                long=cast(tuple[Tensor, Tensor, Tensor], tuple(t.clone() for t in long)),
+                capacity=None if cap is None else cap.clone(),
+            )
+            for bufs, core, long, cap in zip(self.banks, self.core, self.long, self.caps)
+        ]
+        return DABSNMemory(layers=layers, position=n, batch_size=self.batch,
+                           fingerprint=dict(self.fingerprint))
+
+
+def make_graphed_decoder(
+    model: DABSNSequenceLM, memory: DABSNMemory, *, capacity: int
+) -> GraphedDecoder:
+    """Capture one-token decode against ``memory`` (bank room for ``capacity``
+    entries in all: carried plus generated). See :class:`GraphedDecoder`."""
+    return GraphedDecoder(model, memory, capacity)
 
 
 def ingest(
@@ -565,6 +942,15 @@ def forward_with_memory(
     return model.project_sequence(hidden), result
 
 
+def _compact(tensor: Tensor) -> Tensor:
+    """CPU copy holding only this tensor's elements (a bank may view a larger
+    growth buffer; ``torch.save`` would otherwise write the whole storage)."""
+    out = tensor.detach().cpu()
+    if out.untyped_storage().nbytes() != out.numel() * out.element_size():
+        out = out.clone(memory_format=torch.contiguous_format)
+    return out
+
+
 def _to_payload(memory: DABSNMemory) -> dict[str, object]:
     return {
         "format": CAPACITY_FORMAT if any(layer.capacity is not None for layer in memory.layers) else FORMAT,
@@ -573,7 +959,7 @@ def _to_payload(memory: DABSNMemory) -> dict[str, object]:
         "fingerprint": memory.fingerprint,
         "layers": [
             {
-                "bank": {k: v.detach().cpu() for k, v in layer.bank.items()},
+                "bank": {k: _compact(v) for k, v in layer.bank.items()},
                 "core": [t.detach().cpu() for t in layer.core],
                 "long": [t.detach().cpu() for t in layer.long],
                 **({"capacity": layer.capacity.detach().cpu()} if layer.capacity is not None else {}),

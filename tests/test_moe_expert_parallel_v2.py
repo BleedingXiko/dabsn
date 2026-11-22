@@ -139,6 +139,7 @@ def _expert_parallel_rank_main(rank: int, world: int, output_path: str) -> int:
             },
             output_path,
         )
+        dist.barrier()  # every rank done before teardown
         return 0
     finally:
         dist.destroy_process_group()

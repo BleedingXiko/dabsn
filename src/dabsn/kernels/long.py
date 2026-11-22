@@ -492,6 +492,42 @@ def fused_long_scan(
     )
 
 
+def _native_cpu_long(read, write: Tensor, plasticity: Tensor):
+    """CPU FP32 inference: the four LONG recurrences in one native pass
+    (``dabsn_long_scan_infer_cpu``; same elementwise operations and order).
+    Only with the native CPU kernels enabled; ``DABSN_CPU_LONG_NATIVE=0`` keeps
+    the PyTorch scan. Returns a runner or None."""
+    if (write.is_cuda or torch.is_grad_enabled() or write.dtype != torch.float32
+            or plasticity.dtype != torch.float32 or torch.compiler.is_compiling()
+            or _os.environ.get("DABSN_CPU_LONG_NATIVE", "1") != "1"
+            or not bool(getattr(type(read), "_cpu_native_read_enabled", False))):
+        return None
+    from torch._subclasses.fake_tensor import is_fake
+
+    if is_fake(write):
+        return None
+    from .cpu import _load_ext
+
+    ext = _load_ext()
+    if ext is None or not hasattr(ext, "dabsn_long_scan_infer_cpu"):
+        return None
+    params = (read.logit_retain, read.logit_expect_retain, read.logit_retention_decay,
+              read.logit_retention_strength)
+    stamp = tuple((p.data_ptr(), p._version) for p in params)
+    cached = read.__dict__.get("_cpu_long_scalar_cache")
+    if cached is None or cached[0] != stamp:
+        cached = (stamp, tuple(float(torch.sigmoid(p)) for p in params))
+        read.__dict__["_cpu_long_scalar_cache"] = cached
+    scalars = cached[1]
+
+    def run(l0: Tensor, e0: Tensor, r0: Tensor):
+        out, lf, ef, rf = ext.dabsn_long_scan_infer_cpu(
+            write, plasticity.expand_as(write), l0, e0, r0, *scalars)
+        return out, (lf, ef, rf)
+
+    return run
+
+
 def fused_long_scan_from_state(
     read,
     write: Tensor,
@@ -531,6 +567,11 @@ def fused_long_scan_from_state(
             for state in (long_initial, expected_initial, retention_initial)
         ):
             raise ValueError(f"initial long-scan state must have shape {expected_shape}")
+    native = _native_cpu_long(read, write, plasticity)
+    if native is not None:
+        long_sequence, finals = native(long_initial, expected_initial, retention_initial)
+        read._last_long_backend = "cpu_native_cpp_infer"
+        return (long_sequence, finals) if return_final_state else long_sequence
     retain = torch.sigmoid(read.logit_retain)
 
     expectation_retain = torch.sigmoid(read.logit_expect_retain)

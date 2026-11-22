@@ -13,3 +13,11 @@ def _restore_float32_matmul_precision():
     previous = torch.get_float32_matmul_precision()
     yield
     torch.set_float32_matmul_precision(previous)
+
+
+@pytest.fixture(autouse=True)
+def _measured_routes_off(monkeypatch, request):
+    """Tests pin routes by their measured thresholds (deterministic and no
+    per-shape timing runs); ``test_autotune*`` opts back in."""
+    if "autotune" not in request.node.nodeid:
+        monkeypatch.setenv("DABSN_AUTOTUNE", "0")

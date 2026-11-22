@@ -19,13 +19,82 @@ _READ_OP_CPU_REGISTERED = False
 _SOURCE = Path(__file__).with_name("cpu_runtime.cpp")
 
 
+def _default_build_root() -> str:
+    """Per-user build cache in the platform temp directory. (A hard-coded
+    ``/private/tmp`` exists only on macOS: on Linux without root the directory
+    could not be created and the native CPU kernels silently fell back.)"""
+    import tempfile
+
+    user = os.environ.get("USER") or os.environ.get("USERNAME") or str(os.getuid()) \
+        if hasattr(os, "getuid") else "user"
+    return os.path.join(tempfile.gettempdir(), f"dabsn_torch_extensions_{user}")
+
+
+def clear_stale_build_lock(build_dir: str, max_age_s: float | None = None) -> None:
+    """Remove a build lock left by an interrupted build. ``torch.utils.
+    cpp_extension`` waits on its lock file forever, so one killed build hung
+    every later process. A real build of these sources takes well under the
+    age limit (``DABSN_BUILD_LOCK_MAX_AGE_S``, default 600 s)."""
+    import time
+
+    if max_age_s is None:
+        max_age_s = float(os.environ.get("DABSN_BUILD_LOCK_MAX_AGE_S", "600"))
+    lock = os.path.join(build_dir, "lock")
+    try:
+        if time.time() - os.path.getmtime(lock) > max_age_s:
+            os.remove(lock)
+    except OSError:
+        pass
+
+
+def _cpu_signature() -> str | None:
+    """A short hash of this x86-64 CPU's feature flags, or None (other
+    architectures). Builds are keyed by it, so ``-march=native`` code is never
+    loaded on a CPU that lacks those instructions."""
+    import hashlib
+    import platform
+
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return None
+    flags = ""
+    try:
+        with open("/proc/cpuinfo") as handle:
+            for line in handle:
+                if line.startswith("flags"):
+                    flags = line
+                    break
+    except OSError:
+        try:
+            flags = subprocess.check_output(["sysctl", "-n", "machdep.cpu.features",
+                                             "machdep.cpu.leaf7_features"], text=True)
+        except Exception:
+            return None
+    if not flags:
+        return None
+    return hashlib.sha1(flags.encode()).hexdigest()[:10]
+
+
+def native_cflags() -> tuple[list[str], str]:
+    """(extra flags, build-dir suffix): ``-march=native`` on x86-64 with the
+    build keyed by the CPU's feature set (8-wide AVX2/AVX-512 for the fixed
+    8-lane reductions; FMA contraction stays off, so results are unchanged).
+    ``DABSN_CPU_MARCH_NATIVE=0`` keeps the portable build."""
+    if os.environ.get("DABSN_CPU_MARCH_NATIVE", "1") != "1":
+        return [], ""
+    signature = _cpu_signature()
+    if signature is None:
+        return [], ""
+    return ["-march=native"], f"_{signature}"
+
+
 def _prepare_cpp_build_env() -> str:
     build_root = os.environ.get("TORCH_EXTENSIONS_DIR")
     if not build_root:
-        build_root = os.path.join("/private/tmp", "dabsn_torch_extensions")
+        build_root = _default_build_root()
         os.environ["TORCH_EXTENSIONS_DIR"] = build_root
-    build_dir = os.path.join(build_root, "dabsn_cpu_runtime")
+    build_dir = os.path.join(build_root, "dabsn_cpu_runtime" + native_cflags()[1])
     os.makedirs(build_dir, exist_ok=True)
+    clear_stale_build_lock(build_dir)
     venv_bin = os.path.join(sys.prefix, "bin")
     ninja = os.path.join(venv_bin, "ninja")
     if os.path.exists(ninja):
@@ -75,7 +144,7 @@ def _load_ext(*, required: bool = False):
         from torch.utils.cpp_extension import load
 
         build_dir = _prepare_cpp_build_env()
-        cflags = ["-O3", "-std=c++17", "-ffp-contract=off"]
+        cflags = ["-O3", "-std=c++17", "-ffp-contract=off", *native_cflags()[0]]
         ldflags: list[str] = []
         if sys.platform == "darwin":
             torch_lib, torch_include = _torch_omp_paths()
@@ -95,7 +164,7 @@ def _load_ext(*, required: bool = False):
             cflags += ["-fopenmp"]
             ldflags += ["-fopenmp"]
         _EXT = load(
-            name="dabsn_cpu_runtime",
+            name="dabsn_cpu_runtime" + native_cflags()[1],
             sources=[str(_SOURCE)],
             build_directory=build_dir,
             extra_cflags=cflags,
@@ -625,12 +694,30 @@ class _DABSNCoreScanFn(torch.autograd.Function):
             final_b,
             final_e,
             final_c,
-            _gate_pre,
+            gate_pre,
+            tb_tape,
+            tk_tape,
+            ek_tape,
+            tr_tape,
+            er_tape,
         ) = out
+        # The forward's own y (U[..., :H]), ay and gate pre-activation: the
+        # reverse scan reads them instead of recomputing tanh and the
+        # recurrent matvec every step (bitwise the same values).
         ctx.save_for_backward(
             bpre,
             energy,
             cpre,
+            U,
+            ay,
+            gate_pre,
+            nov,
+            saturation,
+            tb_tape,
+            tk_tape,
+            ek_tape,
+            tr_tape,
+            er_tape,
             Wx,
             Wgx,
             GA_w,
@@ -662,6 +749,16 @@ class _DABSNCoreScanFn(torch.autograd.Function):
             bpre,
             epre,
             cpre,
+            U_tape,
+            ay_tape,
+            gate_tape,
+            nov_tape,
+            cpost_tape,
+            tb_tape,
+            tk_tape,
+            ek_tape,
+            tr_tape,
+            er_tape,
             Wx,
             Wgx,
             GA_w,
@@ -700,6 +797,16 @@ class _DABSNCoreScanFn(torch.autograd.Function):
             bpre,
             epre,
             cpre,
+            U_tape,
+            ay_tape,
+            gate_tape,
+            nov_tape,
+            cpost_tape,
+            tb_tape,
+            tk_tape,
+            ek_tape,
+            tr_tape,
+            er_tape,
             Wx,
             Wgx,
             GA_w,
@@ -840,7 +947,7 @@ def native_core_online_forward(core, inputs, initial_state, eligibility_state):
         final_energy,
         final_saturation,
         gate_preactivation,
-    ) = outputs
+    ) = outputs[:13]
     y = trajectory[..., :hidden]
     gate = torch.nn.functional.hardsigmoid(gate_preactivation)
     novelty_effective = novelty * (
@@ -997,6 +1104,91 @@ def native_core_online_replay(
     return next_eligibility, parameter_gradients, input_gradient
 
 
+_INFER_RECURRENT: dict = {}
+
+
+def _inference_recurrent(ug: Tensor, a: Tensor) -> tuple[Tensor, Tensor | None]:
+    """``cat(Ug, A)`` in FP32 and its contiguous transpose (the C++ scan's
+    matvec operand) for gradient-free calls, reused across calls
+    (decode issues one per token) while both weights are the same tensors at
+    the same address and version; any optimizer step, ``.data`` swap or new
+    tensor rebuilds it. Gradient-enabled calls always rebuild."""
+    import weakref
+
+    if torch.is_grad_enabled():
+        return torch.cat((ug, a), dim=0).float().contiguous(), None
+    key = (id(ug), id(a))
+    stamp = (ug.data_ptr(), a.data_ptr(), ug._version, a._version, ug.dtype, a.dtype)
+    hit = _INFER_RECURRENT.get(key)
+    if hit is not None and hit[0]() is ug and hit[1]() is a and hit[2] == stamp:
+        return hit[3]
+    cat = torch.cat((ug, a), dim=0).float().contiguous()
+    value = (cat, cat.t().contiguous())
+    if len(_INFER_RECURRENT) >= 64:
+        _INFER_RECURRENT.clear()
+    try:
+        _INFER_RECURRENT[key] = (weakref.ref(ug), weakref.ref(a), stamp, value)
+    except TypeError:
+        pass
+    return value
+
+
+_INFER_ARGS: dict = {}
+
+
+def _core_infer_args(core):
+    """The registered CPU kernel's parameter arguments for ``core`` (same
+    tensors and order, FP32 contiguous; the recurrent operand and its
+    transpose), rebuilt whenever any parameter's address or version changes."""
+    import weakref
+
+    params = (core.beta, core.log_kappa, core.logit_recover, core.k_s, core.k_y, core.k_b,
+              core.k_n, core.k_bias, core.r_s, core.r_y, core.r_b, core.r_n, core.r_bias,
+              core.logit_saturation_decay, core.k_saturation, core.r_saturation,
+              core.logit_alpha, core.log_lambda, core.logit_saturation_suppress,
+              core.Ug.weight, core.A.weight)
+    stamp = tuple((p.data_ptr(), p._version, p.dtype) for p in params)
+    hit = _INFER_ARGS.get(id(core))
+    if hit is not None and hit[0]() is core and hit[1] == stamp:
+        return hit[2]
+    hidden = core.hidden_dim
+    recurrent = torch.cat((core.Ug.weight, core.A.weight), dim=0).float().contiguous()
+    vectors = [p.float().contiguous() for p in params[:13]] + [
+        core.logit_saturation_decay.expand(hidden).float().contiguous(),
+        core.k_saturation.float().contiguous(),
+        core.r_saturation.float().contiguous(),
+    ]
+    scalars = (
+        float(torch.sigmoid(core.logit_alpha.reshape(()))),
+        float(torch.nn.functional.softplus(core.log_lambda.reshape(()))),
+        float(torch.sigmoid(core.logit_saturation_suppress.reshape(()))),
+    )
+    args = (recurrent, vectors, scalars, recurrent.t().contiguous())
+    if len(_INFER_ARGS) >= 64:
+        _INFER_ARGS.clear()
+    _INFER_ARGS[id(core)] = (weakref.ref(core), stamp, args)
+    return args
+
+
+def native_core_infer(core, inputs, initial_state, *, return_tape, return_final_state):
+    """Gradient-free CPU core scan: the registered op's CPU kernel (same C++
+    forward, same arguments, same outputs) called directly. Returns what
+    ``dabsn_core_scan_batched`` returns for these flags."""
+    extension = _load_ext(required=True)
+    recurrent, vectors, scalars, recurrent_t = _core_infer_args(core)
+    wx = core.W(inputs).float().contiguous()
+    wgx = core.Wg(inputs).float().contiguous()
+    b0, e0, c0 = (value.float().contiguous() for value in initial_state)
+    out = extension.dabsn_core_scan_fwd_train_t(
+        wx, wgx, recurrent, *vectors, b0, e0, c0, *scalars, recurrent_t)
+    public = list(out[:5])
+    if return_tape:
+        public.extend(out[5:7])
+    if return_final_state:
+        public.extend(out[9:12])
+    return tuple(public)
+
+
 def _registered_cpu_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
     """C++ CPU implementation for the fixed registered core-scan schema."""
 
@@ -1044,10 +1236,15 @@ def _registered_cpu_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
     ) = inputs[4:]
     extension = _load_ext(required=True)
     assert extension is not None
-    outputs = extension.dabsn_core_scan_fwd_train(
+    recurrent, recurrent_t = _inference_recurrent(ug, a)
+    scan = extension.dabsn_core_scan_fwd_train
+    tail = ()
+    if recurrent_t is not None and hasattr(extension, "dabsn_core_scan_fwd_train_t"):
+        scan, tail = extension.dabsn_core_scan_fwd_train_t, (recurrent_t,)
+    outputs = scan(
         wx.float().contiguous(),
         wgx.float().contiguous(),
-        torch.cat((ug, a), dim=0).float().contiguous(),
+        recurrent,
         beta.float().contiguous(),
         log_kappa.float().contiguous(),
         logit_recover.float().contiguous(),
@@ -1070,6 +1267,7 @@ def _registered_cpu_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
         float(torch.sigmoid(logit_alpha)),
         float(torch.nn.functional.softplus(log_lambda)),
         float(torch.sigmoid(logit_c_suppress)),
+        *tail,
     )
     (
         trajectory,
@@ -1084,13 +1282,18 @@ def _registered_cpu_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
         final_b,
         final_e,
         final_c,
-        _gate_pre,
-    ) = outputs
-    hidden = wx.shape[-1]
-    y = trajectory[..., :hidden]
-    gate_tape = torch.nn.functional.hardsigmoid(
-        wgx.float() + torch.nn.functional.linear(y, ug.float())
-    )
+        gate_pre,
+    ) = outputs[:13]
+    if torch.is_grad_enabled():
+        hidden = wx.shape[-1]
+        y = trajectory[..., :hidden]
+        gate_tape = torch.nn.functional.hardsigmoid(
+            wgx.float() + torch.nn.functional.linear(y, ug.float())
+        )
+    else:
+        # No reverse will read it: the forward's own gate, without a second
+        # recurrent product.
+        gate_tape = torch.nn.functional.hardsigmoid(gate_pre)
     return (
         trajectory,
         novelty,

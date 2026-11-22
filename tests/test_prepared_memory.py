@@ -439,5 +439,50 @@ def test_cuda_prepared_read_matches_legacy_cuda():
     assert torch.allclose(actual, expected, atol=3e-5, rtol=3e-4)
     assert (
         model.backbone.blocks[0].read.last_read_contract["kernel_backend"]
-        == "cuda_inductor_pagewise_bmm_score_once"
+        == "cuda_fused_pages_decode"
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA prepared-read parity gate")
+@pytest.mark.parametrize("hidden,pages", [(8, 7), (64, 32), (512, 48)])
+def test_cuda_fused_pages_match_pagewise_merge(hidden, pages, monkeypatch):
+    """The one-pass fused page read vs the pagewise merge on the same prepared
+    bank (FP32): several pages, partial last page, admitted subsets; then a
+    negative control (validity dropped every other entry) must fail."""
+
+    torch.manual_seed(0)
+    model = DABSNSequenceLM(vocab=43, hidden_dim=hidden, depth=1, layers=[
+        DABSNLayerSpec(hidden_dim=hidden, state_dim=hidden, read_geometry="seq")]).cuda().eval()
+    with torch.no_grad():
+        for block in model.backbone.blocks:
+            block.read.admit_window.fill_(0.5)  # selective admission
+    raw = ingest(model, _ids(600)[:, :600].cuda(), chunk_size=128)
+    prepared = prepare_for_inference(model, raw, page_size=pages)
+    assert len(prepared.layers[0].bank.pages) > 1
+    query = _ids(20, seed=5).cuda()
+    monkeypatch.setenv("DABSN_PREPARED_FUSED", "0")
+    reference, _ = forward_with_memory(model, query, prepared)
+    monkeypatch.setenv("DABSN_PREPARED_FUSED", "1")
+    fused, _ = forward_with_memory(model, query, prepared)
+    torch.testing.assert_close(fused, reference, atol=2e-5, rtol=2e-4)
+    # Read level (logits barely depend on the read at random init): the fused
+    # read vs the pagewise merge on the same bank and normalized queries.
+    bank = prepared.layers[0].bank
+    g = torch.Generator(device="cuda").manual_seed(3)
+    q = F.normalize(torch.randn(2, 20, hidden, device="cuda", generator=g), dim=-1)
+    cq = F.normalize(torch.randn(2, 20, 4, device="cuda", generator=g), dim=-1)
+    starts = torch.full((2,), 600, device="cuda", dtype=torch.int64)
+    kw = dict(scale=torch.tensor([4.0], device="cuda"), short_gain=torch.tensor([1.0], device="cuda"),
+              pad_gain=torch.tensor([0.7], device="cuda"), induct_gain=torch.tensor([0.3], device="cuda"),
+              cocktail_gain=torch.tensor([0.9], device="cuda"))
+    monkeypatch.setenv("DABSN_PREPARED_FUSED", "0")
+    ref_read = prepared_three_way_read(q, cq, bank, starts, **kw)
+    monkeypatch.setenv("DABSN_PREPARED_FUSED", "1")
+    got_read = prepared_three_way_read(q, cq, bank, starts, **kw)
+    torch.testing.assert_close(got_read, ref_read, atol=2e-6, rtol=2e-5)
+    # Negative control: validity dropped on every other slot must be caught.
+    broken = copy.deepcopy(bank)
+    for page in broken.pages:
+        page.valid[:, ::2] = False
+    bad = prepared_three_way_read(q, cq, broken, starts, **kw)
+    assert float((bad - ref_read).abs().max()) > 0.1 * float(ref_read.abs().max())

@@ -20,6 +20,8 @@ deterministic, no atomics.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -33,7 +35,9 @@ from ..temporal_credit import (
     CoreEligibilityState,
     CoreSignalGrads,
     _budget_trace_weights,
+    _add_gradient,
     _contract_budget_trace,
+    _finish_gradients,
 )
 from ._arch import on_tensor_device
 
@@ -450,6 +454,27 @@ def _rows(value: Tensor, R: int, H: int):
     return value, H
 
 
+def online_operands() -> str:
+    """Operand precision of the online core's matrix products, opt-in and off
+    by default: ``fp32`` (default; FP32 operands), ``bf16_forward`` (the
+    forward recurrent product with bf16 operands, FP32 accumulation; tapes,
+    eligibility and replay stay FP32) or ``bf16`` (also the replay's matrix
+    products with bf16 operands, FP32 accumulation; eligibility traces and
+    tapes stay FP32). Set with ``DABSN_ONLINE_OPERANDS``."""
+    value = os.environ.get("DABSN_ONLINE_OPERANDS", "fp32").lower()
+    if value not in ("fp32", "bf16_forward", "bf16"):
+        raise ValueError("DABSN_ONLINE_OPERANDS must be fp32, bf16_forward or bf16")
+    return value
+
+
+def _replay_mm(a: Tensor, b: Tensor, low: bool) -> Tensor:
+    """``a @ b`` with an FP32 result: FP32 operands, or bf16 operands with FP32
+    accumulation when ``low``."""
+    if not low:
+        return a @ b
+    return torch.mm(a.to(torch.bfloat16), b.to(torch.bfloat16), out_dtype=torch.float32)
+
+
 @torch.no_grad()
 @torch.autocast(device_type="cuda", enabled=False)
 @on_tensor_device
@@ -485,7 +510,8 @@ def core_online_replay_fused(core, tape, signal_grads: CoreSignalGrads, eligibil
     lam = F.softplus(core.log_lambda.detach().float())
     decay = torch.sigmoid(core.logit_saturation_decay.detach().float())
     sig_lam = torch.sigmoid(core.log_lambda.detach().float())
-    hard_slope = torch.tensor(1.0 / 6.0, dtype=torch.float32, device=dev).reshape(1)
+    # A device fill, not a host-to-device copy: capturable in a CUDA graph.
+    hard_slope = torch.full((1,), 1.0 / 6.0, dtype=torch.float32, device=dev)
     scalars = torch.cat([alpha.reshape(1), lam.reshape(1), decay.reshape(1), sig_lam.reshape(1),
                          hard_slope]).contiguous()
     ug_diag = core.Ug.weight.detach().diagonal().float().contiguous()
@@ -510,16 +536,20 @@ def core_online_replay_fused(core, tape, signal_grads: CoreSignalGrads, eligibil
         BR=_ROWS, BC=_COLS, num_warps=4,
     )
     flat = lambda value: value.reshape(R, H)  # noqa: E731
-    recurrent = torch.mm(flat(g_expr), core.A.weight.detach().float())
-    recurrent.addmm_(flat(g_gate_pre), core.Ug.weight.detach().float())
+    low = online_operands() == "bf16"
+    if low:
+        recurrent = _replay_mm(flat(g_expr), core.A.weight.detach().float(), True)
+        recurrent.add_(_replay_mm(flat(g_gate_pre), core.Ug.weight.detach().float(), True))
+    else:
+        recurrent = torch.mm(flat(g_expr), core.A.weight.detach().float())
+        recurrent.addmm_(flat(g_gate_pre), core.Ug.weight.detach().float())
     y_rows, y_stride = tape_fields[3]
     _vjp_b[grid](
         y_rows, y_stride, sig["y"][0], sig["y"][1], recurrent, g_budget, g_y_pre, incoming,
         R, H, HAS_Y=sig["y"][2], BR=_ROWS, BC=_COLS, num_warps=4,
     )
 
-    gradients = {parameter: torch.zeros_like(parameter, dtype=torch.promote_types(parameter.dtype, torch.float32))
-                 for parameter in core.parameters()}
+    gradients: dict = {}
     chan = chan_part.sum(0)
     scal = scal_part.sum(0)
     x = tape.inputs.to(dtype)
@@ -532,13 +562,17 @@ def core_online_replay_fused(core, tape, signal_grads: CoreSignalGrads, eligibil
         core.logit_alpha: scal[0].reshape_as(core.logit_alpha),
         core.log_lambda: scal[1].reshape_as(core.log_lambda),
         core.logit_saturation_decay: scal[2].reshape_as(core.logit_saturation_decay),
-        core.W.weight: flat(g_y_pre).T @ x_flat,
-        core.A.weight: flat(g_expr).T @ y_flat,
-        core.Wg.weight: flat(g_gate_pre).T @ x_flat,
-        core.Ug.weight: flat(g_gate_pre).T @ y_flat,
+        core.W.weight: _replay_mm(flat(g_y_pre).T, x_flat, low),
+        core.A.weight: _replay_mm(flat(g_expr).T, y_flat, low),
+        core.Wg.weight: _replay_mm(flat(g_gate_pre).T, x_flat, low),
+        core.Ug.weight: _replay_mm(flat(g_gate_pre).T, y_flat, low),
     }
-    input_gradient = torch.mm(flat(g_y_pre), core.W.weight.detach().float())
-    input_gradient.addmm_(flat(g_gate_pre), core.Wg.weight.detach().float())
+    if low:
+        input_gradient = _replay_mm(flat(g_y_pre), core.W.weight.detach().float(), True)
+        input_gradient.add_(_replay_mm(flat(g_gate_pre), core.Wg.weight.detach().float(), True))
+    else:
+        input_gradient = torch.mm(flat(g_y_pre), core.W.weight.detach().float())
+        input_gradient.addmm_(flat(g_gate_pre), core.Wg.weight.detach().float())
 
     local, global_, local_gradient, global_gradient, jbb = core_trace_scan_analytic(
         core, tape, incoming, eligibility_state)
@@ -550,20 +584,20 @@ def core_online_replay_fused(core, tape, signal_grads: CoreSignalGrads, eligibil
         (core.Wg.weight, eligibility_state.wg_budget, coef_g, x),
         (core.Ug.weight, eligibility_state.ug_budget, coef_g, y),
     ):
-        final, gradient = _contract_budget_trace(initial, coefficient, inputs, weights)
+        final, gradient = _contract_budget_trace(initial, coefficient, inputs, weights,
+                                                 low_operands=low)
         matrices.append(final)
-        gradients[parameter].add_(gradient.to(gradients[parameter].dtype))
+        _add_gradient(gradients, parameter, gradient)
     for index, name in enumerate(CORE_LOCAL_PARAMETER_NAMES):
-        parameter = core.get_parameter(name)
-        gradients[parameter].add_(local_gradient[:, index].to(gradients[parameter].dtype))
+        _add_gradient(gradients, core.get_parameter(name), local_gradient[:, index])
     for index, name in enumerate(CORE_GLOBAL_PARAMETER_NAMES):
         parameter = core.get_parameter(name)
-        gradients[parameter].add_(global_gradient[index].reshape_as(parameter).to(gradients[parameter].dtype))
+        _add_gradient(gradients, parameter, global_gradient[index].reshape_as(parameter))
     for parameter, gradient in direct.items():
-        gradients[parameter].add_(gradient.to(gradients[parameter].dtype))
+        _add_gradient(gradients, parameter, gradient)
     return (
         CoreEligibilityState(*matrices, local, global_),
-        {parameter: gradient.to(parameter.dtype) for parameter, gradient in gradients.items()},
+        _finish_gradients(core, gradients),
         input_gradient.reshape_as(tape.inputs).to(tape.inputs.dtype),
     )
 

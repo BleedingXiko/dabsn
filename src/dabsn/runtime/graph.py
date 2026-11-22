@@ -434,4 +434,372 @@ def make_graphed_train_callable(
     return cast(nn.Module, graphed)
 
 
-__all__ = ["make_graphed_train_callable"]
+_ONLINE_BANK_NAMES = (
+    "write",
+    "novelty_mean",
+    "plasticity_mean",
+    "energy_mean",
+    "saturation_mean",
+    "valid",
+    "position",
+)
+
+
+def _online_layer_tensors(layer) -> list[Tensor]:
+    """A layer's carried tensors in one fixed order (the static-buffer ABI)."""
+
+    tensors: list[Tensor] = [*layer.core_recurrent, *layer.core_eligibility.tensors(),
+                             *layer.long_recurrent, layer.long_eligibility.traces]
+    if layer.read_bank:
+        tensors.extend(layer.read_bank[name] for name in _ONLINE_BANK_NAMES)
+    tensors.extend(layer.capacity_recurrent[name] for name in sorted(layer.capacity_recurrent))
+    tensors.extend(layer.capacity_eligibility[name] for name in sorted(layer.capacity_eligibility))
+    return tensors
+
+
+def _online_state_tensors(state) -> list[Tensor]:
+    return [tensor for layer in state.layers for tensor in _online_layer_tensors(layer)]
+
+
+def _online_state_from(template, tensors: Sequence[Tensor], **metadata):
+    """Rebuild ``template``'s structure around ``tensors`` (same order as above)."""
+
+    from ..temporal_credit import (
+        CoreEligibilityState,
+        LongReadEligibilityState,
+        OnlineLayerState,
+        OnlineTemporalState,
+    )
+
+    values = iter(tensors)
+    layers = []
+    for layer in template.layers:
+        core = tuple(next(values) for _ in range(3))
+        eligibility = CoreEligibilityState(*(next(values) for _ in range(6)))
+        long = tuple(next(values) for _ in range(3))
+        long_eligibility = LongReadEligibilityState(next(values))
+        bank = ({name: next(values) for name in _ONLINE_BANK_NAMES} if layer.read_bank else {})
+        recurrent = {name: next(values) for name in sorted(layer.capacity_recurrent)}
+        capacity_eligibility = {name: next(values) for name in sorted(layer.capacity_eligibility)}
+        layers.append(OnlineLayerState(
+            core_recurrent=core, core_eligibility=eligibility, long_recurrent=long,
+            long_eligibility=long_eligibility, read_bank=bank, capacity_recurrent=recurrent,
+            capacity_eligibility=capacity_eligibility,
+            capacity_contract=layer.capacity_contract,
+        ))
+    if next(values, None) is not None:
+        raise RuntimeError("online static state has tensors the template does not hold")
+    fields = dict(
+        stream_policy=template.stream_policy,
+        stream_ids=template.stream_ids,
+        pending_reset_mask=template.pending_reset_mask,
+        chunk_position=template.chunk_position,
+        accumulation_position=template.accumulation_position,
+        temporal_chunk_size=template.temporal_chunk_size,
+        eligibility_batch_mode=template.eligibility_batch_mode,
+        eligibility_lane_group_size=template.eligibility_lane_group_size,
+        schema_version=template.schema_version,
+    )
+    fields.update(metadata)
+    return OnlineTemporalState(layers=tuple(layers), **fields)
+
+
+class GraphedOnlineStep:
+    """CUDA-graph one online temporal-credit chunk (opt-in; eager stays default).
+
+    One replay runs a whole chunk: forward through every block, the loss,
+    backward with the core / long-read / Capacity eligibility replays, and the
+    carried-state advance, all against static buffers this object owns. The
+    next state is copied back into those buffers inside the graph, so replays
+    chain chunk to chunk with no Python and no host sync.
+
+    Contract (checked at build):
+
+    * every seq block reads a fixed-capacity online bank
+      (``block._online_bank_capacity``; set here from ``bank_capacity``). Its
+      static width is the full capacity: admission still decides membership
+      over every valid entry and nothing admitted is ever dropped; overflow is
+      a device-side hard failure.
+    * vectorized eligibility (one lane group), fixed chunk shape, inputs whose
+      length per update is a whole number of chunks.
+    * dense parameter gradients are accumulated in persistent buffers inside
+      the graph and installed by :meth:`install_gradients` (adding to any
+      existing ``.grad``); sparse Capacity rows use the framework's deferred
+      captured-row path and are finalized after each replay.
+
+    The math is the eager online step's; parity is checked against the eager
+    fixed-bank step (and that against the growing bank) by the test suite.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        temporal_state,
+        sample_inputs: Tensor,
+        sample_targets: Tensor,
+        *,
+        bank_capacity: int,
+        loss_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
+        warmup_iters: int = 2,
+    ) -> None:
+        from ..temporal_credit import _online_blocks
+        from ..model import allocate_fixed_online_bank
+
+        if not sample_inputs.is_cuda:
+            raise ValueError("GraphedOnlineStep requires CUDA inputs")
+        if temporal_state.eligibility_batch_mode != "vectorized":
+            raise ValueError("GraphedOnlineStep supports vectorized eligibility only")
+        if temporal_state.active_frames:
+            raise RuntimeError("cannot capture with a pending online replay")
+        _reject_capture_of_a_replicated_module(model)
+        self.model = model
+        self.chunk = int(sample_inputs.shape[1])
+        self.batch = int(sample_inputs.shape[0])
+        self.bank_capacity = int(bank_capacity)
+        if self.bank_capacity < self.chunk:
+            raise ValueError("bank_capacity must hold at least one chunk")
+        from .api import _default_loss, _result_declarations
+        self.loss_fn = loss_fn or _default_loss
+        if _result_declarations(model)[0]:
+            raise ValueError(
+                "GraphedOnlineStep does not capture component loss terms; use the eager step"
+            )
+        blocks = _online_blocks(model)
+        for block in blocks:
+            if getattr(block, "read_geometry", None) != "seq":
+                raise ValueError("GraphedOnlineStep requires seq read geometry in every block")
+            block._online_bank_capacity = self.bank_capacity
+        # Static state: our own buffers, each seq block with an empty fixed bank.
+        layers = []
+        for block, layer in zip(blocks, temporal_state.layers):
+            if not layer.read_bank:
+                layer = type(layer)(
+                    core_recurrent=layer.core_recurrent,
+                    core_eligibility=layer.core_eligibility,
+                    long_recurrent=layer.long_recurrent,
+                    long_eligibility=layer.long_eligibility,
+                    read_bank=allocate_fixed_online_bank(
+                        block, self.batch, self.bank_capacity,
+                        device=sample_inputs.device, dtype=layer.core_recurrent[0].dtype,
+                    ),
+                    capacity_recurrent=layer.capacity_recurrent,
+                    capacity_eligibility=layer.capacity_eligibility,
+                    capacity_contract=layer.capacity_contract,
+                )
+            elif int(layer.read_bank["write"].shape[1]) != self.bank_capacity:
+                raise ValueError("carried read bank does not have the fixed bank capacity")
+            layers.append(layer)
+        from dataclasses import replace
+
+        # The template's structure must be the layers WITH their fixed banks:
+        # it decides which carried tensors the static buffers hold.
+        template = replace(temporal_state, layers=tuple(layers), active_frames=())
+        self._template = template
+        self._state = [t.detach().clone().contiguous() for t in _online_state_tensors(template)]
+        # Fresh lane values for resets (bank: every slot invalid).
+        from ..temporal_credit import initial_online_temporal_state
+        fresh = initial_online_temporal_state(
+            model, self.batch, stream_policy=template.stream_policy,
+            stream_ids=template.stream_ids, device=sample_inputs.device,
+            dtype=template.layers[0].core_recurrent[0].dtype,
+            eligibility_dtype=template.layers[0].core_eligibility.dtype,
+        )
+        fresh_layers = [
+            type(layer)(
+                core_recurrent=layer.core_recurrent, core_eligibility=layer.core_eligibility,
+                long_recurrent=layer.long_recurrent, long_eligibility=layer.long_eligibility,
+                read_bank=allocate_fixed_online_bank(
+                    block, self.batch, self.bank_capacity, device=sample_inputs.device,
+                    dtype=layer.core_recurrent[0].dtype),
+                capacity_recurrent=layer.capacity_recurrent,
+                capacity_eligibility=layer.capacity_eligibility,
+                capacity_contract=layer.capacity_contract,
+            )
+            for block, layer in zip(blocks, fresh.layers)
+        ]
+        self._fresh = [t for layer in fresh_layers for t in _online_layer_tensors(layer)]
+        self._inputs = sample_inputs.detach().clone()
+        self._targets = sample_targets.detach().clone()
+        self._weight = torch.ones((), device=sample_inputs.device, dtype=torch.float32)
+        self._loss_total = torch.zeros((), device=sample_inputs.device, dtype=torch.float32)
+        self.parameters = [p for p in model.parameters() if p.requires_grad]
+        from .optimizer import capacity_sparse_parameters
+        sparse = set(capacity_sparse_parameters(model))
+        self._dense = [p for p in self.parameters if p not in sparse]
+        self._accumulators: dict[nn.Parameter, Tensor] = {}
+        self._chunks_since_reset = 0
+        self._build(int(warmup_iters))
+
+    # -- capture -----------------------------------------------------------
+    def _body(self) -> tuple[Tensor, Tensor]:
+        from ..temporal_credit import finalize_online_temporal_state
+
+        state = _online_state_from(self._template, self._state, active_frames=())
+        forward = getattr(self.model, "forward_sequence_online")
+        output, pending = forward(self._inputs, state)
+        loss = self.loss_fn(output, self._targets)
+        (loss * self._weight).backward()
+        completed = finalize_online_temporal_state(pending)
+        with torch.no_grad():
+            for static, value in zip(self._state, _online_state_tensors(completed)):
+                if static.data_ptr() != value.data_ptr():
+                    static.copy_(value)
+        return loss.detach(), output.detach()
+
+    def _build(self, warmup_iters: int) -> None:
+        from ..kernels import capacity as capacity_kernels
+
+        model = self.model
+        model.train()
+        snapshot = [t.clone() for t in self._state]
+        restore_scan = _suspend_nested_scan_graphs()
+        restore_recompute = _pin_capture_safe_recompute(model)
+        previous_defer = capacity_kernels._DEFER_ROWS
+        previous_slots = capacity_kernels._DEFER_SLOTS
+        capacity_kernels._DEFER_ROWS = True
+        capacity_kernels._DEFER_SLOTS = {}
+        try:
+            model.zero_grad(set_to_none=True)
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(max(1, warmup_iters)):
+                    # Each warmup starts from the build-time state: chained
+                    # warmups would advance (and could overflow) the fixed bank.
+                    for static, original in zip(self._state, snapshot):
+                        static.copy_(original)
+                    capacity_kernels._DEFER_SLOTS.clear()
+                    self._body()
+            torch.cuda.current_stream().wait_stream(side)
+            torch.cuda.synchronize()
+            capacity_kernels.finalize_capacity_gradients(model)
+            # Accumulators are allocated OUTSIDE the capture: a zero-fill
+            # recorded in the graph would reset them on every replay.
+            for parameter in self._dense:
+                gradient = parameter.grad
+                if gradient is None:
+                    continue
+                if gradient.is_sparse:
+                    raise RuntimeError("captured online step produced a sparse dense-group grad")
+                self._accumulators[parameter] = torch.zeros_like(gradient)
+            model.zero_grad(set_to_none=True)
+            for static, original in zip(self._state, snapshot):
+                static.copy_(original)
+            self.graph = torch.cuda.CUDAGraph()
+            capacity_kernels._DEFER_SLOTS.clear()
+            with torch.cuda.graph(self.graph):
+                loss, output = self._body()
+                self._loss = loss
+                self._output = output
+                self._loss_total.add_(loss * self._weight)
+                for parameter, accumulator in self._accumulators.items():
+                    if parameter.grad is None:
+                        raise RuntimeError("captured online step lost a parameter gradient")
+                    accumulator.add_(parameter.grad)
+        finally:
+            capacity_kernels._DEFER_ROWS = previous_defer
+            capacity_kernels._DEFER_SLOTS = previous_slots
+            restore_recompute()
+            restore_scan()
+        torch.cuda.synchronize()
+        # The capture's own execution recorded but did not run; clear grads and
+        # put the carried state back to the pre-capture snapshot.
+        model.zero_grad(set_to_none=True)
+        for static, original in zip(self._state, snapshot):
+            static.copy_(original)
+        for accumulator in self._accumulators.values():
+            accumulator.zero_()
+        self._loss_total.zero_()
+        # Capture consumed no rows, but its generation counters were bumped by
+        # nothing: mark every pending slot consumed at its current generation.
+        for parameter in model.parameters():
+            for pending in getattr(parameter, "_capacity_pending_rows", {}).values():
+                pending["consumed"] = int(pending["generation"].item())
+
+    # -- execution -----------------------------------------------------------
+    @property
+    def state(self):
+        """The carried state as an ``OnlineTemporalState`` view of the static buffers."""
+        return _online_state_from(self._template, self._state, active_frames=())
+
+    @torch.no_grad()
+    def reset(self, mask: Tensor | None = None) -> None:
+        """Reset every lane (``mask=None``) or the masked lanes to fresh state."""
+        for static, fresh in zip(self._state, self._fresh):
+            if mask is None:
+                static.copy_(fresh)
+            else:
+                lanes = mask.to(device=static.device, dtype=torch.bool).reshape(
+                    -1, *([1] * (static.dim() - 1)))
+                static.copy_(torch.where(lanes, fresh, static))
+
+    def chunk_step(self, inputs: Tensor, targets: Tensor, *, weight: float = 1.0) -> Tensor:
+        """Replay one chunk. Returns the chunk's (unweighted) loss as a device tensor."""
+        from ..kernels.capacity import finalize_capacity_gradients
+
+        if tuple(inputs.shape) != tuple(self._inputs.shape):
+            raise ValueError(f"graphed chunk expects inputs {tuple(self._inputs.shape)}")
+        self._inputs.copy_(inputs)
+        self._targets.copy_(targets)
+        self._weight.fill_(float(weight))
+        self.graph.replay()
+        finalize_capacity_gradients(self.model)
+        return self._loss
+
+    @torch.no_grad()
+    def install_gradients(self) -> None:
+        """Add the accumulated dense gradients to ``.grad``, then clear them."""
+        for parameter, accumulator in self._accumulators.items():
+            if parameter.grad is None:
+                parameter.grad = accumulator.clone()
+            else:
+                parameter.grad.add_(accumulator)
+            accumulator.zero_()
+
+    def backward_step(
+        self,
+        inputs: Tensor,
+        targets: Tensor,
+        *,
+        stream_reset_mask: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """The graphed counterpart of one online microbatch backward.
+
+        Applies the template's stream policy (``reset_each_batch`` resets every
+        lane; ``carry_lanes`` resets the masked lanes), runs every chunk, and
+        installs the gradients. Returns ``(weighted loss, last chunk output)``.
+        """
+        total = int(inputs.shape[1])
+        if total % self.chunk:
+            raise ValueError("graphed online inputs must be a whole number of chunks")
+        if self._template.stream_policy == "reset_each_batch":
+            self.reset()
+        elif stream_reset_mask is not None:
+            self.reset(stream_reset_mask)
+        self._loss_total.zero_()
+        weight = self.chunk / total
+        for start in range(0, total, self.chunk):
+            self.chunk_step(inputs[:, start:start + self.chunk],
+                            targets[:, start:start + self.chunk], weight=weight)
+        self.install_gradients()
+        return self._loss_total.clone(), self._output.clone()
+
+
+def make_graphed_online_step(
+    model: nn.Module,
+    temporal_state,
+    sample_inputs: Tensor,
+    sample_targets: Tensor,
+    *,
+    bank_capacity: int,
+    loss_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
+    warmup_iters: int = 2,
+) -> GraphedOnlineStep:
+    """Build a :class:`GraphedOnlineStep` (CUDA only)."""
+    return GraphedOnlineStep(
+        model, temporal_state, sample_inputs, sample_targets,
+        bank_capacity=bank_capacity, loss_fn=loss_fn, warmup_iters=warmup_iters,
+    )
+
+
+__all__ = ["GraphedOnlineStep", "make_graphed_online_step", "make_graphed_train_callable"]

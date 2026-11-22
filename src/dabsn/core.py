@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.distributed as torch_dist
 import torch.nn as nn
@@ -245,6 +247,26 @@ class DABSNCore(nn.Module):
             return result, (budget, energy, saturation)
         return result
 
+    def _native_cpu_inference(self, inputs: Tensor) -> bool:
+        """Whether a gradient-free BPTT call runs the native C++ CPU forward
+        directly (the registered op's own CPU kernel, without its per-call
+        dispatch and argument preparation). ``DABSN_CPU_INFER_DIRECT=0`` keeps
+        the registered op."""
+        if (
+            inputs.device.type != "cpu"
+            or inputs.dtype != torch.float32
+            or torch.is_grad_enabled()
+            or not bool(getattr(type(self), "_cpu_native_enabled", False))
+            or torch.compiler.is_compiling()
+            or os.environ.get("DABSN_CPU_INFER_DIRECT", "1") != "1"
+        ):
+            return False
+        if torch.is_autocast_enabled("cpu"):
+            return False
+        from torch._subclasses.fake_tensor import is_fake
+
+        return not is_fake(inputs)
+
     def _native_cpu_training(self, inputs: Tensor) -> bool:
         """Whether a BPTT call takes the native C++ CPU training scan."""
         if (
@@ -328,7 +350,21 @@ class DABSNCore(nn.Module):
 
             full = native_core_forward_train(self, inputs, initial_state=initial_state)
             outputs = full if return_cocktail else (*full[:5], *full[7:10])
+        elif not online and self._native_cpu_inference(inputs):
+            from .kernels.cpu import native_core_infer
+
+            outputs = native_core_infer(
+                self,
+                inputs,
+                initial_state,
+                return_tape=return_cocktail,
+                return_final_state=return_final_state,
+            )
         elif not online:
+            if inputs.is_cuda and self.training and torch.is_grad_enabled():
+                from .kernels.core_persistent import measure_core_route
+
+                measure_core_route(self, inputs)
             outputs = dabsn_core_scan_batched(
                 self.W(inputs),
                 self.Wg(inputs),

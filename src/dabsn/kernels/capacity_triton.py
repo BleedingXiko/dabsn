@@ -665,6 +665,130 @@ if triton is not None:
 
 
 if triton is not None:
+    # ---- Chunk-parallel retention scans -------------------------------------
+    # The retention recurrence z_row <- rho_row z_row + (1 - rho_row) act is
+    # linear with a constant factor per row, and a row only advances on the
+    # tokens routed to it. Over a time chunk, from a zero start, it therefore
+    # ends at  z_end = D * z_start + L  (D = product of rho over the chunk's
+    # updates of that row). Three passes: local (L, D) per chunk in parallel;
+    # a carry pass over chunks per row; an apply pass that replays each chunk
+    # from its true start. The reverse (credit) recurrence is the same in
+    # reverse time: dz_before = rho * dz_after + rho * gain * u.
+
+    @triton.jit
+    def _cscan_local_kernel(PRE, BUCKET, BIAS, R, ACT, LZ, LD, T: tl.constexpr,
+                            C: tl.constexpr, A: tl.constexpr, NC: tl.constexpr,
+                            CL: tl.constexpr, BA: tl.constexpr, MODE: tl.constexpr):
+        b = tl.program_id(0)
+        a = tl.program_id(1)*BA+tl.arange(0, BA)
+        am = a < A
+        ch = tl.program_id(2)
+        base = (b*NC+ch)*C
+        t0 = ch*CL
+        t1 = tl.minimum(T, t0+CL)
+        for t in range(t0, t1):
+            g = tl.load(BUCKET+b*T+t)
+            row = g*A+a
+            q = (b*T+t)*A+a
+            bias = _operand(tl.load(BIAS+row, am, 0).to(tl.float32), MODE)
+            act = _operand(libdevice.tanh(_operand(tl.load(PRE+q, am, 0)+bias, MODE)), MODE)
+            rho = 1/(1+libdevice.exp(-tl.load(R+row, am, 0).to(tl.float32)))
+            tl.store(ACT+q, act, am)
+            lz = tl.load(LZ+base+row, am, 0)
+            tl.store(LZ+base+row, rho*lz+(1-rho)*act, am)
+            tl.store(LD+base+row, rho*tl.load(LD+base+row, am, 1), am)
+
+    @triton.jit
+    def _cscan_carry_kernel(Z, LZ, LD, ZS, C: tl.constexpr, NC: tl.constexpr,
+                            BC: tl.constexpr, REVERSE: tl.constexpr):
+        # Forward: ZS[c] = start state of chunk c; Z <- final state.
+        # Reverse: ZS[c] = carry entering chunk c from later time; Z <- d(initial).
+        b = tl.program_id(0)
+        row = tl.program_id(1)*BC+tl.arange(0, BC)
+        rm = row < C
+        z = tl.load(Z+b*C+row, rm, 0)
+        for i in range(NC):
+            if REVERSE:
+                ch = NC-1-i
+            else:
+                ch = i
+            base = (b*NC+ch)*C
+            tl.store(ZS+base+row, z, rm)
+            z = tl.load(LD+base+row, rm, 1)*z+tl.load(LZ+base+row, rm, 0)
+        tl.store(Z+b*C+row, z, rm)
+
+    @triton.jit
+    def _cscan_apply_kernel(BUCKET, R, ACT, ZS, OLD, STATES, T: tl.constexpr,
+                            C: tl.constexpr, A: tl.constexpr, NC: tl.constexpr,
+                            CL: tl.constexpr, BA: tl.constexpr):
+        b = tl.program_id(0)
+        a = tl.program_id(1)*BA+tl.arange(0, BA)
+        am = a < A
+        ch = tl.program_id(2)
+        base = (b*NC+ch)*C
+        t0 = ch*CL
+        t1 = tl.minimum(T, t0+CL)
+        for t in range(t0, t1):
+            g = tl.load(BUCKET+b*T+t)
+            row = g*A+a
+            q = (b*T+t)*A+a
+            rho = 1/(1+libdevice.exp(-tl.load(R+row, am, 0).to(tl.float32)))
+            act = tl.load(ACT+q, am, 0)
+            prev = tl.load(ZS+base+row, am, 0)
+            state = rho*prev+(1-rho)*act
+            tl.store(ZS+base+row, state, am)
+            tl.store(OLD+q, prev, am)
+            tl.store(STATES+q, state, am)
+
+    @triton.jit
+    def _crev_local_kernel(U, GAIN, BUCKET, R, LZ, LD, T: tl.constexpr, C: tl.constexpr,
+                           A: tl.constexpr, NC: tl.constexpr, CL: tl.constexpr,
+                           BA: tl.constexpr):
+        b = tl.program_id(0)
+        a = tl.program_id(1)*BA+tl.arange(0, BA)
+        am = a < A
+        ch = tl.program_id(2)
+        base = (b*NC+ch)*C
+        gain = tl.load(GAIN).to(tl.float32)
+        t0 = ch*CL
+        t1 = tl.minimum(T, t0+CL)
+        for i in range(t1-t0):
+            t = t1-1-i
+            g = tl.load(BUCKET+b*T+t)
+            row = g*A+a
+            q = (b*T+t)*A+a
+            rho = 1/(1+libdevice.exp(-tl.load(R+row, am, 0).to(tl.float32)))
+            gz = gain*tl.load(U+q, am, 0)+tl.load(LZ+base+row, am, 0)
+            tl.store(LZ+base+row, gz*rho, am)
+            tl.store(LD+base+row, rho*tl.load(LD+base+row, am, 1), am)
+
+    @triton.jit
+    def _crev_apply_kernel(U, GAIN, BUCKET, R, ACT, OLD, ZS, CREDIT, DRE, T: tl.constexpr,
+                           C: tl.constexpr, A: tl.constexpr, NC: tl.constexpr,
+                           CL: tl.constexpr, BA: tl.constexpr):
+        b = tl.program_id(0)
+        a = tl.program_id(1)*BA+tl.arange(0, BA)
+        am = a < A
+        ch = tl.program_id(2)
+        base = (b*NC+ch)*C
+        gain = tl.load(GAIN).to(tl.float32)
+        t0 = ch*CL
+        t1 = tl.minimum(T, t0+CL)
+        for i in range(t1-t0):
+            t = t1-1-i
+            g = tl.load(BUCKET+b*T+t)
+            row = g*A+a
+            q = (b*T+t)*A+a
+            rho = 1/(1+libdevice.exp(-tl.load(R+row, am, 0).to(tl.float32)))
+            act = tl.load(ACT+q, am, 0)
+            prev = tl.load(OLD+q, am, 0)
+            gz = gain*tl.load(U+q, am, 0)+tl.load(ZS+base+row, am, 0)
+            tl.store(ZS+base+row, gz*rho, am)
+            tl.store(CREDIT+q, gz*((1-rho)*(1-act*act)), am)
+            tl.store(DRE+q, gz*rho*(1-rho)*(prev-act), am)
+
+
+if triton is not None:
     @triton.jit
     def _grouped_online_reverse_kernel(U, GAIN, BUCKET, R, ACT, OLD, Q, M, SB, SR,
                                        W, CI, DRE, ES, T: tl.constexpr, C: tl.constexpr,
@@ -835,6 +959,29 @@ def _low(tensor, operand_mode):
     return tensor.to(_LOW[operand_mode]) if operand_mode else tensor
 
 
+def _scan_chunks(b, t, a, c, device):
+    """Time chunks for the chunk-parallel scans: enough programs to fill the
+    device, chunks of >= 16 tokens, scratch (3 x b x chunks x C FP32) within
+    ``DABSN_CAPACITY_SCAN_BYTES`` (default 512 MiB). 1 means the sequential
+    kernels (already enough parallelism, or too short)."""
+    import os
+
+    if os.environ.get("DABSN_CAPACITY_CHUNKED_SCAN", "1") != "1":
+        return 1
+    from ._arch import sm_count
+
+    programs = b*triton.cdiv(a, SCAN_BA)
+    want = triton.cdiv(4*sm_count(device), max(1, programs))
+    budget = int(os.environ.get("DABSN_CAPACITY_SCAN_BYTES", str(1 << 29)))
+    cap = max(1, budget//max(1, 12*b*c))
+    # The per-chunk scratch spans all C rows; only rows routed in the chunk are
+    # touched. Keep it no larger than the tapes the scan writes anyway (chunks
+    # x C <= T x A): with few active of many stored rows, zero-filling the
+    # scratch cost more than the parallelism saved (measured, C=65536, A=64).
+    work = max(1, (t*a)//max(1, c))
+    return max(1, min(want, t//16, cap, work))
+
+
 @on_tensor_device
 def grouped_forward(x, key, bias, logit, value, gain, features, indices, sparse, operand_mode=0):
     """Ordinary-BPTT forward. ``features`` is updated in place to the final carry."""
@@ -847,9 +994,25 @@ def grouped_forward(x, key, bias, logit, value, gain, features, indices, sparse,
         # Operand modes round x (autocast input), key, state and value to the
         # operand dtype, so these two products run exactly on tensor cores.
         pre = _nt(_low(x, operand_mode), _low(key, operand_mode), grp, a, lowp=operand_mode)
-        _grouped_scan_kernel[(b, triton.cdiv(a, SCAN_BA))](pre, grp["bucket"], bias, logit, features,
-                                                      acts, old, states, t, c, a, SCAN_BA, operand_mode,
-                                                      num_warps=SCAN_WARPS)
+        nc = _scan_chunks(b, t, a, c, x.device)
+        if nc > 1:
+            cl = triton.cdiv(t, nc)
+            nc = triton.cdiv(t, cl)
+            lz = features.new_zeros((b, nc, c))
+            ld = features.new_ones((b, nc, c))
+            zs = torch.empty_like(lz)
+            grid = (b, triton.cdiv(a, SCAN_BA), nc)
+            _cscan_local_kernel[grid](pre, grp["bucket"], bias, logit, acts, lz, ld, t, c, a, nc,
+                                      cl, SCAN_BA, operand_mode, num_warps=SCAN_WARPS)
+            _cscan_carry_kernel[(b, triton.cdiv(c, 256))](features, lz, ld, zs, c, nc, 256, False,
+                                                         num_warps=4)
+            _cscan_apply_kernel[grid](grp["bucket"], logit, acts, zs, old, states, t, c, a, nc,
+                                      cl, SCAN_BA, num_warps=SCAN_WARPS)
+        else:
+            _grouped_scan_kernel[(b, triton.cdiv(a, SCAN_BA))](pre, grp["bucket"], bias, logit,
+                                                          features, acts, old, states, t, c, a,
+                                                          SCAN_BA, operand_mode,
+                                                          num_warps=SCAN_WARPS)
         out = _nn(states, _low(value, operand_mode), grp, s, gain, lowp=operand_mode)
     else:
         out = features.new_zeros((b, t, s))
@@ -881,8 +1044,24 @@ def grouped_backward(x, key, logit, value, gain, indices, acts, old, states, gou
         op_states = states.to(torch.bfloat16).to(states.dtype)
     gg = (op_states*u).sum()
     credit, dre = states.new_empty((b, t, a)), states.new_empty((b, t, a))
-    _grouped_reverse_kernel[(b, triton.cdiv(a, SCAN_BA))](u, gain, grp["bucket"], logit, acts, old, gp,
-                                                     credit, dre, t, c, a, SCAN_BA, num_warps=SCAN_WARPS)
+    nc = _scan_chunks(b, t, a, c, x.device)
+    if nc > 1:
+        cl = triton.cdiv(t, nc)
+        nc = triton.cdiv(t, cl)
+        lz = states.new_zeros((b, nc, c))
+        ld = states.new_ones((b, nc, c))
+        zs = torch.empty_like(lz)
+        grid = (b, triton.cdiv(a, SCAN_BA), nc)
+        _crev_local_kernel[grid](u, gain, grp["bucket"], logit, lz, ld, t, c, a, nc, cl, SCAN_BA,
+                                 num_warps=SCAN_WARPS)
+        _cscan_carry_kernel[(b, triton.cdiv(c, 256))](gp, lz, ld, zs, c, nc, 256, True,
+                                                     num_warps=4)
+        _crev_apply_kernel[grid](u, gain, grp["bucket"], logit, acts, old, zs, credit, dre, t, c,
+                                 a, nc, cl, SCAN_BA, num_warps=SCAN_WARPS)
+    else:
+        _grouped_reverse_kernel[(b, triton.cdiv(a, SCAN_BA))](u, gain, grp["bucket"], logit, acts,
+                                                         old, gp, credit, dre, t, c, a, SCAN_BA,
+                                                         num_warps=SCAN_WARPS)
     gv = _tn(states, gout_op, grp, gain, lowp=operand_mode)
     gk = _tn(credit, x_op, grp, lowp=operand_mode)
     gb, gr = states.new_empty((c,)), states.new_empty((c,))

@@ -1144,7 +1144,9 @@ def _batched_forward_tapes(
     # use the live activation compute dtype (BF16 on Ampere/Hopper, FP16 on
     # Turing when selected) or this tensor-core backend silently degenerates
     # into TF32/FP32.  Pointwise state remains FP32.
-    recurrent = torch.cat((Ug, A), dim=0).to(Wx.dtype).contiguous()
+    from .core_persistent import recurrent_operand
+
+    recurrent = recurrent_operand(Ug, A, Wx.dtype)
     # The state chain carries the activation dtype, so the ~30 elementwise ops
     # per step move half the bytes they did in FP32. `_forward_step` derives its
     # working precision from these tensors, so this one line is the policy.
@@ -1391,12 +1393,12 @@ class DABSNCoreScanBatched(torch.autograd.Function):
                 return torch.zeros_like(value, dtype=torch.float32)
             return grad_outputs[index].float()
 
-        from .core_persistent import persistent_backward, persistent_core_supported
+        from .core_persistent import persistent_backward, persistent_core_preferred
 
         # The persistent reverse reads incoming gradients in their own dtype and
         # skips absent ones, so the FP32 [B,T,H] copies are built only for the
-        # stepwise reverse below.
-        use_persistent = persistent_core_supported(Wx) and not torch.is_grad_enabled()
+        # stepwise reverse below. Same shape rule as the forward route.
+        use_persistent = persistent_core_preferred(Wx) and not torch.is_grad_enabled()
         final_offset = 7 if ctx.return_tape else 5
         if not use_persistent:
             gU = public_grad(0, U)
@@ -1419,7 +1421,9 @@ class DABSNCoreScanBatched(torch.autograd.Function):
             gen = torch.zeros_like(final_e, dtype=torch.float32)
             gcn = torch.zeros_like(final_c, dtype=torch.float32)
 
-        recurrent_backward = torch.cat((Ug, A), dim=0).to(Wx.dtype).contiguous()
+        from .core_persistent import recurrent_operand
+
+        recurrent_backward = recurrent_operand(Ug, A, Wx.dtype)
         lk, lr = log_kappa.float(), logit_recover.float()
         ks, ky, kb, kn, kbias = (x.float() for x in (k_s, k_y, k_b, k_n, k_bias))
         rs, ry, rb, rn, rbias = (x.float() for x in (r_s, r_y, r_b, r_n, r_bias))
@@ -1681,6 +1685,9 @@ def _core_scan_batched_setup(ctx, inputs, output) -> None:
         final_e,
         final_c,
     ) = output
+    # Undifferentiated outputs (e.g. the gate tape, the final state) arrive as
+    # None rather than materialized zeros; the reverse treats None as zero.
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         *inputs,
         trajectory,

@@ -118,6 +118,7 @@ def _fsdp1_worker(rank, rendezvous, device_type, kind="fsdp"):
                         assert not apply_optimizer_step(wrapped, optimizer, scaler=scaler)
                         for p, previous in zip(wrapped.parameters(), before):
                             torch.testing.assert_close(p, previous, atol=0, rtol=0)
+        dist.barrier()  # every rank done before teardown
     finally:
         dist.destroy_process_group()
 

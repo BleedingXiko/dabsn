@@ -99,15 +99,70 @@ _DEFAULT_CONFIG = {
 }
 
 
-def _config(kind: str, H: int) -> dict[str, int]:
+# Wide tiles for H > 128. Every program recomputes its score tile (q.k, and in
+# backward dO.v / dO.vnext) over the FULL width for its H-block of outputs, so
+# an H-split of nh blocks does nh times the score work. One block covering H
+# (up to 512; 512-wide blocks beyond) removes that redundancy; smaller BM/BN
+# keep the full-width accumulators within registers and shared memory.
+_WIDE_CONFIG = {
+    "fwd": {"BM": 16, "BN": 32, "BK": 64, "num_warps": 8, "num_stages": 1},
+    "query": {"BM": 32, "BN": 32, "BK": 64, "num_warps": 8, "num_stages": 1},
+    "bank": {"BM": 32, "BN": 16, "BK": 64, "num_warps": 8, "num_stages": 1},
+}
+_WIDE_MAX_BH = 512
+# Width 128 with IEEE FP32 operands (measured, L40, B4 T8192 fwd+bwd: 320 ms on
+# the default tiles -- the 128-row FP32 query tile spills -- vs 41 ms here).
+_NARROW_IEEE_CONFIG = {
+    "fwd": {"BM": 32, "BN": 32, "BK": 64, "num_warps": 4, "num_stages": 1},
+    "query": {"BM": 64, "BN": 32, "BK": 64, "num_warps": 4, "num_stages": 1},
+    "bank": {"BM": 32, "BN": 32, "BK": 64, "num_warps": 4, "num_stages": 1},
+}
+# Width <= 256 (measured, L40, ieee/tf32/bf16 alike): taller key and query
+# tiles win; the 512-wide accumulators no longer constrain them.
+_MID_CONFIG = {
+    "fwd": {"BM": 16, "BN": 64, "BK": 64, "num_warps": 8, "num_stages": 1},
+    "query": {"BM": 64, "BN": 32, "BK": 64, "num_warps": 8, "num_stages": 1},
+    "bank": {"BM": 32, "BN": 32, "BK": 64, "num_warps": 8, "num_stages": 1},
+}
+
+
+# 16-bit operands at widths 256 and 512 (measured, RTX 4090 / Ada, fwd+bwd,
+# all-admitted seq read; plans/speed-harness/results/round2_tune16.jsonl): two
+# pipeline stages win. Width 512: 1.05x at B32 T512, 1.19x at B8 T4096.
+# Width 256: 1.52x at B64 T256, 0.98x at B8 T2048. Other widths unchanged.
+_WIDE16_CONFIG = {
+    "fwd": {"BM": 16, "BN": 64, "BK": 64, "num_warps": 8, "num_stages": 2},
+    "query": {"BM": 64, "BN": 32, "BK": 64, "num_warps": 8, "num_stages": 2},
+    "bank": {"BM": 32, "BN": 32, "BK": 64, "num_warps": 8, "num_stages": 2},
+}
+_MID16_CONFIG = {
+    "fwd": {"BM": 32, "BN": 64, "BK": 64, "num_warps": 4, "num_stages": 2},
+    "query": {"BM": 64, "BN": 32, "BK": 64, "num_warps": 4, "num_stages": 2},
+    "bank": {"BM": 64, "BN": 32, "BK": 64, "num_warps": 4, "num_stages": 2},
+}
+
+
+def _config(kind: str, H: int, dtype: torch.dtype | None = None) -> dict[str, int]:
     import json
     import os
 
+    width = max(16, triton.next_power_of_2(H))
     cfg = dict(_DEFAULT_CONFIG[kind])
     override = os.environ.get("DABSN_READ_FLASH_CONFIG")
+    # Measured (L40): 16-bit operands at width <= 256 are fastest on the
+    # default tiles (the wider ones were 0.8x); FP32 gains 1.3-4x from them.
+    sixteen = dtype in (torch.float16, torch.bfloat16)
+    if width > cfg.get("BH", width) and not override and not (sixteen and width <= 256):
+        cfg.update((_MID_CONFIG if width <= 256 else _WIDE_CONFIG)[kind])
+        cfg["BH"] = min(width, _WIDE_MAX_BH)
+    elif (width == 128 and not override and not sixteen
+          and _input_precision() == "ieee"):
+        cfg.update(_NARROW_IEEE_CONFIG[kind])
+    if sixteen and not override and width in (256, 512):
+        cfg.update((_MID16_CONFIG if width == 256 else _WIDE16_CONFIG)[kind])
+        cfg["BH"] = width
     if override:
         cfg.update(json.loads(override).get(kind, {}))
-    width = max(16, triton.next_power_of_2(H))
     cfg["BK"] = min(cfg["BK"], width)
     if "BH" in cfg:
         cfg["BH"] = min(cfg["BH"], width)
@@ -119,8 +174,17 @@ _WORKING: dict[tuple, dict[str, int]] = {}
 
 def _shrink(cfg: dict[str, int]) -> dict[str, int] | None:
     cfg = dict(cfg)
+    wide = cfg.get("BH", 16) > 128
     if cfg["num_stages"] > 1:
         cfg["num_stages"] = 1
+    elif wide and cfg["BN"] > 16:
+        # Wide tiles: give up key/query tile before H-block width, which is
+        # what keeps the score tile from being recomputed per H-block.
+        cfg["BN"] //= 2
+    elif wide and cfg["BM"] > 16:
+        cfg["BM"] //= 2
+    elif wide and cfg["BK"] > 16:
+        cfg["BK"] //= 2
     elif cfg.get("BH", 16) > 32:
         cfg["BH"] //= 2
     elif cfg["BN"] > 16:
@@ -138,8 +202,8 @@ def _launch(kind: str, H: int, dtype: torch.dtype, gather: bool, launch) -> None
     """Launch with the tuned tiles, shrinking them if a GPU/dtype lacks the
     shared memory (FP32 operands need twice the 16-bit footprint). The working
     tiles are cached per kernel, width, operand dtype and bank addressing."""
-    key = (kind, max(16, triton.next_power_of_2(H)), dtype, gather)
-    cfg = _WORKING.get(key) or _config(kind, H)
+    key = (kind, max(16, triton.next_power_of_2(H)), dtype, gather, _input_precision())
+    cfg = _WORKING.get(key) or _config(kind, H, dtype)
     while True:
         try:
             launch(cfg)
@@ -410,10 +474,10 @@ if _HAS_TRITON:
 
     @triton.jit
     def _bwd_bank_kernel(Q, QN, K, KN, V, VN, KROW, NROW, DO, CQ, CK, KB, POS, SCALE, SG, PG, IG,
-                         CG, LSE, E, DK, DV, DVN, DKB, DCK, T, N, S, H, SEQ: tl.constexpr,
+                         CG, LSE, E, DK, DV, DVN, DKB, DCK, ROWLO, T, N, S, H, SEQ: tl.constexpr,
                          GATHER: tl.constexpr, NORM: tl.constexpr, BM: tl.constexpr,
                          BN: tl.constexpr, BK: tl.constexpr, BH: tl.constexpr,
-                         IP: tl.constexpr):
+                         IP: tl.constexpr, PARTIAL: tl.constexpr = False):
         # Per bank entry: dk (w.r.t. the normalized key), dv, dnext, d(bias+admission), dck.
         pid = tl.program_id(0)
         nh = tl.cdiv(H, BH)
@@ -449,7 +513,16 @@ if _HAS_TRITON:
             m_lo = (tl.maximum(tl.minimum(first, T), 0) // BM) * BM
         else:
             m_lo = 0
-        for m0 in range(m_lo, T, BM):
+        m_hi = T
+        if PARTIAL:
+            # Only source rows >= ROWLO[b] carry gradient (the current online
+            # chunk; earlier rows are carried and detached). A tile none of whose
+            # key or next rows reach ROWLO needs only the bias/cocktail column
+            # sums, which the hb == 0 program alone stores.
+            lo = tl.load(ROWLO + b64)
+            need = tl.max(tl.where(cmask & (nrow >= lo), 1, 0), 0) > 0
+            m_hi = tl.where(need | (hb == 0), T, m_lo)
+        for m0 in range(m_lo, m_hi, BM):
             rows = m0 + tl.arange(0, BM)
             rmask = rows < T
             lim_a, lim_i = _limits(rows, T, SEQ)
@@ -463,11 +536,23 @@ if _HAS_TRITON:
             g, gp = _grad_scores(w_s, w_p, w_i, u, un, E, b64, rows, rmask, T, sg, pg, ig)
             qo = b64 * T * H + rows[:, None] * H + hv[None, :]
             qm = rmask[:, None] & hvm[None, :]
-            q = tl.load(Q + qo, qm, 0.0)
-            do = tl.load(DO + qo, qm, 0.0)
-            dk = tl.dot(tl.trans((g * iq[:, None]).to(q.dtype)), q, dk, input_precision=IP)
-            dv = tl.dot(tl.trans((sg * w_s + pg * w_p).to(do.dtype)), do, dv, input_precision=IP)
-            dvn = tl.dot(tl.trans((ig * w_i).to(do.dtype)), do, dvn, input_precision=IP)
+            if PARTIAL:
+                if need:
+                    q = tl.load(Q + qo, qm, 0.0)
+                    do = tl.load(DO + qo, qm, 0.0)
+                    dk = tl.dot(tl.trans((g * iq[:, None]).to(q.dtype)), q, dk,
+                                input_precision=IP)
+                    dv = tl.dot(tl.trans((sg * w_s + pg * w_p).to(do.dtype)), do, dv,
+                                input_precision=IP)
+                    dvn = tl.dot(tl.trans((ig * w_i).to(do.dtype)), do, dvn,
+                                 input_precision=IP)
+            else:
+                q = tl.load(Q + qo, qm, 0.0)
+                do = tl.load(DO + qo, qm, 0.0)
+                dk = tl.dot(tl.trans((g * iq[:, None]).to(q.dtype)), q, dk, input_precision=IP)
+                dv = tl.dot(tl.trans((sg * w_s + pg * w_p).to(do.dtype)), do, dv,
+                            input_precision=IP)
+                dvn = tl.dot(tl.trans((ig * w_i).to(do.dtype)), do, dvn, input_precision=IP)
             dkb += tl.sum(g, 0)
             cqb = CQ + b64 * T * 4 + rows * 4
             dck0 += tl.sum(gp * tl.load(cqb + 0, rmask, 0.0)[:, None], 0)
@@ -587,7 +672,7 @@ def _launch_forward(q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal, mode
 
 @on_tensor_device
 def _launch_backward(do, q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal, lse, reads,
-                     mode, ip, gather):
+                     mode, ip, gather, rowlo=None):
     """Per-entry gradients: dq (normalized query), dk (normalized key), dv, dnext,
     d(bias+admission), dck, dcq, and the five scalar gradients."""
     B, T, H = q.shape
@@ -627,7 +712,8 @@ def _launch_backward(do, q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal,
     def launch_bank(cfg):
         _bwd_bank_kernel[(B * triton.cdiv(N, cfg["BN"]) * triton.cdiv(H, cfg["BH"]),)](
             q, qn, k, kn, v, vn, krow, nrow, do, cq, ck, kb, pos, scal[0:1], scal[1:2],
-            scal[2:3], scal[3:4], scal[4:5], lse, e, dk, dv, dvn, dkb, dck, T, N, S, H,
+            scal[2:3], scal[3:4], scal[4:5], lse, e, dk, dv, dvn, dkb, dck,
+            pos if rowlo is None else rowlo, T, N, S, H, PARTIAL=rowlo is not None,
             **common, **cfg)
 
     _launch("bank", H, q.dtype, gather, launch_bank)
@@ -870,6 +956,170 @@ def admitted_three_way_read_tokens(
     return out.to(expression.dtype)
 
 
+# ---------------------------------------------------------------------------
+# ABI 3: query rows against a separate bank source (online / carried banks).
+# Bank rows are addressed by index and normalized inside the kernels, exactly as
+# the per-token ABI does for a sequence's own bank, so no gathered key, write or
+# next-write copy is built or saved for backward.
+# ---------------------------------------------------------------------------
+def _norm_back_rows(x: Tensor, norm: Tensor, dy: Tensor) -> Tensor:
+    """Gradient of ``x / max(|x|, eps)`` given ``dy`` (same formula as the kernels)."""
+    inv = 1.0 / norm.clamp_min(_EPS)
+    coef = torch.where(norm > _EPS, (x * dy).sum(-1) * inv * inv, torch.zeros_like(norm))
+    return (dy - x * coef.unsqueeze(-1)) * inv.unsqueeze(-1)
+
+
+@torch.library.custom_op("dabsn::admitted_read_bank", mutates_args=())
+def _bank_op(x: Tensor, w: Tensor, cq: Tensor, ck: Tensor, kba: Tensor, krow: Tensor,
+             nrow: Tensor, pos: Tensor, scal: Tensor, rowlo: Tensor, mode: int, ip: int,
+             save: bool) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    xn = torch.linalg.vector_norm(x, dim=-1, dtype=torch.float32)
+    wn = torch.linalg.vector_norm(w, dim=-1, dtype=torch.float32)
+    out, lse, reads = _launch_forward(x, xn, w, wn, w, w, krow, nrow, cq, ck, kba, pos, scal,
+                                      mode, ip, save, True)
+    return out, lse, reads, xn, wn
+
+
+@_bank_op.register_fake
+def _bank_fake(x, w, cq, ck, kba, krow, nrow, pos, scal, rowlo, mode, ip, save):
+    B, T, H = x.shape
+    f = torch.float32
+    return (torch.empty_like(x), x.new_empty((B, 3, T), dtype=f),
+            x.new_empty((B, 3, T, H) if save else (0,), dtype=f),
+            x.new_empty((B, T), dtype=f), w.new_empty(w.shape[:2], dtype=f))
+
+
+@torch.library.custom_op("dabsn::admitted_read_bank_backward", mutates_args=())
+def _bank_backward_op(do: Tensor, x: Tensor, w: Tensor, cq: Tensor, ck: Tensor, kba: Tensor,
+                      krow: Tensor, nrow: Tensor, pos: Tensor, scal: Tensor, rowlo: Tensor,
+                      lse: Tensor, reads: Tensor, xn: Tensor, wn: Tensor, mode: int, ip: int
+                      ) -> List[Tensor]:
+    B, S, H = w.shape
+    dq, dk, dv, dvn, dkb, dck, dcq, dscal = _launch_backward(
+        do, x, xn, w, wn, w, w, krow, nrow, cq, ck, kba, pos, scal, lse, reads, mode, ip, True,
+        rowlo=rowlo if rowlo.numel() else None)
+    dx = _norm_back_rows(x.float(), xn, dq)
+    kr = krow.long()
+    nr = nrow.long()
+    rows = kr.unsqueeze(-1).expand(-1, -1, H)
+    # Entry n reads key/value row krow[n] and next-value row nrow[n]. Rows are
+    # distinct within a lane (a front-packed admitted order), so each scatter
+    # writes a row at most once except the clamped final next row.
+    dk_raw = _norm_back_rows(torch.gather(w, 1, rows).float(), torch.gather(wn, 1, kr), dk)
+    dw = torch.zeros((B, S, H), device=w.device, dtype=torch.float32)
+    dw.scatter_add_(1, rows, dk_raw + dv)
+    dw.scatter_add_(1, nr.unsqueeze(-1).expand(-1, -1, H), dvn)
+    dkba = torch.zeros((B, S), device=w.device, dtype=torch.float32).scatter_add_(1, kr, dkb)
+    dck_src = torch.zeros((B, S, 4), device=w.device, dtype=torch.float32).scatter_add_(
+        1, kr.unsqueeze(-1).expand(-1, -1, 4), dck)
+    return [dx, dw, dcq, dck_src, dkba, dscal]
+
+
+@_bank_backward_op.register_fake
+def _bank_backward_fake(do, x, w, cq, ck, kba, krow, nrow, pos, scal, rowlo, lse, reads, xn, wn,
+                        mode, ip):
+    f = torch.float32
+    return [x.new_empty(x.shape, dtype=f), w.new_empty(w.shape, dtype=f),
+            cq.new_empty(cq.shape, dtype=f), ck.new_empty(ck.shape, dtype=f),
+            kba.new_empty(kba.shape, dtype=f), scal.new_empty((5,), dtype=f)]
+
+
+def _bank_setup(ctx, inputs, output) -> None:
+    ctx.save_for_backward(*inputs[:10], output[1], output[2], output[3], output[4])
+    ctx.mode, ctx.ip = int(inputs[10]), int(inputs[11])
+
+
+@on_tensor_device
+def _bank_backward(ctx, grad_out: Tensor, *_unused):
+    x, w, cq, ck, kba, krow, nrow, pos, scal, rowlo, lse, reads, xn, wn = ctx.saved_tensors
+    dx, dw, dcq, dck, dkba, dscal = _bank_backward_op(
+        grad_out.to(x.dtype).contiguous(), x, w, cq, ck, kba, krow, nrow, pos, scal, rowlo, lse,
+        reads, xn, wn, ctx.mode, ctx.ip)
+    return (dx.to(x.dtype), dw.to(w.dtype), dcq, dck, dkba, None, None, None, dscal, None, None,
+            None, None)
+
+
+torch.library.register_autograd(_bank_op, _bank_backward, setup_context=_bank_setup)
+
+
+def admitted_three_way_read_bank(
+    expression: Tensor,
+    bank_write: Tensor,
+    query_cocktail: Tensor,
+    bank_cocktail: Tensor,
+    bank_key_admission: Tensor,
+    scale: Tensor,
+    bank_idx: Tensor,
+    bank_pos: Tensor,
+    bank_valid: Tensor,
+    *,
+    short_gain: Tensor,
+    pad_gain: Tensor,
+    induct_gain: Tensor,
+    cocktail_gain: Tensor,
+    grad_rows_from: Tensor | None = None,
+) -> Tensor:
+    """Fused seq read of query rows against a separate bank source.
+
+    ``expression`` [B,T,H] is the raw query, ``bank_write`` [B,S,H] the raw bank
+    rows (keys are their normalized rows, values the rows, next values the
+    following rows), ``bank_cocktail`` [B,S,4] and ``bank_key_admission`` [B,S]
+    per bank row. ``bank_idx`` [B,N] lists the admitted rows in bank order,
+    ``bank_pos`` [B,N] their positions relative to query row 0 (negative for
+    carried entries) and ``bank_valid`` [B,N] which of them are admitted. Same
+    values and gradients as gathering the bank and calling the compact read.
+
+    ``grad_rows_from`` [B] (optional): only bank rows at or after this index
+    carry gradient (the current online chunk); key/value/next-value gradients of
+    earlier, detached rows are not formed. Bias and cocktail gradients -- which
+    reach parameters through every row -- are always complete."""
+    T = expression.shape[1]
+    S = bank_write.shape[1]
+    dt = _operand_dtype(expression)
+    f32 = torch.float32
+    krow = bank_idx.to(torch.int32).contiguous()
+    nrow = (bank_idx + 1).clamp_(max=S - 1).to(torch.int32).contiguous()
+    pos = torch.where(bank_valid, bank_pos, torch.full_like(bank_pos, _INVALID)).to(
+        torch.int32).contiguous()
+    tensors = (expression, bank_write, query_cocktail, bank_cocktail, bank_key_admission, scale,
+               short_gain, pad_gain, induct_gain, cocktail_gain)
+    save = torch.is_grad_enabled() and any(t.requires_grad for t in tensors)
+    del T
+    out = _bank_op(
+        expression.to(dt).contiguous(),
+        bank_write.to(dt).contiguous(),
+        query_cocktail.to(f32).contiguous(),
+        bank_cocktail.to(f32).contiguous(),
+        bank_key_admission.to(f32).contiguous(),
+        krow,
+        nrow,
+        pos,
+        _f32_scalars(scale, short_gain, pad_gain, induct_gain, cocktail_gain),
+        (krow.new_empty(0) if grad_rows_from is None
+         else grad_rows_from.to(device=krow.device, dtype=torch.int32).contiguous()),
+        0,
+        0 if dt != f32 or _input_precision() == "ieee" else 1,
+        save,
+    )[0]
+    return out.to(expression.dtype)
+
+
+def bank_read_supported(expression: Tensor, bank_write: Tensor) -> bool:
+    return (
+        _HAS_TRITON
+        and expression.is_cuda
+        and _operand_dtype_ok(expression)
+        and expression.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and bank_write.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and expression.dim() == 3
+        and bank_write.dim() == 3
+        and bank_write.shape[0] == expression.shape[0]
+        and bank_write.shape[2] == expression.shape[2]
+        and bank_write.shape[1] >= 1
+        and expression.shape[1] >= 1
+    )
+
+
 def token_read_supported(expression: Tensor, write: Tensor) -> bool:
     return (
         _HAS_TRITON
@@ -884,8 +1134,10 @@ def token_read_supported(expression: Tensor, write: Tensor) -> bool:
 
 
 __all__ = [
+    "admitted_three_way_read_bank",
     "admitted_three_way_read_flash",
     "admitted_three_way_read_tokens",
+    "bank_read_supported",
     "flash_read_supported",
     "token_read_supported",
 ]

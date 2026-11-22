@@ -98,7 +98,8 @@ def finalize_capacity_gradients(module):
             rows, inverse = torch.unique(indices, sorted=True, return_inverse=True)
             reduced = _row_reduce(inverse, values, rows.numel()).to(parameter.dtype)
             parameter.grad = torch.sparse_coo_tensor(rows[None], reduced,
-                size=parameter.shape, is_coalesced=True, check_invariants=False)
+                size=parameter.shape, device=reduced.device, is_coalesced=True,
+                check_invariants=False)
             pending["consumed"] = generation
 
 
@@ -117,13 +118,17 @@ def _load_cpu():
         raise RuntimeError(f"Capacity CPU extension unavailable: {_ERROR}")
     try:
         from torch.utils.cpp_extension import load
-        from .cpu import _prepare_cpp_build_env
+        from .cpu import _prepare_cpp_build_env, clear_stale_build_lock, native_cflags
         _prepare_cpp_build_env()
-        directory = Path(os.environ["TORCH_EXTENSIONS_DIR"]) / "dabsn_capacity_cpu"
+        march, suffix = native_cflags()
+        directory = Path(os.environ["TORCH_EXTENSIONS_DIR"]) / f"dabsn_capacity_cpu{suffix}"
         directory.mkdir(parents=True, exist_ok=True)
-        _EXT = load("dabsn_capacity_cpu", [str(Path(__file__).with_name("capacity_cpu.cpp"))],
+        clear_stale_build_lock(str(directory))
+        _EXT = load(f"dabsn_capacity_cpu{suffix}",
+                    [str(Path(__file__).with_name("capacity_cpu.cpp"))],
                     build_directory=str(directory),
-                    extra_cflags=["-O3", "-std=c++17", "-ffp-contract=off"], verbose=False)
+                    extra_cflags=["-O3", "-std=c++17", "-ffp-contract=off", *march],
+                    verbose=False)
     except Exception as exc:
         _ERROR = f"{type(exc).__name__}: {exc}"
         raise RuntimeError(f"Capacity CPU extension unavailable: {_ERROR}") from exc
@@ -451,7 +456,8 @@ class _CapacityScan(torch.autograd.Function):
                 grad = None
             elif ctx.sparse and ctx.online:
                 grad = torch.sparse_coo_tensor(rows[None], grad.to(ctx.original_dtypes[i]), size=shape,
-                                               is_coalesced=True, check_invariants=False)
+                                               device=grad.device, is_coalesced=True,
+                                               check_invariants=False)
             elif ctx.sparse and row_totals:
                 # The kernel already summed every selected event into its row.
                 grad = grad.to(ctx.original_dtypes[i])

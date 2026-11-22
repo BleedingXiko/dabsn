@@ -11,6 +11,16 @@ from torch import Tensor
 
 from .core import DABSNCore
 
+def _capturing_on(tensor) -> bool:
+    """True while a CUDA graph is being captured on the current stream."""
+    return (
+        tensor is not None
+        and tensor.is_cuda
+        and torch.cuda.is_available()
+        and bool(torch.cuda.is_current_stream_capturing())
+    )
+
+
 CORE_ELIGIBILITY_SCHEMA_VERSION = 1
 LONG_READ_ELIGIBILITY_SCHEMA_VERSION = 1
 ONLINE_TEMPORAL_STATE_SCHEMA_VERSION = 1
@@ -1183,7 +1193,7 @@ def _core_step_local_vjp_analytic(
     gradient_budget = gradient_budget - gradient_difference
     # PyTorch's hardsigmoid backward uses the float32-rounded 1/6 constant even
     # for float64 inputs. Match that oracle (and the native C++ `1.0f / 6.0f`).
-    hard_slope = torch.tensor(1.0 / 6.0, dtype=torch.float32, device=device).to(dtype)
+    hard_slope = torch.full((), 1.0 / 6.0, dtype=torch.float32, device=device).to(dtype)
     hard_gradient = ((gate_pre > -3.0) & (gate_pre < 3.0)).to(dtype) * hard_slope
     gradient_gate_pre = gradient_gate * hard_gradient
 
@@ -1265,21 +1275,55 @@ def _budget_trace_weights(jbb, incoming_budget):
     return response, multiplier, future_response, suffix
 
 
-def _contract_budget_trace(initial, coefficient, inputs, weights):
+def _add_gradient(gradients: dict, parameter, value: Tensor) -> None:
+    """Accumulate one gradient contribution in FP32 (or wider). The first
+    contribution is adopted (copied only when it is a view of another
+    tensor) instead of being added onto a zero buffer: 0 + g is g exactly."""
+    value = value.to(torch.promote_types(parameter.dtype, torch.float32))
+    current = gradients.get(parameter)
+    if current is None:
+        gradients[parameter] = value.clone() if value._base is not None else value
+    else:
+        current.add_(value)
+
+
+def _finish_gradients(core, gradients: dict) -> dict:
+    """Every core parameter, in its own dtype; zeros where nothing contributed."""
+    out = {}
+    for parameter in core.parameters():
+        value = gradients.get(parameter)
+        if value is None:
+            value = torch.zeros_like(parameter,
+                                     dtype=torch.promote_types(parameter.dtype, torch.float32))
+        out[parameter] = value.to(parameter.dtype)
+    return out
+
+
+def _contract_budget_trace(initial, coefficient, inputs, weights, *, low_operands=False):
     """Touch a full matrix trace once per chunk, not once per time step.
 
     The summed rank-one updates are BLAS matrix products. No division by a
     transition/prefix product is used, so zero and negative transitions work.
+    ``low_operands`` (opt-in, ``DABSN_ONLINE_OPERANDS=bf16``): the two update
+    products take bf16 operands with FP32 accumulation; the trace stays FP32.
     """
     boundary_response, final_multiplier, future_response, suffix = weights
     batch, steps, state = coefficient.shape
-    # baddbmm avoids materializing a separate B*S*I sum of rank-one updates.
-    final = torch.baddbmm(
-        initial * final_multiplier.unsqueeze(-1),
-        (coefficient * suffix).transpose(1, 2),
-        inputs,
-    )
+    # The decayed trace is formed once and the chunk's rank-one updates are
+    # accumulated into it in place: out-of-place ``baddbmm`` copies its input
+    # into the result before the same beta=1 GEMM, so this skips one full
+    # read and write of the [B, S, I] trace with identical arithmetic.
+    final = initial * final_multiplier.unsqueeze(-1)
     gradient = torch.einsum("bs,bsi->si", boundary_response, initial)
+    if low_operands:
+        bf = torch.bfloat16
+        final.add_(torch.bmm((coefficient * suffix).transpose(1, 2).to(bf), inputs.to(bf),
+                             out_dtype=torch.float32))
+        gradient.add_(torch.mm((coefficient * future_response).reshape(batch * steps, state).T
+                               .to(bf), inputs.reshape(batch * steps, inputs.shape[-1]).to(bf),
+                               out_dtype=torch.float32))
+        return final.contiguous(), gradient
+    final.baddbmm_((coefficient * suffix).transpose(1, 2), inputs)
     gradient.addmm_(
         (coefficient * future_response).reshape(batch * steps, state).T,
         inputs.reshape(batch * steps, inputs.shape[-1]),
@@ -1342,8 +1386,7 @@ def core_online_replay_contracted(core, tape, signal_grads, eligibility_state):
         expression * slope * core.Ug.weight.detach().diagonal().to(dtype)
         + gate * core.A.weight.detach().diagonal().to(dtype)
     )
-    gradients = {parameter: torch.zeros_like(parameter, dtype=torch.promote_types(parameter.dtype, torch.float32))
-                 for parameter in core.parameters()}
+    gradients: dict = {}
     matrices = []
     for parameter, initial, coefficient, inputs in (
         (core.W.weight, eligibility_state.w_budget, coefficient_w, x),
@@ -1353,18 +1396,17 @@ def core_online_replay_contracted(core, tape, signal_grads, eligibility_state):
     ):
         final, gradient = _contract_budget_trace(initial, coefficient, inputs, weights)
         matrices.append(final)
-        gradients[parameter].add_(gradient.to(gradients[parameter].dtype))
+        _add_gradient(gradients, parameter, gradient)
     for index, name in enumerate(CORE_LOCAL_PARAMETER_NAMES):
-        parameter = core.get_parameter(name)
-        gradients[parameter].add_(local_gradient[:, index].to(gradients[parameter].dtype))
+        _add_gradient(gradients, core.get_parameter(name), local_gradient[:, index])
     for index, name in enumerate(CORE_GLOBAL_PARAMETER_NAMES):
         parameter = core.get_parameter(name)
-        gradients[parameter].add_(global_gradient[index].reshape_as(parameter).to(gradients[parameter].dtype))
+        _add_gradient(gradients, parameter, global_gradient[index].reshape_as(parameter))
     for parameter, gradient in direct.items():
-        gradients[parameter].add_(gradient.to(gradients[parameter].dtype))
+        _add_gradient(gradients, parameter, gradient)
     return (
         CoreEligibilityState(*matrices, local, global_),
-        {parameter: gradient.to(parameter.dtype) for parameter, gradient in gradients.items()},
+        _finish_gradients(core, gradients),
         input_gradient.reshape_as(tape.inputs).to(tape.inputs.dtype),
     )
 
@@ -1487,7 +1529,8 @@ class _OnlineCoreAutogradBoundary(torch.autograd.Function):
             None if trajectory_gradient is None else trajectory_gradient[..., state:]
         )
         final_gradients = output_gradients[7:10]
-        if any(
+        # Validation only; the host sync it needs is illegal under CUDA-graph capture.
+        if not _capturing_on(trajectory_gradient) and any(
             gradient is not None and bool(torch.count_nonzero(gradient).item())
             for gradient in final_gradients
         ):
@@ -2988,7 +3031,8 @@ class _OnlineLongReadAutogradBoundary(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, output_gradient, *final_gradients):
-        if any(
+        # Validation only; the host sync it needs is illegal under CUDA-graph capture.
+        if not _capturing_on(output_gradient) and any(
             gradient is not None and bool(torch.count_nonzero(gradient).item())
             for gradient in final_gradients
         ):

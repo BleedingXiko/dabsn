@@ -125,6 +125,116 @@ class _InlineMLPView(_DABSNWorldView):
         return block(inputs, _mlp_only=True)
 
 
+class _WriteBankRows(torch.autograd.Function):
+    """Write one chunk's rows into a persistent online bank buffer in place.
+
+    ``buffer`` is detached carried storage; ``rows`` carries the chunk's
+    gradient. The returned tensor is the buffer itself (marked dirty), so the
+    read sees the whole bank without a copy, while backward routes the bank
+    gradient to the chunk rows only -- O(chunk), never O(capacity) autograd.
+    """
+
+    @staticmethod
+    def forward(ctx, buffer: Tensor, rows: Tensor, slots: Tensor) -> Tensor:
+        index = slots.view(*slots.shape, *([1] * (rows.dim() - 2))).expand_as(rows)
+        buffer.scatter_(1, index, rows.detach().to(buffer.dtype))
+        ctx.mark_dirty(buffer)
+        ctx.save_for_backward(index)
+        ctx.rows_dtype = rows.dtype
+        return buffer
+
+    @staticmethod
+    def backward(ctx, grad: Tensor):
+        (index,) = ctx.saved_tensors
+        return None, grad.gather(1, index).to(ctx.rows_dtype), None
+
+
+_FIXED_BANK_NAMES = (
+    "write",
+    "novelty_mean",
+    "plasticity_mean",
+    "energy_mean",
+    "saturation_mean",
+    "valid",
+    "position",
+)
+
+
+def allocate_fixed_online_bank(
+    block: "DABSNBlock",
+    batch: int,
+    capacity: int,
+    *,
+    device,
+    dtype: torch.dtype,
+) -> dict[str, Tensor]:
+    """An empty fixed-capacity online bank (every slot invalid) for ``block``.
+
+    Equivalent to no bank: the first chunk counts zero valid entries either way.
+    """
+
+    shape = (int(batch), int(capacity))
+    bank = {"write": torch.zeros(shape + (int(block.state_dim),), device=device, dtype=dtype)}
+    for name in ("novelty_mean", "plasticity_mean", "energy_mean", "saturation_mean"):
+        bank[name] = torch.zeros(shape, device=device, dtype=dtype)
+    bank["valid"] = torch.zeros(shape, device=device, dtype=torch.bool)
+    bank["position"] = torch.zeros(shape, device=device, dtype=torch.int64)
+    return bank
+
+
+def _fixed_online_bank(
+    carried: Mapping[str, Tensor],
+    chunk_bank: Mapping[str, Tensor],
+    old_counts: Tensor,
+    capacity: int,
+) -> dict[str, Tensor]:
+    """Fixed-capacity online read bank (``block._online_bank_capacity``, off by default).
+
+    Allocated once at ``capacity`` entries and filled in place slot by slot, so
+    every chunk sees the same shapes and no chunk copies the bank. Slot equals
+    stream position (both restart at a lane reset), unfilled slots are invalid,
+    and invalid entries are masked exactly as entries invalidated by a stream
+    reset already are. Admission is untouched: membership is still decided over
+    every valid entry. The carried buffers are consumed (updated in place), as
+    Capacity's online feature state already is.
+    """
+
+    write = chunk_bank["write"]
+    batch, steps = int(write.shape[0]), int(write.shape[1])
+    if steps > capacity:
+        raise ValueError(f"online chunk of {steps} steps exceeds the fixed bank capacity {capacity}")
+    if carried:
+        if int(carried["write"].shape[1]) != capacity:
+            raise ValueError(
+                f"online read bank holds {int(carried['write'].shape[1])} entries, "
+                f"expected the fixed capacity {capacity}"
+            )
+        buffers = {name: carried[name].detach() for name in _FIXED_BANK_NAMES}
+    else:
+        buffers = {
+            name: value.detach().new_zeros((batch, capacity) + tuple(value.shape[2:]))
+            for name, value in chunk_bank.items()
+        }
+    # Overflow is a hard failure decided on device: no host sync, capturable.
+    torch._assert_async(
+        old_counts.max() <= capacity - steps,
+        "online read bank overflow: the fixed capacity is full",
+    )
+    slots = old_counts.unsqueeze(1) + torch.arange(
+        steps, dtype=torch.int64, device=write.device
+    ).unsqueeze(0)
+    bank: dict[str, Tensor] = {}
+    for name in _FIXED_BANK_NAMES:
+        value = chunk_bank[name]
+        if name in ("valid", "position"):
+            with torch.no_grad():
+                buffers[name].scatter_(1, slots, value)
+            bank[name] = buffers[name]
+        else:
+            bank[name] = _WriteBankRows.apply(buffers[name], value, slots)
+    return bank
+
+
 class DABSNBlock(nn.Module):
     """One canonical core plus admitted/permanent/long read."""
 
@@ -387,7 +497,10 @@ class DABSNBlock(nn.Module):
             self.last_signals = {}
         self.last_trace = {
             "read_geometry": self.read_geometry,
-            "admitted_n_max": self.read.last_n_max,
+            # Resolving a lazily recorded width is a host sync: only with traces.
+            "admitted_n_max": (
+                self.read.last_n_max if trace_enabled else self.read.peek_last_n_max()
+            ),
             "hybrid_gate": self.read.last_hybrid_gate,
             "seq_norm": self.read.last_seq_norm,
             "field_norm": self.read.last_field_norm,
@@ -446,14 +559,19 @@ class DABSNBlock(nn.Module):
                 "position": old_counts.unsqueeze(1)
                 + torch.arange(chunk_steps, dtype=torch.int64, device=write.device).unsqueeze(0),
             }
-            bank = (
-                chunk_bank
-                if not layer_state.read_bank
-                else {
-                    name: torch.cat((layer_state.read_bank[name], value), dim=1)
-                    for name, value in chunk_bank.items()
-                }
-            )
+            capacity = getattr(self, "_online_bank_capacity", None)
+            if capacity:
+                bank = _fixed_online_bank(layer_state.read_bank, chunk_bank, old_counts,
+                                          int(capacity))
+            else:
+                bank = (
+                    chunk_bank
+                    if not layer_state.read_bank
+                    else {
+                        name: torch.cat((layer_state.read_bank[name], value), dim=1)
+                        for name, value in chunk_bank.items()
+                    }
+                )
 
             def widen(name: str) -> Tensor:
                 return bank[f"{name}_mean"].unsqueeze(-1).expand(-1, -1, self.state_dim)
@@ -483,6 +601,15 @@ class DABSNBlock(nn.Module):
                 temporal_credit="online",
                 long_eligibility_state=layer_state.long_eligibility,
                 online_long_frame=long_frame,
+                _static_bank_width=bool(capacity),
+                # Only the current chunk's bank rows carry gradient; carried
+                # rows are detached (fixed bank: slots from old_counts; growing
+                # bank: the appended tail).
+                _grad_rows_from=(
+                    old_counts
+                    if capacity
+                    else torch.full_like(old_counts, int(bank["write"].shape[1]) - chunk_steps)
+                ),
             )
             next_bank = {name: value.detach() for name, value in bank.items()}
         else:

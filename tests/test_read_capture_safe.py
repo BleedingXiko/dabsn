@@ -107,10 +107,21 @@ def test_capture_bank_width_caps_static_width():
     # captured read sub-quadratic instead of paying full seq_len width.
     hidden, steps = 8, 20
     read = DABSNRead(hidden, "seq")
-    read._capture_safe_bank = True
-    read._capture_bank_width = 6
+    with torch.no_grad():
+        read.admit_window.fill_(-6.0)  # genuinely selective admission
     read(**_inputs(2, steps, hidden, seed=1))
-    assert read.last_n_max == 6
+    admitted = read.last_n_max
+    assert admitted < steps
+    read._capture_safe_bank = True
+    read._capture_bank_width = admitted
+    read(**_inputs(2, steps, hidden, seed=1))
+    assert read.last_n_max == admitted
+
+    # A cap below the admitted count is refused, never silently truncated:
+    # admission decides the bank, the static width must hold all of it.
+    read._capture_bank_width = admitted - 1
+    with pytest.raises(RuntimeError, match="never truncated"):
+        read(**_inputs(2, steps, hidden, seed=1))
 
     # A cap wider than the sequence is clamped to seq_len (never over-allocate).
     read._capture_bank_width = 999

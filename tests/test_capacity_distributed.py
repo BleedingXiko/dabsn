@@ -10,6 +10,24 @@ from dabsn.distributed import DistributedState, wrap_distributed
 from dabsn.runtime import build_training_optimizer, clip_grad_norm
 
 
+def _exit_worker():
+    """Leave a spawned worker without interpreter finalization (success path
+    only; failures still raise). A gloo worker thread can still be releasing a
+    finished collective that holds a tensor owning a Python object; if Python
+    is already finalizing, that thread cannot take the GIL, is forced to exit
+    through a noexcept destructor, and the process aborts ("terminate called
+    without an active exception"; native stack: ProcessGroupGloo::runLoop ->
+    ~AsyncBarrierWork -> ~AsyncAllgatherWork -> TensorImpl -> PyObjectSlot
+    decref -> gil_scoped_acquire -> pthread_exit). Measured on an 8-vCPU host
+    after a full suite: ~1 in 20 runs."""
+    import os
+    import sys
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
 class SparseModel(nn.Module):
     def __init__(self):
         super().__init__()
@@ -56,8 +74,12 @@ def _mixed_precision_rows_worker(rank, path):
                 assert result.dtype == dtype and rec["features"].dtype == torch.float32
                 assert all(t.dtype == torch.float32 for t in elig.values())
                 torch.testing.assert_close(result, expected, atol=2e-3, rtol=2e-2)
-    finally:
+        dist.barrier()  # every rank done before teardown (see cleanup_distributed)
         dist.destroy_process_group()
+        _exit_worker()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def test_row_partitions_preserve_mixed_precision_state_and_execution(tmp_path):
@@ -124,8 +146,12 @@ def _worker(rank, path, kind):
             before = model.capacity.value.detach().clone()
             build_training_optimizer(model, lr=.01).step()
             assert not torch.equal(before, model.capacity.value)
-    finally:
+        dist.barrier()  # every rank done before teardown (see cleanup_distributed)
         dist.destroy_process_group()
+        _exit_worker()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("kind", ["ddp", "rows"])
@@ -177,8 +203,12 @@ def _checkpoint_worker(rank, rendezvous, checkpoint):
         consolidated = full_training_state_dict(module, optim)
         if rank == 0:
             assert consolidated["model"]["backbone.blocks.0.capacity_module.key"].shape == (10, 3)
-    finally:
+        dist.barrier()  # every rank done before teardown (see cleanup_distributed)
         dist.destroy_process_group()
+        _exit_worker()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def test_two_rank_checkpoint_and_portable_export(tmp_path):
@@ -229,8 +259,12 @@ def _overflow_worker(rank, rendezvous):
                     torch.testing.assert_close(p, previous, rtol=0, atol=0)
                 assert not optimizer.state
         assert lifecycle == [False, True]
-    finally:
+        dist.barrier()  # every rank done before teardown (see cleanup_distributed)
         dist.destroy_process_group()
+        _exit_worker()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def test_owner_only_amp_overflow_skips_every_rank(tmp_path):
@@ -276,8 +310,12 @@ def _uneven_worker(rank, rendezvous):
         actual_norm = clip_grad_norm(capacity, float("inf"))
         torch.testing.assert_close(actual_norm, squared.sqrt())
         build_training_optimizer(capacity, lr=.01).step()
-    finally:
+        dist.barrier()  # every rank done before teardown (see cleanup_distributed)
         dist.destroy_process_group()
+        _exit_worker()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def test_uneven_partition_with_empty_owner_gradient_and_global_norm(tmp_path):
@@ -312,8 +350,12 @@ def _tp_checkpoint_worker(rank, rendezvous, checkpoint):
                 save_sharded_training_checkpoint(module, optimizer, checkpoint, state, step=1)
             if rank == 0:
                 torch.save(full, checkpoint + f".step{index + 1}.pt")
-    finally:
+        dist.barrier()  # every rank done before teardown (see cleanup_distributed)
         dist.destroy_process_group()
+        _exit_worker()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def test_tp_capacity_checkpoint_reshards_and_continues_in_single_process(tmp_path):

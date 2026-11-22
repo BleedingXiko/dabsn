@@ -298,21 +298,33 @@ def cuda_core_online_forward(core, inputs, initial_state, eligibility_state):
         # differentiates these values, so autocast must not round y or the
         # recurrent product. FP32 GEMMs follow the matmul precision policy.
         with torch.no_grad():
-            recurrent = torch.cat((core.Ug.weight, core.A.weight), dim=0).float()
+            from .core_persistent import online_forward_route, recurrent_operand
+
+            from .core_online_replay import online_operands
+
+            # Opt-in (DABSN_ONLINE_OPERANDS): bf16 recurrent operands, FP32
+            # accumulation; tapes stay FP32 either way.
+            operand = (torch.bfloat16 if online_operands() in ("bf16_forward", "bf16")
+                       else torch.float32)
+            recurrent = recurrent_operand(core.Ug.weight, core.A.weight, operand)
+            params = (
+                core.beta, core.log_kappa, core.logit_recover,
+                core.k_s, core.k_y, core.k_b, core.k_n, core.k_bias,
+                core.r_s, core.r_y, core.r_b, core.r_n, core.r_bias,
+                core.logit_saturation_decay, core.k_saturation, core.r_saturation,
+                core.logit_alpha, core.log_lambda, core.logit_saturation_suppress,
+            )
+            # Measured layout (persistent or stepwise); both FP32 operands.
+            route = online_forward_route(projected, recurrent, params)
             outputs = persistent_forward_tapes(
                 projected,
                 gate_projected,
                 recurrent,
-                (
-                    core.beta, core.log_kappa, core.logit_recover,
-                    core.k_s, core.k_y, core.k_b, core.k_n, core.k_bias,
-                    core.r_s, core.r_y, core.r_b, core.r_n, core.r_bias,
-                    core.logit_saturation_decay, core.k_saturation, core.r_saturation,
-                    core.logit_alpha, core.log_lambda, core.logit_saturation_suppress,
-                ),
+                params,
                 initial_state,
                 tape_dtype=compute_dtype,
                 online_extras=True,
+                route=route,
             )
         selected = "persistent_single_launch"
     elif selected != "persistent":
@@ -486,13 +498,15 @@ def _registered_cuda_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
     # whose zero stride must be materialized before the Triton launch.
     inputs = tuple(value.contiguous() for value in inputs)
     wx = inputs[0]
-    from .core_persistent import persistent_core_supported, persistent_forward_tapes
+    from .core_persistent import persistent_core_preferred, persistent_forward_tapes
 
-    if persistent_core_supported(wx):
+    if persistent_core_preferred(wx):
         # One launch for the whole scan (see core_persistent). Same tapes and
         # dtypes as `_batched_forward_tapes`: activation-dtype tapes, GEMM in
         # the activation dtype, FP32 state chain.
-        recurrent = torch.cat((inputs[2], inputs[3]), dim=0).to(wx.dtype)
+        from .core_persistent import recurrent_operand
+
+        recurrent = recurrent_operand(inputs[2], inputs[3], wx.dtype)
         outputs = persistent_forward_tapes(
             wx, inputs[1], recurrent, inputs[4:23], inputs[23:26], tape_dtype=wx.dtype
         )
@@ -564,6 +578,31 @@ def cuda_compact_three_way_read(
     }
     B, T, N = query.shape[0], query.shape[1], bank_keys.shape[1]
     dense_limit = int(os.environ.get("DABSN_TRAIN_DENSE_MAX_SCORES", "8388608"))
+
+    # FP32 operands at wide H over long banks: cuBLAS-blocked exact read with
+    # LSE-only saved state (see kernels/read_chunked.py). Same math and masks.
+    from .read_chunked import admitted_three_way_read_chunked, chunked_read_supported
+
+    if chunked_read_supported(query, bank_keys):
+        output = admitted_three_way_read_chunked(
+            query,
+            bank_keys,
+            bank_writes,
+            next_writes,
+            cocktail,
+            bank_cocktail,
+            bank_key_bias,
+            bank_admission,
+            scale,
+            bank_idx,
+            bank_valid,
+            mode=mode,
+            **gains,
+        )
+        read._last_three_way_backend = (
+            "chunked_gemm_trainable" if torch.is_grad_enabled() else "chunked_gemm_infer"
+        )
+        return output
 
     if torch.is_grad_enabled():
         # At language-model training sizes the admitted bank is front-packed

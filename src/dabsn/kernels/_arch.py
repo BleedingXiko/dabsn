@@ -78,3 +78,15 @@ def bf16_kernels_supported(device: torch.device) -> bool:
         return False
     index = torch.cuda.current_device() if device.index is None else device.index
     return _capability(index) >= (8, 0)
+
+
+_SM_COUNTS: dict[int, int] = {}
+
+
+def sm_count(device) -> int:
+    """Streaming multiprocessors on ``device`` (cached per device index)."""
+    device = torch.device(device)
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if index not in _SM_COUNTS:
+        _SM_COUNTS[index] = int(torch.cuda.get_device_properties(index).multi_processor_count)
+    return _SM_COUNTS[index]

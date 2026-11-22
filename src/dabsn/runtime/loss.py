@@ -214,18 +214,65 @@ def chunked_cross_entropy_from_logits(
     if env.lower() == "off" or n_rows * vocab <= effective_budget:
         return F.cross_entropy(logits_flat.to(acc), targets_flat, ignore_index=ignore_index)
 
+    from ..kernels.cross_entropy import FusedLogitsCrossEntropy, fused_ce_supported
+
+    if fused_ce_supported(logits_flat):
+        # CUDA: one fused pass each way, no FP32 copy of the logits.
+        return FusedLogitsCrossEntropy.apply(logits_flat, targets_flat.to(torch.int64),
+                                             ignore_index)
     rows = _chunk_rows(n_rows, vocab, budget)
-    loss_sum = logits_flat.new_zeros((), dtype=acc)
-    valid_count = logits_flat.new_zeros((), dtype=acc)
-    for start in range(0, n_rows, rows):
-        stop = min(n_rows, start + rows)
-        logits_c = logits_flat[start:stop].to(acc)
-        tgt_c = targets_flat[start:stop]
-        valid = tgt_c != ignore_index
-        safe_tgt = torch.where(valid, tgt_c, torch.zeros_like(tgt_c))
-        lse = torch.logsumexp(logits_c, dim=-1)
-        gathered = logits_c.gather(-1, safe_tgt.unsqueeze(-1)).squeeze(-1)
-        nll = (lse - gathered) * valid.to(logits_c.dtype)
-        loss_sum = loss_sum + nll.sum()
-        valid_count = valid_count + valid.sum().to(torch.float32)
-    return loss_sum / valid_count.clamp_min(1.0)
+    return _ChunkedLogitsCrossEntropy.apply(logits_flat, targets_flat, rows, ignore_index)
+
+
+class _ChunkedLogitsCrossEntropy(torch.autograd.Function):
+    """Mean cross-entropy over materialized logits, chunked over rows.
+
+    Forward keeps only the per-row log-sum-exp. Backward writes each chunk's
+    ``(softmax - onehot) * valid / count`` straight into ONE gradient tensor.
+    (Autograd through per-chunk slices instead materializes a full-size zero
+    gradient per chunk and sums them: at B*T=16K, V=50K that was ~49 x 3.3 GB
+    of traffic per step -- measured 1.2 s of a 1.2 s training step.)
+    """
+
+    @staticmethod
+    def forward(ctx, logits_flat: Tensor, targets_flat: Tensor, rows: int, ignore_index: int):
+        n_rows = logits_flat.shape[0]
+        acc = _accum_dtype(logits_flat.dtype)
+        lse = torch.empty((n_rows,), device=logits_flat.device, dtype=acc)
+        loss_sum = logits_flat.new_zeros((), dtype=acc)
+        valid_all = targets_flat != ignore_index
+        for start in range(0, n_rows, rows):
+            stop = min(n_rows, start + rows)
+            logits_c = logits_flat[start:stop].to(acc)
+            valid = valid_all[start:stop]
+            safe_tgt = torch.where(valid, targets_flat[start:stop],
+                                   torch.zeros_like(targets_flat[start:stop]))
+            lse_c = torch.logsumexp(logits_c, dim=-1)
+            lse[start:stop] = lse_c
+            gathered = logits_c.gather(-1, safe_tgt.unsqueeze(-1)).squeeze(-1)
+            loss_sum = loss_sum + ((lse_c - gathered) * valid.to(acc)).sum()
+        count = valid_all.sum().to(acc).clamp_min(1.0)
+        ctx.save_for_backward(logits_flat, targets_flat, lse, count)
+        ctx.rows = int(rows)
+        ctx.ignore_index = int(ignore_index)
+        return loss_sum / count
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logits_flat, targets_flat, lse, count = ctx.saved_tensors
+        acc = lse.dtype
+        rows = ctx.rows
+        scale = (grad_output.to(acc) / count)
+        grad = torch.empty_like(logits_flat)
+        valid_all = targets_flat != ctx.ignore_index
+        for start in range(0, logits_flat.shape[0], rows):
+            stop = min(logits_flat.shape[0], start + rows)
+            valid = valid_all[start:stop]
+            safe_tgt = torch.where(valid, targets_flat[start:stop],
+                                   torch.zeros_like(targets_flat[start:stop]))
+            probs = torch.exp(logits_flat[start:stop].to(acc) - lse[start:stop].unsqueeze(-1))
+            probs.scatter_add_(-1, safe_tgt.unsqueeze(-1),
+                               -torch.ones_like(safe_tgt, dtype=acc).unsqueeze(-1))
+            probs.mul_((valid.to(acc) * scale).unsqueeze(-1))
+            grad[start:stop] = probs
+        return grad, None, None, None

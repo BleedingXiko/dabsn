@@ -68,11 +68,14 @@ def _bptt(core, x, cots, *, device, dtype):
     return result
 
 
-@pytest.mark.parametrize("layout", ["auto", "general"])
-@pytest.mark.parametrize("B,H,T", [(3, 40, 37), (16, 96, 33), (8, 256, 24)])
+@pytest.mark.parametrize("layout", ["auto", "general", "stepwise"])
+@pytest.mark.parametrize("B,H,T", [(3, 40, 37), (16, 96, 33), (8, 256, 24),
+                                   (48, 96, 21), (130, 64, 17)])
 def test_persistent_bptt_matches_fp64_reference_and_is_deterministic(monkeypatch, layout, B, H, T):
     if layout == "general":
         monkeypatch.setenv("DABSN_CORE_PERSIST_TUNE", "MODE=general")
+    if layout == "stepwise":
+        monkeypatch.setenv("DABSN_CORE_STEPWISE", "1")
     monkeypatch.setenv("DABSN_CORE_PERSISTENT", "1")
     core = _core(B, H, T)
     x = torch.randn(B, T, H)

@@ -127,3 +127,28 @@ def test_off_env_forces_exact(monkeypatch):
     got = chunked_linear_cross_entropy(hidden, weight, bias, targets)
     ref = _naive(hidden, weight, bias, targets)
     torch.testing.assert_close(got, ref, rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.parametrize("chunk_budget", [1, 60 * 5, 60 * 36])
+def test_from_logits_gradient_matches_cross_entropy(chunk_budget):
+    """The chunked from-logits loss writes its gradient directly: it must equal
+    F.cross_entropy's gradient (FP64, with ignored targets), at every chunking."""
+    import torch.nn.functional as F
+
+    torch.manual_seed(6)
+    N, V = 37, 60
+    logits = torch.randn(N, V, dtype=torch.float64, requires_grad=True)
+    targets = torch.randint(0, V, (N,))
+    targets[::5] = -100
+    ref = F.cross_entropy(logits, targets, ignore_index=-100)
+    (g_ref,) = torch.autograd.grad(ref * 1.7, logits)
+    got = chunked_cross_entropy_from_logits(logits, targets, chunk_budget=chunk_budget)
+    (g_got,) = torch.autograd.grad(got * 1.7, logits)
+    torch.testing.assert_close(got, ref, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(g_got, g_ref, rtol=1e-12, atol=1e-12)
+    small = torch.randn(7, 11, dtype=torch.float64, requires_grad=True)
+    tgt = torch.randint(0, 11, (7,))
+    assert torch.autograd.gradcheck(
+        lambda x: chunked_cross_entropy_from_logits(x, tgt, chunk_budget=11 * 2), (small,))
+    # Negative control: a gradient missing the one-hot term is caught.
+    assert not torch.allclose(g_got, torch.softmax(logits, -1).detach() * 1.7 / 30, atol=1e-6)
