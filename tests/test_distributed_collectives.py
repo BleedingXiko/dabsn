@@ -44,14 +44,13 @@ def _build_model() -> DABSNSequenceLM:
     model = DABSNSequenceLM(
         vocab=_VOCAB,
         hidden_dim=_HIDDEN,
-        depth=2,
-        layers=f"seq:{_HIDDEN}:{_HIDDEN},field:{_HIDDEN}:{_HIDDEN}",
+        read_geometry="field",
         tie_embeddings=False,
         residual=True,
         mlp_ratio=2.0,
     )
     with torch.no_grad():
-        for block in model.backbone.blocks:
+        for block in (model.backbone.layer,):
             block.mlp_fc2.weight.normal_(mean=0.0, std=0.02)
     return model
 

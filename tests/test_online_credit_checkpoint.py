@@ -3,7 +3,7 @@ import copy
 import pytest
 import torch
 
-from dabsn import DABSNLayerSpec, DABSNModel
+from dabsn import DABSNModel
 from dabsn.runtime import train_step
 from dabsn.runtime.api import _online_backward_step, apply_optimizer_step
 from dabsn.temporal_credit import (
@@ -20,7 +20,8 @@ def _model(*, state_dim: int = 5) -> DABSNModel:
     return DABSNModel(
         input_dim=4,
         out_dim=3,
-        layers=[DABSNLayerSpec(4, state_dim, "seq")],
+        hidden_dim=4, state_dim=state_dim, read_geometry="seq",
+        temporal_credit="online",
         output_adapter="token",
     )
 

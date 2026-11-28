@@ -15,7 +15,7 @@ from dabsn.distributed import (
 
 def _objects():
     model = DABSNSequenceModule(
-        DABSNModel(4, 3, [DABSNLayerSpec(5, 6, "seq")], output_adapter="token")
+        DABSNModel(4, 3, DABSNLayerSpec(5, 6, "seq"), output_adapter="token")
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     return model, optimizer

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
-from typing import Literal, Mapping, Sequence, TypeAlias
+from dataclasses import asdict, dataclass
+from typing import Literal, Mapping, TypeAlias
 
 DABSN_ARCH = "dabsn"
 TemporalCreditMode: TypeAlias = Literal["bptt", "online"]
@@ -26,16 +24,16 @@ def _is_exact_power(n: int, base: int) -> bool:
 
 @dataclass(frozen=True)
 class CapacityConfig:
-    """Optional parametric Capacity attached natively to each configured DABSN block.
+    """Configuration for native Capacity on the DABSN layer.
 
-    ``size`` controls total stored Capacity. In sparse mode ``active_units`` controls
-    exactly how many Capacity rows execute per token.
+    Choose the mode and the number of stored rows. Sparse mode additionally
+    requires the number of rows updated per experience.
     """
 
+    mode: CapacityMode
+    size: int
+    active_units: int | None = None
     enabled: bool = True
-    mode: CapacityMode = "dense"
-    size: int = 4096
-    active_units: int = 64
     address_mode: CapacityAddressMode = "auto"
     address_branching: int = 4
     address_seed: int = 0
@@ -46,7 +44,11 @@ class CapacityConfig:
     def active_fraction(self) -> float:
         if not self.enabled:
             return 0.0
-        return 1.0 if self.mode == "dense" else self.active_units / self.size
+        if self.mode == "dense":
+            return 1.0
+        if self.active_units is None:
+            raise ValueError("sparse Capacity requires capacity.active_units")
+        return self.active_units / self.size
 
     @property
     def sparsity(self) -> float:
@@ -55,14 +57,17 @@ class CapacityConfig:
     def validate(self) -> "CapacityConfig":
         if self.mode not in {"dense", "sparse"}:
             raise ValueError("capacity.mode must be dense or sparse")
-        if int(self.size) <= 0:
-            raise ValueError("capacity.size must be positive")
+        if type(self.size) is not int or self.size <= 0:
+            raise ValueError("capacity.size must be a positive integer")
         if not 0.0 < float(self.initial_retention) < 1.0:
             raise ValueError("capacity.initial_retention must be between zero and one")
         if self.mode == "sparse" and self.enabled:
-            if not 1 <= int(self.active_units) <= int(self.size):
-                raise ValueError("capacity.active_units must be in [1, size]")
-            if int(self.size) % int(self.active_units):
+            active_units = self.active_units
+            if active_units is None:
+                raise ValueError("sparse Capacity requires capacity.active_units")
+            if type(active_units) is not int or not 1 <= active_units <= self.size:
+                raise ValueError("capacity.active_units must be an integer in [1, size]")
+            if self.size % active_units:
                 raise ValueError("capacity.size must be divisible by capacity.active_units")
             if self.address_mode not in {"auto", "flat", "product"}:
                 raise ValueError("capacity.address_mode must be auto, flat, or product")
@@ -87,19 +92,43 @@ class CapacityConfig:
         return None
 
 
+CapacityOption: TypeAlias = CapacityConfig | Mapping[str, object] | None
+
+
 def coerce_capacity_config(
-    value: CapacityConfig | Mapping[str, object] | None,
+    value: CapacityOption,
 ) -> CapacityConfig | None:
     if value is None:
         return None
-    cfg = value if isinstance(value, CapacityConfig) else CapacityConfig(**dict(value))
-    return cfg.validate()
+    if isinstance(value, CapacityConfig):
+        cfg = value
+    elif isinstance(value, Mapping):
+        if value == {"enabled": False}:
+            return None
+        if not {"mode", "size"} <= value.keys():
+            raise ValueError("Capacity requires explicit mode and size")
+        cfg = CapacityConfig(**dict(value))
+    else:
+        raise TypeError("capacity must be None, a CapacityConfig, or a mapping with mode and size")
+    cfg.validate()
+    return cfg if cfg.enabled else None
 
 
-
-def _validate_temporal_credit(value: object) -> None:
-    if value not in {"bptt", "online"}:
+def validate_training_architecture(
+    temporal_credit: TemporalCreditMode,
+    capacity: CapacityConfig | None,
+    *,
+    mlp_ratio: float | None,
+    moe: Mapping[str, object] | None,
+) -> None:
+    if temporal_credit not in {"bptt", "online"}:
         raise ValueError("temporal_credit must be bptt or online")
+    del capacity  # Capacity is optional in both modes.
+    if temporal_credit == "online":
+        if mlp_ratio is not None or moe is not None:
+            raise ValueError("downstream MLP and MoE require BPTT")
+    elif mlp_ratio is not None and moe is not None:
+        raise ValueError("choose a downstream MLP or MoE")
 
 
 def _validate_temporal_stream_policy(value: object) -> None:
@@ -109,26 +138,6 @@ def _validate_temporal_stream_policy(value: object) -> None:
         )
 
 
-def _validate_middle_mlp(
-    *,
-    mlp_ratio: float | None,
-    mlp_middle_depth: int,
-    mlp_depth_index: int,
-    dabsn_depth: int,
-) -> None:
-    middle_depth = int(mlp_middle_depth)
-    if middle_depth < 0:
-        raise ValueError("mlp_middle_depth must be non-negative")
-    if middle_depth == 0:
-        return
-    if mlp_ratio is None:
-        raise ValueError("mlp_middle_depth requires mlp_ratio")
-    if int(dabsn_depth) < 2:
-        raise ValueError("mlp_middle_depth requires at least two DABSN blocks")
-    if not 0 <= int(mlp_depth_index) < int(dabsn_depth) - 1:
-        raise ValueError("mlp_depth_index must select a DABSN block before the final block")
-
-
 @dataclass(frozen=True)
 class DABSNLayerSpec:
     """Width and read geometry for one canonical DABSN block."""
@@ -136,9 +145,12 @@ class DABSNLayerSpec:
     hidden_dim: int
     state_dim: int | None = None
     read_geometry: str = "field"
-    capacity: CapacityConfig | Mapping[str, object] | None = None
+    capacity: CapacityOption = None
+    tensor_parallel_axis: str | None = None
 
     def __post_init__(self) -> None:
+        if self.tensor_parallel_axis is not None and not self.tensor_parallel_axis.strip():
+            raise ValueError("tensor_parallel_axis must name a mesh axis")
         if self.hidden_dim <= 0:
             raise ValueError("hidden_dim must be positive")
         if self.state_dim is not None and self.state_dim <= 0:
@@ -157,130 +169,11 @@ class DABSNLayerSpec:
             "hidden_dim": int(self.hidden_dim),
             "state_dim": None if self.state_dim is None else int(self.state_dim),
             "read_geometry": self.read_geometry,
+            "tensor_parallel_axis": self.tensor_parallel_axis,
         }
         if self.capacity is not None:
             data["capacity"] = asdict(self.capacity)
         return data
-
-
-def parse_dabsn_layer_specs(spec: str | Sequence[object] | None) -> list[DABSNLayerSpec]:
-    """Parse compact, JSON, file-backed, or mapping layer specifications."""
-
-    if spec is None:
-        return []
-    if isinstance(spec, str):
-        text = spec.strip()
-        if not text:
-            return []
-        if text.startswith("@"):
-            return parse_dabsn_layer_specs(Path(text[1:]).read_text(encoding="utf-8"))
-        if text[0] in "[{":
-            payload = json.loads(text)
-            if isinstance(payload, Mapping):
-                payload = payload.get("layers", payload)
-            return parse_dabsn_layer_specs(payload)
-        parts = [part.strip() for part in text.replace(";", ",").split(",") if part.strip()]
-        layers: list[DABSNLayerSpec] = []
-        for part in parts:
-            fields = [item.strip() for item in part.split(":")]
-            if len(fields) not in {2, 3}:
-                raise ValueError(
-                    f"compact DABSN layer specs must be geometry:hidden[:state], got {part!r}"
-                )
-            layers.append(
-                DABSNLayerSpec(
-                    hidden_dim=int(fields[1]),
-                    state_dim=int(fields[2]) if len(fields) == 3 and fields[2] else None,
-                    read_geometry=fields[0],
-                )
-            )
-        return layers
-
-    layers = []
-    for item in spec:
-        if isinstance(item, DABSNLayerSpec):
-            layers.append(item)
-            continue
-        if not isinstance(item, Mapping):
-            raise ValueError(
-                f"DABSN layer spec entries must be mappings, got {type(item).__name__}"
-            )
-        geometry = item.get("geometry", item.get("read_geometry", "field"))
-        hidden = item.get("hidden", item.get("hidden_dim"))
-        if hidden is None:
-            raise ValueError(f"DABSN layer spec missing hidden/hidden_dim: {item!r}")
-        state = item.get(
-            "state",
-            item.get("state_dim", item.get("bias_state", item.get("bias_state_dim"))),
-        )
-        layers.append(
-            DABSNLayerSpec(
-                hidden_dim=int(hidden),
-                state_dim=None if state is None else int(state),
-                read_geometry=str(geometry),
-                capacity=item.get("capacity"),
-            )
-        )
-    return layers
-
-
-def resolve_layer_geometries(
-    layer_geometries: str | Sequence[str] | None,
-    depth: int,
-) -> list[str]:
-    """Repeat a geometry pattern to one entry per block."""
-
-    if layer_geometries is None or layer_geometries == "":
-        pattern = ["seq"]
-    elif isinstance(layer_geometries, str):
-        pattern = [
-            part.strip() for part in layer_geometries.replace(",", " ").split() if part.strip()
-        ]
-    else:
-        pattern = [str(part).strip() for part in layer_geometries if str(part).strip()]
-    if not pattern:
-        raise ValueError("layer_geometries must contain at least one of: seq, field, hybrid")
-    bad = [geometry for geometry in pattern if geometry not in {"seq", "field", "hybrid"}]
-    if bad:
-        raise ValueError(f"unknown DABSN layer geometries: {bad}")
-    if int(depth) <= 0:
-        raise ValueError("depth must be positive")
-    return [pattern[index % len(pattern)] for index in range(int(depth))]
-
-
-def resolve_dabsn_layers(
-    *,
-    layers: str | Sequence[object] | None = None,
-    hidden_dim: int,
-    depth: int,
-    layer_geometries: str | Sequence[str] | None = None,
-    state_dim: int | None = None,
-) -> list[DABSNLayerSpec]:
-    parsed = parse_dabsn_layer_specs(layers)
-    if parsed:
-        return parsed
-    return [
-        DABSNLayerSpec(
-            hidden_dim=int(hidden_dim),
-            state_dim=state_dim,
-            read_geometry=geometry,
-        )
-        for geometry in resolve_layer_geometries(layer_geometries, depth)
-    ]
-
-
-def coerce_layer_specs(
-    specs: Sequence[DABSNLayerSpec | Mapping[str, object]],
-) -> list[DABSNLayerSpec]:
-    out: list[DABSNLayerSpec] = []
-    for spec in specs:
-        if isinstance(spec, DABSNLayerSpec):
-            out.append(spec)
-        else:
-            out.extend(parse_dabsn_layer_specs([spec]))
-    if not out:
-        raise ValueError("DABSN needs at least one layer spec")
-    return out
 
 
 @dataclass(frozen=True)
@@ -290,67 +183,41 @@ class DABSNConfig:
     input_dim: int
     out_dim: int
     hidden_dim: int = 512
-    depth: int = 1
     geometry: str = "seq"
     state_dim: int | None = None
     input_adapter: str = "identity"
     output_adapter: str = "field"
     task: str | None = None
-    layers: list[DABSNLayerSpec | Mapping[str, object]] = field(default_factory=list)
+    adapter_dim: int | None = None
     residual: bool = False
     mlp_ratio: float | None = None
-    mlp_middle_depth: int = 0
-    mlp_depth_index: int = 0
+    moe: Mapping[str, object] | None = None
     temporal_credit: TemporalCreditMode = "bptt"
-    capacity: CapacityConfig | Mapping[str, object] | None = None
+    capacity: CapacityOption = None
+    tensor_parallel_axis: str | None = None
 
     def __post_init__(self) -> None:
         if self.input_dim <= 0 or self.out_dim <= 0:
             raise ValueError("input_dim and out_dim must be positive")
-        if self.hidden_dim <= 0 or self.depth <= 0:
-            raise ValueError("hidden_dim and depth must be positive")
+        if self.adapter_dim is not None and self.adapter_dim <= 0:
+            raise ValueError("adapter_dim must be positive")
         if self.geometry not in {"seq", "field", "hybrid"}:
             raise ValueError("geometry must be seq, field, or hybrid")
         if self.mlp_ratio is not None and float(self.mlp_ratio) <= 0:
             raise ValueError("mlp_ratio must be positive or None")
-        _validate_temporal_credit(self.temporal_credit)
         capacity = coerce_capacity_config(self.capacity)
         object.__setattr__(self, "capacity", capacity)
-        _validate_middle_mlp(
-            mlp_ratio=self.mlp_ratio,
-            mlp_middle_depth=self.mlp_middle_depth,
-            mlp_depth_index=self.mlp_depth_index,
-            dabsn_depth=len(self.layer_specs()),
+        self.layer_spec()
+        validate_training_architecture(
+            self.temporal_credit, self.capacity, mlp_ratio=self.mlp_ratio, moe=self.moe,
         )
 
-    def layer_specs(self) -> list[DABSNLayerSpec]:
-        if self.layers:
-            specs = coerce_layer_specs(self.layers)
-            if self.capacity is None:
-                return specs
-            return [
-                spec if spec.capacity is not None else DABSNLayerSpec(
-                    hidden_dim=spec.hidden_dim,
-                    state_dim=spec.state_dim,
-                    read_geometry=spec.read_geometry,
-                    capacity=self.capacity,
-                )
-                for spec in specs
-            ]
-        return [
-            DABSNLayerSpec(
-                hidden_dim=self.hidden_dim,
-                state_dim=self.state_dim,
-                read_geometry=self.geometry,
-                capacity=self.capacity,
-            )
-            for _ in range(self.depth)
-        ]
+    def layer_spec(self) -> DABSNLayerSpec:
+        return DABSNLayerSpec(self.hidden_dim, self.state_dim, self.geometry, self.capacity, self.tensor_parallel_axis)
 
     def metadata(self) -> dict[str, object]:
         data = asdict(self)
         data["arch"] = DABSN_ARCH
-        data["layers"] = [spec.to_metadata() for spec in self.layer_specs()]
         return data
 
 
@@ -363,15 +230,13 @@ class DABSNPretrainConfig:
     corpus_dtype: str = "uint16"
     vocab: int = 50_257
     hidden_dim: int = 512
-    depth: int = 1
-    layers: str | Sequence[object] | None = None
-    layer_geometries: str | Sequence[str] | None = ("seq", "field", "hybrid")
+    geometry: str = "seq"
+    embedding_dim: int | None = None
     state_dim: int | None = None
     tie_embeddings: bool = True
     residual: bool = False
     mlp_ratio: float | None = None
-    mlp_middle_depth: int = 0
-    mlp_depth_index: int = 0
+    moe: Mapping[str, object] | None = None
     train_context: int = 2048
     eval_contexts: tuple[int, ...] = ()
     steps: int = 16_000
@@ -412,7 +277,8 @@ class DABSNPretrainConfig:
     temporal_chunk_size: int = 0
     eligibility_batch_mode: EligibilityBatchMode = "vectorized"
     eligibility_lane_group_size: int | None = None
-    capacity: CapacityConfig | Mapping[str, object] | None = None
+    capacity: CapacityOption = None
+    tensor_parallel_axis: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "capacity", coerce_capacity_config(self.capacity))
@@ -423,7 +289,7 @@ class DABSNPretrainConfig:
         positive = {
             "vocab": self.vocab,
             "hidden_dim": self.hidden_dim,
-            "depth": self.depth,
+            "embedding_dim": self.hidden_dim if self.embedding_dim is None else self.embedding_dim,
             "train_context": self.train_context,
             "steps": self.steps,
             "batch_size": self.batch_size,
@@ -461,7 +327,6 @@ class DABSNPretrainConfig:
             raise ValueError("precision must be auto, fp32, fp16, or bf16")
         if self.mlp_ratio is not None and float(self.mlp_ratio) <= 0:
             raise ValueError("mlp_ratio must be positive or None")
-        _validate_temporal_credit(self.temporal_credit)
         _validate_temporal_stream_policy(self.temporal_stream_policy)
         if int(self.temporal_chunk_size) < 0:
             raise ValueError("temporal_chunk_size must be non-negative")
@@ -479,11 +344,9 @@ class DABSNPretrainConfig:
             raise ValueError(
                 "eligibility_lane_group_size must be positive for lane_grouped mode"
             )
-        _validate_middle_mlp(
-            mlp_ratio=self.mlp_ratio,
-            mlp_middle_depth=self.mlp_middle_depth,
-            mlp_depth_index=self.mlp_depth_index,
-            dabsn_depth=len(self.layer_specs()),
+        self.layer_spec()
+        validate_training_architecture(
+            self.temporal_credit, self.capacity, mlp_ratio=self.mlp_ratio, moe=self.moe,
         )
         if any(int(context) <= 0 for context in self.eval_contexts):
             raise ValueError("eval_contexts must contain positive lengths")
@@ -495,24 +358,11 @@ class DABSNPretrainConfig:
                 "never loses partially accumulated gradients"
             )
 
-    def layer_specs(self) -> list[DABSNLayerSpec]:
-        specs = resolve_dabsn_layers(
-            layers=self.layers,
-            hidden_dim=self.hidden_dim,
-            depth=self.depth,
-            layer_geometries=self.layer_geometries,
-            state_dim=self.state_dim,
-        )
-        return [
-            spec if spec.capacity is not None or self.capacity is None else DABSNLayerSpec(
-                spec.hidden_dim, spec.state_dim, spec.read_geometry, self.capacity
-            )
-            for spec in specs
-        ]
+    def layer_spec(self) -> DABSNLayerSpec:
+        return DABSNLayerSpec(self.hidden_dim, self.state_dim, self.geometry, self.capacity, self.tensor_parallel_axis)
 
     def metadata(self) -> dict[str, object]:
         data = asdict(self)
-        data["layers"] = [spec.to_metadata() for spec in self.layer_specs()]
         data["eval_contexts"] = list(self.eval_contexts)
         data["parallel_axes"] = list(self.parallel_axes)
         data["objective"] = "next-token"

@@ -70,5 +70,9 @@
     "temporal_credit.py": "81dd810496f6e1dbdf9108eb95c16eca87b3402f52a0f495711c8775a24d1c61"
   },
   "tree": "DABSN 1.0 working tree",
-  "tree_sha256": "680f9dd0e9755eb96d2ba479ade80c89e237fac9294c5acea1953d682566f73d"
+  "tree_sha256": "680f9dd0e9755eb96d2ba479ade80c89e237fac9294c5acea1953d682566f73d",
+  "pypi_release": {
+    "version": "1.0.0",
+    "tree_sha256": "8c7af7e5723be1874400b36fcbef2214fc8154cbb259b2220329d4b04e8dbc2a"
+  }
 }

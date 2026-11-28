@@ -37,9 +37,10 @@ def _cuda_backend():
 
 def _model(layers, capacity=None, **kw):
     torch.manual_seed(0)
-    first = int(layers.split(",")[0].split(":")[1])
-    return DABSNSequenceLM(VOCAB, first, len(layers.split(",")), layers=layers,
-                           capacity=capacity, **kw).cuda().eval()
+    geometry, hidden, state = layers.split(":")
+    return DABSNSequenceLM(
+        VOCAB, int(hidden), read_geometry=geometry, state_dim=int(state), capacity=capacity, **kw,
+    ).cuda().eval()
 
 
 def _eager(model, prompt, tokens):
@@ -67,7 +68,7 @@ def _graphed(model, prompt, tokens, capacity, *, stuck=False):
 
 CONFIGS = [
     ("seq:64:64", None, {}),
-    ("seq:64:64,seq:64:32", None, {"residual": True}),
+    ("seq:64:32", None, {"residual": True}),
     ("seq:64:64", {"enabled": True, "mode": "sparse", "size": 64, "active_units": 8}, {}),
     ("seq:512:512", None, {}),  # wide: the in-place decode read
 ]

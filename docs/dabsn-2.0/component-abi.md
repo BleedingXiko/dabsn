@@ -1,8 +1,8 @@
 # Component ABI
 
-`DABSNGraph` executes a resolved ordered list of components. Provider lookup,
-schema migration, and contract validation happen during construction, never in
-the forward hot path. Runtime values remain ordinary tensors or PyTrees.
+The component ABI describes registered providers and their tensor and PyTree
+contracts. Provider lookup, schema migration, and contract validation happen
+during construction.
 
 A portable provider defines a stable namespaced key, component ABI version,
 configuration schema version, validation, an immutable input/output contract,
@@ -10,10 +10,8 @@ a builder, and named schema migrations. Installed providers use the
 `dabsn.components.v2` entry-point group. Installed code is indexed without
 being imported; execution requires explicit trust or direct registration.
 
-Language-model graphs must begin with a component declaring `world_builder`.
-The token embedding feeds only that first DABSN component. Every later component
-receives only the preceding world representation, with no token-ID, embedding,
-or DABSN-memory side channel.
+In the language-model wrapper, the token embedding feeds the single DABSN layer.
+An optional downstream MLP or MoE receives the layer's output.
 
 The framework recognizes distinct native regimes through contracts rather than
 architecture names:

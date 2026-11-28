@@ -111,10 +111,7 @@ def build_model() -> DABSNTaskModel:
         raw_input_dim=RAW_FEATURES,
         model_input_dim=96,
         out_dim=OUTPUT_DIM,
-        layers=[
-            DABSNLayerSpec(hidden_dim=96, state_dim=64, read_geometry="seq"),
-            DABSNLayerSpec(hidden_dim=128, state_dim=96, read_geometry="seq"),
-        ],
+        layer=DABSNLayerSpec(hidden_dim=128, state_dim=96, read_geometry="seq"),
         input_adapter="telemetry",
         output_adapter="event_forecast",
     )

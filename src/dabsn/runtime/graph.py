@@ -182,7 +182,7 @@ def _find_backbone(module: nn.Module):
     if backbone is None:
         body = getattr(module, "body", None)
         backbone = getattr(body, "backbone", None)
-    if backbone is not None and hasattr(backbone, "blocks"):
+    if backbone is not None and hasattr(backbone, "layer"):
         return backbone
     return None
 
@@ -194,16 +194,16 @@ def _block_grad_signature(module: nn.Module) -> list[dict[str, float]] | None:
     if backbone is None:
         return None
     rows: list[dict[str, float]] = []
-    for index, block in enumerate(backbone.blocks):
-        core_grad = block.core.W.weight.grad
-        gain_grad = block.read_gain.grad
-        rows.append(
-            {
-                "block": float(index),
-                "core": 0.0 if core_grad is None else float(core_grad.detach().float().norm()),
-                "read": 0.0 if gain_grad is None else float(gain_grad.detach().float().norm()),
-            }
-        )
+    block = backbone.layer
+    core_grad = block.core.W.weight.grad
+    gain_grad = block.read_gain.grad
+    rows.append(
+        {
+            "block": 0.0,
+            "core": 0.0 if core_grad is None else float(core_grad.detach().float().norm()),
+            "read": 0.0 if gain_grad is None else float(gain_grad.detach().float().norm()),
+        }
+    )
     return rows
 
 
@@ -542,9 +542,10 @@ class GraphedOnlineStep:
         loss_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
         warmup_iters: int = 2,
     ) -> None:
-        from ..temporal_credit import _online_blocks
+        from ..temporal_credit import _online_backbone, _online_blocks
         from ..model import allocate_fixed_online_bank
 
+        _online_backbone(model).validate_online()
         if not sample_inputs.is_cuda:
             raise ValueError("GraphedOnlineStep requires CUDA inputs")
         if temporal_state.eligibility_batch_mode != "vectorized":
@@ -558,12 +559,8 @@ class GraphedOnlineStep:
         self.bank_capacity = int(bank_capacity)
         if self.bank_capacity < self.chunk:
             raise ValueError("bank_capacity must hold at least one chunk")
-        from .api import _default_loss, _result_declarations
+        from .api import _default_loss
         self.loss_fn = loss_fn or _default_loss
-        if _result_declarations(model)[0]:
-            raise ValueError(
-                "GraphedOnlineStep does not capture component loss terms; use the eager step"
-            )
         blocks = _online_blocks(model)
         for block in blocks:
             if getattr(block, "read_geometry", None) != "seq":
@@ -627,7 +624,6 @@ class GraphedOnlineStep:
         sparse = set(capacity_sparse_parameters(model))
         self._dense = [p for p in self.parameters if p not in sparse]
         self._accumulators: dict[nn.Parameter, Tensor] = {}
-        self._chunks_since_reset = 0
         self._build(int(warmup_iters))
 
     # -- capture -----------------------------------------------------------

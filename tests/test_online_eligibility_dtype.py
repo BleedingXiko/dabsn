@@ -19,7 +19,7 @@ from dabsn.temporal_credit import (
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
 @pytest.mark.parametrize("override", [None, torch.float64, torch.bfloat16])
 def test_initial_temporal_precision_is_explicit(dtype, override):
-    model = DABSNSequenceLM(vocab=17, hidden_dim=4, state_dim=3, depth=2).to(dtype)
+    model = DABSNSequenceLM(vocab=17, hidden_dim=4, state_dim=3, temporal_credit="online").to(dtype)
     state = initial_online_temporal_state(
         model, 2, device="cpu", dtype=dtype, eligibility_dtype=override,
         stream_policy="carry_lanes", stream_ids=(0, 1),
@@ -33,13 +33,13 @@ def test_initial_temporal_precision_is_explicit(dtype, override):
 
 @pytest.mark.parametrize("policy", ["reset_each_batch", "carry_lanes"])
 def test_restore_and_reset_preserve_each_layer_eligibility_precision(policy):
-    model = DABSNSequenceLM(vocab=17, hidden_dim=4, state_dim=3, depth=2)
+    model = DABSNSequenceLM(vocab=17, hidden_dim=4, state_dim=3, temporal_credit="online")
     state = initial_online_temporal_state(
         model, 2, device="cpu", dtype=torch.float32,
         stream_policy=policy, stream_ids=(0, 1), temporal_chunk_size=2,
     )
     layers = []
-    for index, (layer, block) in enumerate(zip(state.layers, model.backbone.blocks)):
+    for index, (layer, block) in enumerate(zip(state.layers, (model.backbone.layer,))):
         core_dtype = (torch.float64, torch.bfloat16)[index]
         long_dtype = (torch.bfloat16, torch.float64)[index]
         core = initial_core_eligibility(block.core, 2, device="cpu", dtype=core_dtype)

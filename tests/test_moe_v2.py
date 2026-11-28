@@ -5,7 +5,7 @@ import torch.nn as nn
 from dabsn import (
     AuxLossFreeTopKRouter,
     ComponentSpec,
-    DABSNGraph,
+    DABSNModel,
     GenericExpertGroup,
     ReLU2MLPExpertGroup,
     SparseMoEComponent,
@@ -98,30 +98,17 @@ def test_generic_experts_run_their_own_modules_without_architecture_branches():
 
 def test_aux_loss_free_bias_changes_only_after_real_optimizer_step():
     torch.manual_seed(7)
-    router = AuxLossFreeTopKRouter(4, 3, 1, bias_update_rate=0.1)
-    group = ReLU2MLPExpertGroup(3, 4, 5)
-    moe = SparseMoEComponent(4, router, group)
-    binding = component_registry.build(
-        ComponentSpec(
-            "portable",
-            "dabsn:sparse_moe",
-            {
-                "hidden_dim": 4,
-                "experts": 3,
-                "top_k": 1,
-                "inner_dim": 5,
-                "router": "aux_loss_free",
-            },
-        )
+    model = DABSNModel(
+        4, 4, read_geometry="seq", output_adapter="token",
+        moe={"experts": 3, "top_k": 1, "inner_dim": 5,
+             "router": "aux_loss_free", "bias_update_rate": 0.1},
     )
-    # Use the local module in a binding with the provider's static declarations.
-    binding.module = moe
-    graph = DABSNGraph([binding])
+    router = model.backbone.moe.router
     before = router.selection_bias.clone()
-    graph.forward_with_terms(torch.randn(2, 3, 4))
-    graph.post_optimizer_step(step_applied=False)
+    model.forward_with_terms(torch.randn(2, 3, 4))
+    model.post_optimizer_step(step_applied=False)
     torch.testing.assert_close(router.selection_bias, before)
-    graph.post_optimizer_step(step_applied=True)
+    model.post_optimizer_step(step_applied=True)
     assert not torch.equal(router.selection_bias, before)
     assert torch.count_nonzero(router._pending_counts) == 0
 

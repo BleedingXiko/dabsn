@@ -186,7 +186,7 @@ def test_online_growing_bank_chunked_matches_fused(monkeypatch):
     kernels.enable("cuda")
     try:
         torch.manual_seed(0)
-        model = DABSNSequenceLM(64, 512, 1, layers="seq:512:512", temporal_credit="online").cuda()
+        model = DABSNSequenceLM(64, 512, temporal_credit="online").cuda()
         data = torch.randint(0, 64, (2, 97), generator=torch.Generator().manual_seed(1)).cuda()
 
         def run(chunked: str):
@@ -199,7 +199,7 @@ def test_online_growing_bank_chunked_matches_fused(monkeypatch):
             loss, _, result = _online_backward_step(model, data[:, :-1], data[:, 1:],
                                                     temporal_state=state, temporal_chunk_size=32,
                                                     stream_ids=(0, 1))
-            backend = model.backbone.blocks[0].read._last_three_way_backend
+            backend = model.backbone.layer.read._last_three_way_backend
             grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
             return float(loss), result.value.clone(), grads, backend
 
@@ -397,7 +397,7 @@ def test_model_chunked_tokens_match_normalized_chunked(geometry, autocast, monke
     def step(raw: str):
         monkeypatch.setenv("DABSN_READ_CHUNKED_RAW", raw)
         torch.manual_seed(0)
-        model = DABSNSequenceLM(61, 64, 1, layers=f"{geometry}:64:64").cuda()
+        model = DABSNSequenceLM(61, 64, read_geometry=geometry).cuda()
         with torch.no_grad():
             for p in model.parameters():
                 p.add_(torch.randn_like(p) * 0.05)
@@ -407,7 +407,7 @@ def test_model_chunked_tokens_match_normalized_chunked(geometry, autocast, monke
             logits = model.forward_sequence(ids[:, :-1])
         loss = F.cross_entropy(logits.float().reshape(-1, 61), ids[:, 1:].reshape(-1))
         loss.backward()
-        backend = model.backbone.blocks[0].read._last_three_way_backend
+        backend = model.backbone.layer.read._last_three_way_backend
         return loss.detach(), {n: p.grad for n, p in model.named_parameters()
                                if p.grad is not None}, backend
 

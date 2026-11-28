@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 
+import pytest
 import torch
 import torch.nn as nn
 from safetensors import safe_open
@@ -12,23 +13,23 @@ from dabsn.checkpoint import dabsn_config_dict, load_dabsn, save_dabsn
 from dabsn.runtime import verify_gradients
 
 
-def test_stack_gradients_and_checkpoint(tmp_path):
-    layers = [DABSNLayerSpec(8, read_geometry=g) for g in ("seq", "field", "hybrid")]
-    model = DABSNModel(5, 3, layers, output_adapter="token")
+@pytest.mark.parametrize("geometry", ["seq", "field", "hybrid"])
+def test_layer_gradients_and_checkpoint(tmp_path, geometry):
+    model = DABSNModel(5, 3, hidden_dim=8, read_geometry=geometry, output_adapter="token")
     x = torch.randn(2, 6, 5, requires_grad=True)
     output = model.forward_sequence(x)
     output.square().mean().backward()
     assert x.grad is not None and torch.isfinite(x.grad).all()
-    assert all(block.core.W.weight.grad is not None for block in model.backbone.blocks)
+    assert all(block.core.W.weight.grad is not None for block in (model.backbone.layer,))
     path = tmp_path / "model.safetensors"
     save_dabsn(model, path)
     clone = load_dabsn(path)
     assert torch.equal(model.forward_sequence(x.detach()), clone.forward_sequence(x.detach()))
 
 
-def test_outer_compiled_mixed_geometry_stack_gradients():
-    layers = [DABSNLayerSpec(7, read_geometry=g) for g in ("seq", "field", "hybrid")]
-    model = DABSNModel(4, 3, layers, output_adapter="token")
+@pytest.mark.parametrize("geometry", ["seq", "field", "hybrid"])
+def test_outer_compiled_layer_gradients(geometry):
+    model = DABSNModel(4, 3, hidden_dim=7, read_geometry=geometry, output_adapter="token")
     inputs = torch.randn(2, 6, 4, requires_grad=True)
     compiled_forward = torch.compile(
         model.forward_sequence,
@@ -37,7 +38,7 @@ def test_outer_compiled_mixed_geometry_stack_gradients():
     )
     compiled_forward(inputs).square().mean().backward()
     assert inputs.grad is not None and torch.isfinite(inputs.grad).all()
-    for block in model.backbone.blocks:
+    for block in (model.backbone.layer,):
         for gradient in (block.core.W.weight.grad, block.read_gain.grad):
             assert gradient is not None
             assert torch.isfinite(gradient).all()
@@ -45,7 +46,7 @@ def test_outer_compiled_mixed_geometry_stack_gradients():
 
 
 def test_public_gradient_preflight():
-    model = DABSNModel(4, 2, [DABSNLayerSpec(6, read_geometry="seq")], output_adapter="token")
+    model = DABSNModel(4, 2, DABSNLayerSpec(6, read_geometry="seq"), output_adapter="token")
     report = verify_gradients(model, torch.randn(1, 5, 4))
     assert report and all(row["ok"] for row in report)
 
@@ -78,13 +79,14 @@ def test_custom_adapter_checkpoint_roundtrip(tmp_path):
         raw_input_dim=7,
         model_input_dim=11,
         out_dim=5,
-        layers=[DABSNLayerSpec(13, 9, "seq")],
+        layer=DABSNLayerSpec(13, 9, "seq"),
         input_adapter="test_structured",
         output_adapter="test_distribution",
     )
     metadata = dabsn_config_dict(model)
     assert metadata["input_dim"] == 7
-    assert metadata["hidden_dim"] == 11
+    assert metadata["adapter_dim"] == 11
+    assert metadata["hidden_dim"] == 13
     assert metadata["out_dim"] == 5
 
     inputs = torch.randn(2, 6, 7)
@@ -106,7 +108,6 @@ def test_cli_train_evaluate_infer_export_lifecycle(tmp_path):
         "input_dim": 4,
         "out_dim": 3,
         "hidden_dim": 6,
-        "depth": 1,
         "geometry": "seq",
         "output_adapter": "token",
     }

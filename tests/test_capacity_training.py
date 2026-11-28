@@ -135,7 +135,7 @@ def test_verify_gradients_accepts_sparse_coo_without_densifying():
 def test_verify_gradients_checks_capacity_finiteness_in_legacy_blocks():
     from dabsn import build_dabsn
     module = build_dabsn(3, 2, 5, state_dim=4, capacity=CapacityConfig(mode="dense", size=8))
-    module.backbone.blocks[0].capacity_module.value.register_hook(lambda grad: grad * float("nan"))
+    module.backbone.layer.capacity_module.value.register_hook(lambda grad: grad * float("nan"))
     with pytest.raises(RuntimeError, match="gradient preflight"):
         runtime.verify_gradients(module, torch.randn(2, 3, 3), compile_forward=False)
 
@@ -165,7 +165,7 @@ def test_train_step_accepts_one_scaler_for_sparse_and_dense_groups():
         capacity=CapacityConfig(mode="sparse", size=8, active_units=2))
     optim = optimizer(module)
     scaler = torch.amp.GradScaler("cpu", init_scale=8)
-    before = module.backbone.blocks[0].capacity_module.value.detach().clone()
+    before = module.backbone.layer.capacity_module.value.detach().clone()
     loss = runtime.train_step(module, torch.randn(2, 3, 3), torch.ones(2, 3, 2), optim, scaler=scaler)
     assert torch.isfinite(torch.tensor(loss))
-    assert not torch.equal(module.backbone.blocks[0].capacity_module.value, before)
+    assert not torch.equal(module.backbone.layer.capacity_module.value, before)

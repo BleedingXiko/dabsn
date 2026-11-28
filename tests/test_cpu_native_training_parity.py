@@ -22,7 +22,7 @@ SCRIPT = textwrap.dedent('''
     torch.set_num_threads(2)
     dabsn.kernels.enable(backend)
     torch.manual_seed(0)
-    model = DABSNSequenceLM(61, 32, 1, layers=f"{geometry}:32:32")
+    model = DABSNSequenceLM(61, 32, read_geometry=geometry)
     with torch.no_grad():
         for p in model.parameters():
             p.add_(torch.randn_like(p) * 0.05)

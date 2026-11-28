@@ -38,7 +38,7 @@ def _backward(mode, monkeypatch):
     monkeypatch.setenv("DABSN_ONLINE_OPERANDS", mode)
     torch.manual_seed(0)
     H, B, T, Q = 64, 8, 96, 24
-    model = DABSNSequenceLM(53, H, 1, layers=f"seq:{H}:{H}", temporal_credit="online").cuda()
+    model = DABSNSequenceLM(53, H, temporal_credit="online").cuda()
     with torch.no_grad():
         for p in model.parameters():
             p.add_(torch.randn_like(p) * 0.03)

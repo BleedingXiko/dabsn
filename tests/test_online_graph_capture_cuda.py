@@ -38,10 +38,11 @@ def _cuda_backend():
 
 def _model(layers, capacity):
     torch.manual_seed(0)
-    first = int(layers.split(",")[0].split(":")[1])
-    model = DABSNSequenceLM(VOCAB, first, len(layers.split(",")), layers=layers,
-                            temporal_credit="online", capacity=capacity,
-                            residual=True).cuda()
+    geometry, hidden, state = layers.split(":")
+    model = DABSNSequenceLM(
+        VOCAB, int(hidden), read_geometry=geometry, state_dim=int(state),
+        temporal_credit="online", capacity=capacity, residual=True,
+    ).cuda()
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.add_(torch.randn_like(parameter) * 0.05)
@@ -127,7 +128,7 @@ CONFIGS = [
     ("seq:32:32", None),
     ("seq:32:32", {"enabled": True, "mode": "sparse", "size": 64, "active_units": 8}),
     ("seq:32:32", {"enabled": True, "mode": "dense", "size": 32}),
-    ("seq:32:16,seq:32:32", None),
+    ("seq:32:16", None),
 ]
 
 
@@ -190,7 +191,7 @@ def test_graphed_online_step_chunked_read_matches_eager(capacity, monkeypatch):
         growing, _ = _eager(model, "reset_each_batch", fixed=False)
         fixed, _ = _eager(model, "reset_each_batch", fixed=True)
         graphed, _ = _graphed(model, "reset_each_batch")
-        backend = model.backbone.blocks[0].read._last_three_way_backend
+        backend = model.backbone.layer.read._last_three_way_backend
         assert backend.startswith("chunked"), backend
         assert _max_diff(growing, fixed) <= 1e-4
         assert _max_diff(fixed, graphed) <= 1e-4

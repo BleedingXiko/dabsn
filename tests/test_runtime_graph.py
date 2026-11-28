@@ -20,8 +20,7 @@ requires_cuda = pytest.mark.skipif(
 
 
 def _model(hidden=8, layers=2, input_dim=5, output_dim=4):
-    specs = [DABSNLayerSpec(hidden, read_geometry="seq") for _ in range(layers)]
-    return DABSNModel(input_dim, output_dim, specs, output_adapter="token")
+    return DABSNModel(input_dim, output_dim, DABSNLayerSpec(hidden, read_geometry="seq"), output_adapter="token")
 
 
 def _capture_safe(model):

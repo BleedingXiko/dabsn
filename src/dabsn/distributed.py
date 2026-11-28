@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import os
+import threading
+import time
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -18,7 +21,6 @@ from torch import Tensor
 
 from .checkpoint import (
     dabsn_config_dict,
-    graph_config_dict,
     inspect_dabsn,
     save_dabsn_state,
 )
@@ -27,17 +29,15 @@ from .components import (
     ParallelAxis,
     ParallelExecutionContext,
     ParallelExecutionReceipt,
-    ParallelPlan,
     ParallelTopology,
     ResultDeclaration,
 )
 from .core import DABSNCore
 from .events import EventCode, emit_event
-from .graph import DABSNGraph
 from .model import DABSNModel, DABSNSequenceLM, DABSNTaskModel
 
 DABSNModelType = DABSNModel | DABSNTaskModel | DABSNSequenceLM
-DABSNArtifactType = DABSNModelType | DABSNGraph
+DABSNArtifactType = DABSNModelType
 
 
 def parse_parallel_topology(declarations: Sequence[str] | None) -> ParallelTopology | None:
@@ -268,14 +268,165 @@ def _resolve_device(requested: str | torch.device | None) -> torch.device:
     return torch.device(requested)
 
 
+PREFLIGHT_TIMEOUT_ENV = "DABSN_DISTRIBUTED_PREFLIGHT_TIMEOUT"
+DEFAULT_PREFLIGHT_TIMEOUT_S = 120.0
+
+
+class DistributedPreflightError(RuntimeError):
+    """The workers' first collective did not finish in time or returned a wrong value."""
+
+
+def _preflight_timeout(explicit: float | None) -> float:
+    if explicit is not None:
+        value = float(explicit)
+    else:
+        raw = os.environ.get(PREFLIGHT_TIMEOUT_ENV, "").strip()
+        if not raw:
+            return DEFAULT_PREFLIGHT_TIMEOUT_S
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"{PREFLIGHT_TIMEOUT_ENV} must be a number of seconds, got {raw!r}"
+            ) from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("the distributed preflight timeout must be a finite number of seconds >= 0")
+    return value
+
+
+def _preflight_failure_message(backend: str, world_size: int, timeout_s: float) -> str:
+    head = (
+        f"the first {backend} collective across {world_size} workers did not finish "
+        f"within {timeout_s:g} s, so training would hang at its first step. "
+    )
+    if backend == "nccl":
+        return head + (
+            "Either a worker never reached setup_distributed, or the GPUs cannot reach each "
+            "other directly: peer-to-peer over PCIe is broken on many virtualized and cloud "
+            "PCIe hosts (`nvidia-smi topo -m` shows the link type). On a PCIe-only host, "
+            "relaunch with NCCL_P2P_DISABLE=1, or NCCL_P2P_LEVEL=NVL on mixed hardware. Do not "
+            "disable peer-to-peer on NVLink/NVSwitch nodes; it cuts collective bandwidth there. "
+            f"If communicator setup is legitimately slow (a large cluster), raise "
+            f"{PREFLIGHT_TIMEOUT_ENV}."
+        )
+    return head + (
+        "A worker never reached setup_distributed, or the network between workers is "
+        "blocked (check MASTER_ADDR, MASTER_PORT and GLOO_SOCKET_IFNAME). "
+        f"{PREFLIGHT_TIMEOUT_ENV} sets the limit."
+    )
+
+
+_PREFLIGHT_ABORT_WAIT_S = 5.0
+
+
+def _abort_after_failed_preflight() -> None:
+    """Release the communicator stuck in the probe so the process can exit.
+
+    Without the abort, a worker whose probe failed hangs at interpreter exit
+    until its peer leaves. On gloo the abort itself blocks for as long, so it
+    runs in a helper thread and the error is raised after a bounded wait."""
+
+    abort = getattr(torch_dist.distributed_c10d, "_abort_process_group", None)
+    if not (callable(abort) and torch_dist.is_initialized()):
+        return
+
+    def run() -> None:
+        try:
+            abort()
+        except Exception:  # the error raised next is the useful one
+            pass
+
+    thread = threading.Thread(target=run, name="dabsn-distributed-preflight-abort", daemon=True)
+    thread.start()
+    thread.join(_PREFLIGHT_ABORT_WAIT_S)
+
+
+def _preflight_collective(
+    device: torch.device,
+    world_size: int,
+    timeout_s: float | None,
+    backend: str,
+    *,
+    all_reduce: Callable[[Tensor], Any] | None = None,
+) -> float | None:
+    """Sum a one-element probe across every worker under a deadline.
+
+    The collective is launched from a helper thread because a communicator that
+    cannot be built blocks the launching call itself; the deadline covers the
+    launch and the completion. Returns the elapsed seconds, or ``None`` when
+    skipped (one worker, or a timeout of ``0``)."""
+
+    timeout = _preflight_timeout(timeout_s)
+    if world_size < 2 or timeout == 0:
+        return None
+    reduce = all_reduce or (lambda tensor: torch_dist.all_reduce(tensor, async_op=True))
+    probe = torch.ones(1, device=device, dtype=torch.float32)
+    launched: dict[str, Any] = {}
+
+    def launch() -> None:
+        try:
+            launched["work"] = reduce(probe)
+        except BaseException as error:  # reported on the calling thread
+            launched["error"] = error
+
+    start = time.monotonic()
+    thread = threading.Thread(target=launch, name="dabsn-distributed-preflight", daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if "error" in launched:
+        raise DistributedPreflightError(
+            f"the first {backend} collective across {world_size} workers failed: "
+            f"{launched['error']}"
+        ) from launched["error"]
+    work = launched.get("work")
+    completed = False
+    if work is not None:
+        while True:
+            if work.is_completed():
+                completed = True
+                break
+            if time.monotonic() - start >= timeout:
+                break
+            time.sleep(0.005)
+    if not completed:
+        _abort_after_failed_preflight()
+        raise DistributedPreflightError(_preflight_failure_message(backend, world_size, timeout))
+    work.wait()
+    observed = float(probe.item())
+    elapsed = time.monotonic() - start
+    if observed != float(world_size):
+        _abort_after_failed_preflight()
+        raise DistributedPreflightError(
+            f"the first {backend} collective across {world_size} workers returned {observed:g} "
+            f"instead of {world_size}; the transport between workers is corrupting data"
+        )
+    emit_event(
+        EventCode.DISTRIBUTED_PLACEMENT,
+        component_id=None,
+        kind="preflight",
+        backend=backend,
+        world_size=world_size,
+        device=str(device),
+        elapsed_s=elapsed,
+    )
+    return elapsed
+
+
 def setup_distributed(
     kind: str = "none",
     requested_device: str | torch.device | None = "auto",
     *,
     backend: str | None = None,
     topology: ParallelTopology | None = None,
+    preflight_timeout_s: float | None = None,
 ) -> DistributedState:
-    """Initialize a ``torchrun`` worker from its standard environment variables."""
+    """Initialize a ``torchrun`` worker from its standard environment variables.
+
+    Before returning, every worker joins one tiny all-reduce that must finish
+    within ``preflight_timeout_s`` (default: ``DABSN_DISTRIBUTED_PREFLIGHT_TIMEOUT``
+    or 120 seconds; ``0`` skips the check). A host whose GPUs cannot reach each
+    other therefore fails at startup with :class:`DistributedPreflightError`
+    instead of hanging at the first training step."""
 
     normalized = (kind or "none").lower()
     if normalized not in {"none", "ddp", "fsdp", "fsdp2"}:
@@ -317,6 +468,7 @@ def setup_distributed(
         selected_backend = backend or "gloo"
     if not torch_dist.is_initialized():
         torch_dist.init_process_group(backend=selected_backend)
+    _preflight_collective(device, world_size, preflight_timeout_s, str(torch_dist.get_backend()))
     resolved_topology = topology or ParallelTopology((ParallelAxis("data", world_size),))
     if resolved_topology.world_size != world_size:
         raise ValueError(
@@ -390,45 +542,58 @@ def make_grad_scaler(state: DistributedState, precision: str):
         return torch.cuda.amp.GradScaler()
 
 
-def _graph_for_distributed(module: nn.Module):
-    if isinstance(module, DABSNGraph):
-        return module
-    direct = getattr(module, "graph", None)
-    if isinstance(direct, DABSNGraph):
-        return direct
-    body = module.body if isinstance(module, DABSNSequenceModule) else module
-    if isinstance(body, DABSNGraph):
-        return body
-    backbone = getattr(body, "backbone", None)
-    graph = None if backbone is None else getattr(backbone, "graph", None)
-    return graph if isinstance(graph, DABSNGraph) else None
+def _model_backbone(module):
+    while isinstance(module, nn.Module):
+        backbone = getattr(module, "backbone", None)
+        if backbone is not None:
+            return backbone
+        module = getattr(module, "module", None)
+    return None
 
 
 def _component_fsdp_boundaries(module: nn.Module) -> tuple[nn.Module, ...]:
-    """Resolve safe FSDP boundaries without inspecting provider architectures."""
-
-    graph = _graph_for_distributed(module)
-    if graph is not None and isinstance(graph.components, nn.ModuleList):
-        boundaries = []
-        for binding in graph.bindings:
-            plan = binding.capabilities.parallel_plan or ParallelPlan()
-            emit_event(
-                EventCode.DISTRIBUTED_PLACEMENT,
-                component_id=binding.component_id,
-                kind="parallel-plan",
-                plan=plan.to_dict(),
-            )
-            if plan.fsdp_boundary:
-                boundaries.append(binding.module)
-        return tuple(boundaries)
-
-    body = module.body if isinstance(module, DABSNSequenceModule) else module
-    backbone = getattr(body, "backbone", None)
+    backbone = _model_backbone(module)
     if backbone is None:
         return ()
-    # Legacy 0.1.x graphs use non-owning execution views. Their historical
-    # parameter-owning blocks remain the safe component-level boundaries.
-    return tuple(getattr(backbone, "blocks", ())) + tuple(getattr(backbone, "middle_mlps", ()))
+    boundaries = []
+    if backbone.layer_spec.tensor_parallel_axis is None:
+        boundaries.append(backbone.layer)
+    if backbone.moe is not None and backbone.moe_config.get("expert_parallel_axis") is None:
+        boundaries.append(backbone.moe)
+    return tuple(boundaries)
+
+
+def _parallel_bindings(module):
+    backbone = _model_backbone(module)
+    if backbone is None:
+        return ()
+    return getattr(backbone, "_parallel_bindings", ())
+
+
+def _bind_parallel_owners(module, context):
+    from .components import BoundComponent, BuildContext
+    from .providers import DABSNBlockProvider, SparseMoEProvider
+
+    backbone = _model_backbone(module)
+    if backbone is None or hasattr(backbone, "_parallel_bindings"):
+        return
+    owners = []
+    spec = backbone.layer_spec
+    if spec.tensor_parallel_axis is not None:
+        config = {**spec.to_metadata(), "input_dim": backbone.input_dim,
+                  "state_dim": spec.resolved_state_dim}
+        owners.append(("layer", backbone.layer, DABSNBlockProvider(), config))
+    if backbone.moe_config and backbone.moe_config.get("expert_parallel_axis") is not None:
+        owners.append(("moe", backbone.moe, SparseMoEProvider(), backbone.moe_config))
+    backbone._parallel_bindings = tuple(
+        BoundComponent(
+            name, owner, provider.contract(config),
+            capabilities=provider.capabilities_for_config(config, BuildContext(device=context.device)),
+            provider_key=provider.provider_key, config=config, parallel_executor=provider.parallelize,
+            parallel_state_consolidator=provider.consolidate_parallel_state,
+        )
+        for name, owner, provider, config in owners
+    )
 
 
 def _execute_component_parallel_plans(
@@ -437,13 +602,9 @@ def _execute_component_parallel_plans(
 ) -> None:
     """Execute provider-owned directives exactly once and reject partial handling."""
 
-    graph = _graph_for_distributed(module)
-    if graph is None:
-        return
-    from .graph import UnsupportedExecutionModeError
-
+    _bind_parallel_owners(module, context)
     failures = []
-    for binding in graph.bindings:
+    for binding in _parallel_bindings(module):
         plan = binding.capabilities.parallel_plan
         if plan is None or not plan.directives:
             continue
@@ -517,7 +678,7 @@ def _execute_component_parallel_plans(
             directives=[directive.to_dict() for directive in plan.directives],
         )
     if failures:
-        raise UnsupportedExecutionModeError(
+        raise RuntimeError(
             "parallel-plan directives were not executed completely: " + "; ".join(failures)
         )
 
@@ -551,10 +712,8 @@ def wrap_distributed(
         data_group = cast(Any, context.group("data"))
         data_world_size = state.topology.axis_size("data")
     except KeyError:
-        graph = _graph_for_distributed(module)
-        provider_parallel = bool(
-            graph is not None
-            and any(binding.parallel_execution_receipt is not None for binding in graph.bindings)
+        provider_parallel = any(
+            binding.parallel_execution_receipt is not None for binding in _parallel_bindings(module)
         )
         if not provider_parallel:
             raise ValueError(
@@ -731,20 +890,20 @@ def prepare_distributed_module(
     *,
     precision: str = "fp32",
 ) -> nn.Module:
-    """Prepare any component graph or ordinary module for distributed execution."""
+    """Prepare an ordinary module for distributed execution."""
 
     prepared = DABSNSequenceModule(module.to(state.device))
     return wrap_distributed(prepared, state, precision=precision)
 
 
 def unwrap_dabsn_artifact(model: nn.Module) -> DABSNArtifactType:
-    """Return the raw portable model or graph from distributed wrappers."""
+    """Return the underlying portable DABSN model."""
 
     current = model
     seen: set[int] = set()
     while id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, (DABSNModel, DABSNTaskModel, DABSNSequenceLM, DABSNGraph)):
+        if isinstance(current, (DABSNModel, DABSNTaskModel, DABSNSequenceLM)):
             return current
         if isinstance(current, DABSNSequenceModule):
             current = current.body
@@ -754,16 +913,13 @@ def unwrap_dabsn_artifact(model: nn.Module) -> DABSNArtifactType:
             current = child
             continue
         break
-    raise TypeError("distributed wrapper does not contain a portable DABSN model or graph")
+    raise TypeError("distributed wrapper does not contain a portable DABSN model")
 
 
 def unwrap_dabsn_model(model: nn.Module) -> DABSNModelType:
     """Return the underlying public DABSN model from DDP/FSDP shells."""
 
-    artifact = unwrap_dabsn_artifact(model)
-    if isinstance(artifact, DABSNGraph):
-        raise TypeError("distributed wrapper contains a raw DABSN graph, not a model")
-    return artifact
+    return unwrap_dabsn_artifact(model)
 
 
 def _is_fsdp(model: nn.Module) -> bool:
@@ -914,12 +1070,8 @@ def _portable_state_dict(model: nn.Module, state_dict: dict[str, Tensor]) -> dic
 
 
 def _provider_sharded_bindings(model: nn.Module):
-    graph = _graph_for_distributed(model)
-    if graph is None:
-        return ()
     return tuple(
-        binding
-        for binding in graph.bindings
+        binding for binding in _parallel_bindings(model)
         if binding.parallelized_topology is not None
         and binding.capabilities.parallel_plan is not None
         and binding.capabilities.parallel_plan.directives
@@ -1045,10 +1197,9 @@ def save_distributed_dabsn(
         destination.parent.mkdir(parents=True, exist_ok=True)
         save_dabsn_state(
             portable_state,
-            graph_config_dict(raw) if isinstance(raw, DABSNGraph) else dabsn_config_dict(raw),
+            dabsn_config_dict(raw),
             destination,
             extra=checkpoint_extra,
-            _model=raw,
         )
     if optimizer is not None:
         if state.kind == "fsdp":
@@ -1220,16 +1371,7 @@ def save_sharded_training_checkpoint(
     barrier(state)
     if state.is_main:
         raw = unwrap_dabsn_artifact(model)
-        graph = raw if isinstance(raw, DABSNGraph) else getattr(raw, "graph", None)
-        providers = []
-        if graph is not None:
-            providers = sorted(
-                {
-                    binding.provider_key
-                    for binding in graph.bindings
-                    if binding.provider_key is not None
-                }
-            )
+        providers = sorted({binding.provider_key for binding in _parallel_bindings(raw)})
         manifest = {
             "format": "dabsn-distributed-checkpoint",
             "version": 2,
@@ -1238,7 +1380,7 @@ def save_sharded_training_checkpoint(
             "torch_version": torch.__version__,
             "step": int(step),
             "config": (
-                graph_config_dict(raw) if isinstance(raw, DABSNGraph) else dabsn_config_dict(raw)
+                dabsn_config_dict(raw)
             ),
             "extra": extra or {},
             "providers": providers,
@@ -1722,11 +1864,8 @@ def clip_grad_norm(model: nn.Module, max_norm: float) -> Tensor:
         if not isinstance(child, nn.Module):
             break
         current = child
-    graph = _graph_for_distributed(model)
-    provider_sharded = bool(
-        graph is not None
-        and any(binding.parallel_execution_receipt is not None for binding in graph.bindings)
-    )
+    bindings = _parallel_bindings(model)
+    provider_sharded = any(binding.parallel_execution_receipt is not None for binding in bindings)
     from .capacity_distributed import capacity_modules
     capacity_sharded = [cap for cap in capacity_modules(model) if getattr(cap, "_row_partition", None) is not None]
     capacity_ignored = {id(cap.gain) for cap in capacity_modules(model, sparse_only=False)
@@ -1779,7 +1918,7 @@ def clip_grad_norm(model: nn.Module, max_norm: float) -> Tensor:
             return norm
 
     parameter_axes: dict[int, tuple[str, ...]] = {}
-    for binding in (() if graph is None else graph.bindings):
+    for binding in bindings:
         receipt = binding.parallel_execution_receipt
         if receipt is None:
             continue

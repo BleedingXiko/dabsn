@@ -9,7 +9,7 @@ paper2/
   results/generated.tex         measured tables, written only by reproduce/analysis.py --paper
   figs/                         figures, written only by generate_figures.py from results_all.json.gz
   Makefile                      make (paper), make proofs, make results, make figures
-  framework.lock.json           SHA-256 of every source file of the DABSN tree the paper uses
+  framework.lock.json           original source file hashes and verified PyPI source-tree hash
   proofs/                       exact-arithmetic proofs (Python standard library only)
   reproduce/                    every measured study, one resumable runner
 ```
@@ -42,10 +42,13 @@ Arithmetic uses exact rationals and polynomials. The record is written to a new 
 
 ## Measured studies
 
-Install the framework tree named by `framework.lock.json`. Every job refuses to run if any framework file differs.
+Install the pinned PyPI release. Its framework source matches the original locked
+tree except for the version string in `__init__.py`. The runner verifies the
+complete source tree against `framework.lock.json` and records the hash of the
+installed tree.
 
 ```bash
-pip install ./dabsn-source          # the locked tree
+python -m pip install 'dabsn==1.0.0'
 cd paper2/reproduce
 python run.py --device cuda --results ../results --smoke     # every code path in minutes
 python run.py --device cuda --results ../results-matrix      # the full matrix

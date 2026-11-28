@@ -19,7 +19,7 @@ from dabsn.memory import (
     prepare_for_inference,
     save_prepared,
 )
-from dabsn.model import DABSNLayerSpec, DABSNSequenceLM
+from dabsn.model import DABSNSequenceLM
 from dabsn.prepared_memory import prepared_memory_bytes, prepared_three_way_read
 
 
@@ -28,8 +28,6 @@ def _model(*, seed: int = 0) -> DABSNSequenceLM:
     return DABSNSequenceLM(
         vocab=43,
         hidden_dim=8,
-        depth=1,
-        layers=[DABSNLayerSpec(hidden_dim=8, state_dim=8, read_geometry="seq")],
     ).eval()
 
 
@@ -62,7 +60,7 @@ def test_prepare_matches_existing_prefix_admission_and_does_not_mutate_source():
     source = copy.deepcopy(raw)
     prepared = prepare_for_inference(model, raw, page_size=4)
 
-    block = model.backbone.blocks[0]
+    block = model.backbone.layer
     bank = raw.layers[0].bank
     hidden = bank["write"].shape[-1]
     admission = (
@@ -127,7 +125,7 @@ def test_prepared_incremental_decode_matches_legacy_and_dense_sequence():
 
 def test_induction_successor_is_next_chronological_write_even_when_not_admitted():
     model = _model()
-    block = model.backbone.blocks[0]
+    block = model.backbone.layer
     with torch.no_grad():
         block.read.admit_window.fill_(-8.0)
         block.read.short_read.adm_p_gain.fill_(1.0)
@@ -164,7 +162,7 @@ def test_prepared_memory_rejects_changed_read_parameters_without_mutation():
     prepared = prepare_for_inference(model, ingest(model, _ids(8)), page_size=4)
     entries = prepared.layers[0].bank.entries.clone()
     with torch.no_grad():
-        model.backbone.blocks[0].read.short_read.adm_bias.add_(1.0)
+        model.backbone.layer.read.short_read.adm_bias.add_(1.0)
 
     with pytest.raises(ValueError, match="read parameters"):
         forward_with_memory(model, _ids(2, seed=9), prepared)
@@ -207,7 +205,7 @@ def test_prepared_page_address_math_is_int64_above_two_gigaelements():
 @pytest.mark.parametrize("active_component", ["short", "permanent", "induction"])
 def test_prepared_components_match_dense_equations_independently(active_component):
     model = _model()
-    read = model.backbone.blocks[0].read
+    read = model.backbone.layer.read
     prepared = prepare_for_inference(model, ingest(model, _ids(9)), page_size=32)
     bank = prepared.layers[0].bank
     page = bank.pages[0]
@@ -256,7 +254,7 @@ def test_prepared_components_match_dense_equations_independently(active_componen
 
 def test_query_to_bank_content_score_runs_once_per_page(monkeypatch):
     model = _model()
-    read = model.backbone.blocks[0].read
+    read = model.backbone.layer.read
     prepared = prepare_for_inference(model, ingest(model, _ids(10)), page_size=3)
     bank = prepared.layers[0].bank
     query = F.normalize(torch.randn(2, 2, 8), dim=-1)
@@ -294,7 +292,7 @@ def test_prepared_workspace_includes_simultaneously_live_accumulators():
 def test_prepared_read_does_not_score_unused_tail_capacity():
     from dabsn.prepared_memory import prepare_admitted_bank
 
-    read = _model().backbone.blocks[0].read
+    read = _model().backbone.layer.read
     raw = {"write": torch.randn(2, 17, 8)}
     for name in ("novelty_mean", "plasticity_mean", "energy_mean", "saturation_mean"):
         raw[name] = torch.rand(2, 17)
@@ -322,7 +320,7 @@ def test_prepared_read_does_not_score_unused_tail_capacity():
 def test_prepared_append_does_not_extract_host_scalars_per_token_or_lane():
     from dabsn.prepared_memory import append_prepared_bank, prepare_admitted_bank
 
-    read = _model().backbone.blocks[0].read
+    read = _model().backbone.layer.read
     raw = {"write": torch.randn(2, 13, 8)}
     for name in ("novelty_mean", "plasticity_mean", "energy_mean", "saturation_mean"):
         raw[name] = torch.rand(2, 13)
@@ -396,7 +394,7 @@ def test_prepared_payload_rejects_bad_page_shapes_and_index_dtypes():
 def test_sparse_append_and_tiled_causal_queries_match_one_shot(page_size):
     from dabsn.prepared_memory import prepare_admitted_bank, append_prepared_bank
 
-    read = _model().backbone.blocks[0].read
+    read = _model().backbone.layer.read
     with torch.no_grad():
         read.admit_window.fill_(-8)
     torch.manual_seed(719)
@@ -438,7 +436,7 @@ def test_cuda_prepared_read_matches_legacy_cuda():
     actual, _ = forward_with_memory(model, query, prepared)
     assert torch.allclose(actual, expected, atol=3e-5, rtol=3e-4)
     assert (
-        model.backbone.blocks[0].read.last_read_contract["kernel_backend"]
+        model.backbone.layer.read.last_read_contract["kernel_backend"]
         == "cuda_fused_pages_decode"
     )
 
@@ -451,10 +449,9 @@ def test_cuda_fused_pages_match_pagewise_merge(hidden, pages, monkeypatch):
     negative control (validity dropped every other entry) must fail."""
 
     torch.manual_seed(0)
-    model = DABSNSequenceLM(vocab=43, hidden_dim=hidden, depth=1, layers=[
-        DABSNLayerSpec(hidden_dim=hidden, state_dim=hidden, read_geometry="seq")]).cuda().eval()
+    model = DABSNSequenceLM(vocab=43, hidden_dim=hidden).cuda().eval()
     with torch.no_grad():
-        for block in model.backbone.blocks:
+        for block in (model.backbone.layer,):
             block.read.admit_window.fill_(0.5)  # selective admission
     raw = ingest(model, _ids(600)[:, :600].cuda(), chunk_size=128)
     prepared = prepare_for_inference(model, raw, page_size=pages)

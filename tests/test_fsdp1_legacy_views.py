@@ -1,4 +1,4 @@
-"""Regression for FSDP1 replacing parameter owners under legacy graph views."""
+"""Regression for distributed wrapping of the single DABSN layer."""
 
 import copy
 
@@ -20,16 +20,12 @@ class AddAfterForward(nn.Module):
         return self.module(inputs, **kwargs) + .125
 
 
-@pytest.mark.parametrize("owner", ["blocks", "middle_mlps"])
-def test_legacy_graph_uses_current_registered_owner(owner):
-    model = build_dabsn(3, 2, 5, depth=2, state_dim=4,
-                        mlp_ratio=2., mlp_middle_depth=1, mlp_depth_index=0)
+def test_model_uses_replacement_of_registered_layer():
+    model = build_dabsn(3, 2, 5, state_dim=4, mlp_ratio=2.0)
     x = torch.randn(2, 3, 3)
     before = model.forward_sequence(x)
-    modules = getattr(model.backbone, owner)
-    modules[0] = AddAfterForward(modules[0])
-    after = model.forward_sequence(x)
-    assert not torch.equal(before, after), "graph bypassed a replacement of its registered parameter owner"
+    model.backbone.layer = AddAfterForward(model.backbone.layer)
+    assert not torch.equal(before, model.forward_sequence(x))
 
 
 def _fsdp1_worker(rank, rendezvous, device_type, kind="fsdp"):
@@ -51,9 +47,8 @@ def _fsdp1_worker(rank, rendezvous, device_type, kind="fsdp"):
             for geometry in ("seq", "field", "hybrid"):
                 torch.manual_seed(92)
                 cfg = None if mode == "off" else CapacityConfig(mode=mode, size=10, active_units=2)
-                model = build_dabsn(3, 2, 6, depth=2, state_dim=4,
-                    read_geometry=geometry, mlp_ratio=2., mlp_middle_depth=1,
-                    mlp_depth_index=0, capacity=cfg).to(device)
+                model = build_dabsn(3, 2, 6, state_dim=4,
+                    read_geometry=geometry, mlp_ratio=2., capacity=cfg).to(device)
                 reference = DABSNSequenceModule(copy.deepcopy(model))
                 model = DABSNSequenceModule(model)
                 state = DistributedState(kind=kind, rank=rank, local_rank=rank, world_size=2, device=device)
@@ -123,7 +118,7 @@ def _fsdp1_worker(rank, rendezvous, device_type, kind="fsdp"):
         dist.destroy_process_group()
 
 
-def test_two_rank_fsdp1_legacy_world_inline_and_middle_views(tmp_path):
+def test_two_rank_fsdp1_single_layer_capacity(tmp_path):
     mp.spawn(_fsdp1_worker, args=(str(tmp_path / "rendezvous"), "cpu"), nprocs=2, join=True)
 
 
@@ -134,5 +129,5 @@ def test_two_rank_prepared_runtime_preserves_wrapper_boundaries(tmp_path, kind):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two CUDA devices required")
 @pytest.mark.parametrize("kind", ["fsdp", "fsdp2", "ddp"])
-def test_two_gpu_fsdp1_legacy_world_inline_and_middle_views(tmp_path, kind):
+def test_two_gpu_fsdp1_single_layer_capacity(tmp_path, kind):
     mp.spawn(_fsdp1_worker, args=(str(tmp_path / "rendezvous"), "cuda", kind), nprocs=2, join=True)

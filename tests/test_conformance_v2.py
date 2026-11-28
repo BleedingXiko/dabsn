@@ -131,7 +131,10 @@ def test_conformance_executes_requested_distributed_wrapper(monkeypatch):
         provider.capabilities = original
     assert report.passed, report.to_dict()
     assert calls and calls[0][2] == "fp32"
-    assert calls[0][0].bindings[0].component_id == "conformance.0"
+    # The provider's own module is what gets wrapped (there is no graph).
+    from dabsn.model import ResidualMLPComponent
+
+    assert type(calls[0][0]) is ResidualMLPComponent
     statuses = {check.name: check.status for check in report.checks}
     assert statuses["fsdp-wrapping"] == "pass"
 

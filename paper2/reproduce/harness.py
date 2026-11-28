@@ -2,7 +2,7 @@
 
 Importing this module verifies the installed DABSN framework against
 ``paper2/framework.lock.json`` before any numerical library is imported. The
-reproduction runs only on the locked framework tree.
+reproduction accepts the original framework tree and the pinned PyPI release.
 """
 from __future__ import annotations
 
@@ -58,15 +58,20 @@ def framework_package() -> Path:
 def verify_lock() -> str:
     if not LOCK_PATH.is_file():
         raise SystemExit(f"Missing framework lock: {LOCK_PATH}")
-    expected = json.loads(LOCK_PATH.read_text())["source_sha256"]
+    manifest = json.loads(LOCK_PATH.read_text())
     actual = lock.files(framework_package())
+    actual_digest = lock.tree_digest(actual)
+    if actual_digest == manifest.get("pypi_release", {}).get("tree_sha256"):
+        return actual_digest
+
+    expected = manifest["source_sha256"]
     missing = sorted(set(expected) - set(actual))
     extra = sorted(set(actual) - set(expected))
     changed = sorted(name for name in set(expected) & set(actual) if expected[name] != actual[name])
     if missing or extra or changed:
         raise SystemExit("Installed DABSN differs from paper2/framework.lock.json: "
                          f"missing={missing[:5]} extra={extra[:5]} changed={changed[:5]}")
-    return lock.tree_digest(actual)
+    return actual_digest
 
 
 FRAMEWORK_SHA256 = verify_lock()

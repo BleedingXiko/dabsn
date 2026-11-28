@@ -10,7 +10,7 @@ from dabsn.memory import (forward_with_memory, ingest, load, load_prepared,
 @pytest.mark.parametrize("prepared", [False, True])
 def test_learned_capacity_memory_continuation(mode, prepared, tmp_path):
     torch.manual_seed(404)
-    model = DABSNSequenceLM(vocab=19, hidden_dim=5, depth=2,
+    model = DABSNSequenceLM(vocab=19, hidden_dim=5,
         capacity={"mode": mode, "size": 16, "active_units": 4}).eval()
     ids = torch.randint(19, (2, 9))
     optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
@@ -18,7 +18,7 @@ def test_learned_capacity_memory_continuation(mode, prepared, tmp_path):
         optimizer.zero_grad()
         model.forward_sequence(ids).square().mean().backward()
         optimizer.step()
-    assert all(torch.count_nonzero(b.capacity_module.value) for b in model.backbone.blocks)
+    assert torch.count_nonzero(model.backbone.layer.capacity_module.value)
     full = model.forward_sequence(ids).detach()
     memory = ingest(model, ids[:, :5], chunk_size=2)
     assert all(layer.capacity is not None for layer in memory.layers)
@@ -43,7 +43,7 @@ def test_learned_capacity_memory_continuation(mode, prepared, tmp_path):
 
 
 def test_capacity_memory_rejects_missing_features_at_load(tmp_path):
-    model = DABSNSequenceLM(vocab=19, hidden_dim=5, depth=1,
+    model = DABSNSequenceLM(vocab=19, hidden_dim=5,
         capacity={"mode": "sparse", "size": 16, "active_units": 4})
     memory = ingest(model, torch.randint(19, (2, 3)))
     memory.layers[0].capacity = None

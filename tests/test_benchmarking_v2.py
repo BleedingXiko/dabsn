@@ -4,15 +4,9 @@ import pytest
 import torch
 
 from dabsn import (
-    AxisContract,
-    ComponentContract,
-    DABSNGraph,
-    ValueContract,
     benchmark_callable,
-    bind_module,
     compare_performance,
 )
-from dabsn.benchmarking import compare_operator_traces, profile_operator_trace
 
 
 def test_report_contains_every_required_methodology_field():
@@ -76,18 +70,3 @@ def test_mismatched_hardware_or_configuration_cannot_gate_release():
     comparison = compare_performance(baseline, mismatch)
     assert not comparison.passed
     assert "configurations differ" in comparison.reason
-
-
-def test_component_boundary_adds_no_torch_operator_copy_or_sync():
-    module = torch.nn.Linear(8, 8, bias=False)
-    value = ValueContract.tensor(
-        AxisContract("batch", "B", dynamic=True),
-        AxisContract("experience", "T", dynamic=True),
-        AxisContract("world", 8),
-    )
-    graph = DABSNGraph([bind_module("linear", module, ComponentContract(value, value))])
-    sample = torch.randn(2, 4, 8)
-    direct = profile_operator_trace(lambda: module(sample), warmup=1)
-    composed = profile_operator_trace(lambda: graph(sample), warmup=1)
-    comparison = compare_operator_traces(direct, composed)
-    assert comparison.passed, comparison

@@ -9,17 +9,21 @@ channel-local three-state traces. Long-read recurrent-parameter credit is exact
 for its four parameters; current-chunk input credit is retained, while historical
 cross-core and historical upstream write credit is not claimed exact.
 
-MLP, MoE, projection, and output-head computations use ordinary autograd within
-each chunk. They are not `DABSNCore`. Custom recurrent providers must declare and
-implement their temporal policy; unsupported providers fail explicitly.
+Online temporal credit trains the DABSN layer with or without native Capacity.
+Downstream MLP and MoE require BPTT. Input and output adapters keep their
+existing autograd behavior. To add Capacity, choose its mode and size in
+`CapacityConfig`; sparse mode also requires the number of active rows.
 
 ```python
 import torch
-from dabsn import DABSNSequenceLM, initial_online_temporal_state
+from dabsn import CapacityConfig, DABSNSequenceLM, initial_online_temporal_state
 from dabsn.runtime import train_step
 
-model = DABSNSequenceLM(vocab=257, hidden_dim=64, state_dim=48, depth=2,
-                        temporal_credit="online")
+model = DABSNSequenceLM(
+    vocab=257, hidden_dim=64, state_dim=48,
+    temporal_credit="online",
+    capacity=CapacityConfig(mode="sparse", size=64, active_units=8),
+)
 optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
 state = initial_online_temporal_state(
     model, 2, device="cpu", dtype=torch.float32,
@@ -33,13 +37,17 @@ loss, state = train_step(model, ids, targets, optimizer,
 state.assert_checkpointable()
 ```
 
+Field and hybrid online training use one chunk per completed field. Read uses
+all positions in the field for admission.
+
 The example optimizer is a synthetic API demonstration, not a research training
 recommendation. No clipping is implicitly added by selecting online credit.
 
 `reset_each_batch` is for independent shuffled windows. `carry_lanes` requires
 stable stream IDs and explicit resets when a lane changes stream. Eligibility
 memory scales with batch lanes and core parameters (`O(B*P)`), not elapsed
-context. This does **not** mean total training memory is context-independent:
+context: for batch size `B`, input width `I`, and state width `S`, the core's
+carried learning object `E` holds exactly `B * (2*S*I + 2*S² + 60*S)` scalars. This does **not** mean total training memory is context-independent:
 the read bank and read work still grow with retained history. No automatic
 batch-capacity or throughput improvement is asserted.
 
@@ -69,7 +77,7 @@ the structured credit rule.
 ## Prepared carried-memory inference
 
 ```python
-from dabsn import (ingest, prepare_for_inference, forward_with_memory,
+from dabsn.memory import (ingest, prepare_for_inference, forward_with_memory,
                    save_prepared, load_prepared)
 
 model.eval()
@@ -82,10 +90,7 @@ save_prepared(extended, "new-memory-v2.dmem")
 restored = load_prepared("new-memory-v2.dmem", model=model)
 ```
 
-This explicit v2 path currently follows the existing sequence-geometry carried
-memory API for legacy-constructed models. It does not add `.dmem` graph carry or
-field/hybrid carried-memory semantics. Online **training** composition supports
-those geometries separately; do not confuse these two contracts.
+Prepared carried memory uses seq Read for incremental queries.
 
 Preparation computes the unchanged causal-prefix admission equation once.
 Queries do not rescore admission across the historical bank. Pages retain exact

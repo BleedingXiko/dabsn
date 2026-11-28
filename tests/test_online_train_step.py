@@ -1,6 +1,6 @@
 import torch
 
-from dabsn import DABSNLayerSpec, DABSNModel
+from dabsn import DABSNModel
 from dabsn.runtime import train_step
 from dabsn.runtime.api import _online_backward_step
 from dabsn.temporal_credit import (
@@ -13,10 +13,9 @@ def _model() -> DABSNModel:
     return DABSNModel(
         input_dim=4,
         out_dim=3,
-        layers=[DABSNLayerSpec(5, 4, "seq")],
+        hidden_dim=5, state_dim=4, read_geometry="seq",
         output_adapter="token",
         residual=True,
-        mlp_ratio=2.0,
     )
 
 

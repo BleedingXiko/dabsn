@@ -279,13 +279,10 @@ def checkpoint_capacity_state(model, model_state, optimizer_state=None, *, full=
 
 def reshardable_checkpoint_providers(model):
     """Advertise only DABSN block placements fully described by this runtime."""
-    from .distributed import _graph_for_distributed
-    graph = _graph_for_distributed(model)
-    if graph is None:
+    from .distributed import _model_backbone, _parallel_bindings
+    if _model_backbone(model) is None:
         return []
-    blocks = [binding for binding in graph.bindings if binding.provider_key == "dabsn:block"]
-    if not blocks:
-        return []
+    blocks = [b for b in _parallel_bindings(model) if b.provider_key == "dabsn:block"]
     for binding in blocks:
         receipt = binding.parallel_execution_receipt
         if receipt is None:

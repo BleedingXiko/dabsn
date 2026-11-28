@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from ..checkpoint import save_dabsn, save_graph
+from ..checkpoint import save_dabsn
 from ..components import ComponentOutput, ResultDeclaration
 from ..distributed import clip_grad_norm as distributed_clip_grad_norm
 from ..distributed import reduce_declared_results
@@ -86,13 +86,9 @@ def _result_declarations(model: nn.Module):
         seen.add(id(current))
         if hasattr(current, "loss_declarations") and hasattr(current, "report_declarations"):
             return current.loss_declarations, current.report_declarations
-        graph = getattr(current, "graph", None)
-        if graph is not None and hasattr(graph, "loss_declarations"):
-            return graph.loss_declarations, graph.report_declarations
         backbone = getattr(current, "backbone", None)
-        graph = None if backbone is None else getattr(backbone, "graph", None)
-        if graph is not None and hasattr(graph, "loss_declarations"):
-            return graph.loss_declarations, graph.report_declarations
+        if backbone is not None and hasattr(backbone, "loss_declarations"):
+            return backbone.loss_declarations, backbone.report_declarations
         child = getattr(current, "module", None)
         if isinstance(child, nn.Module):
             current = child
@@ -245,6 +241,11 @@ def train_step(
         or eligibility_lane_group_size is not None
     ):
         raise ValueError("online chunk/stream arguments require temporal_state")
+    from ..distributed import _model_backbone
+
+    backbone = _model_backbone(model)
+    if backbone is not None and backbone.temporal_credit == "online":
+        raise ValueError("online training requires temporal_state")
     model.train()
     optimizer.zero_grad(set_to_none=True)
     result = _training_forward(model, inputs)
@@ -294,8 +295,9 @@ def _online_train_step(
 ):
     """Execute one bounded online-credit update using the normal optimizer."""
 
-    from ..temporal_credit import OnlineTemporalState
+    from ..temporal_credit import OnlineTemporalState, _online_backbone
 
+    _online_backbone(model).validate_online()
     if not isinstance(temporal_state, OnlineTemporalState):
         raise TypeError("temporal_state must be OnlineTemporalState")
     model.train()
@@ -354,6 +356,7 @@ def _online_backward_step(
 
     from ..temporal_credit import (
         OnlineTemporalState,
+        _online_backbone,
         _merge_online_temporal_states,
         _slice_online_temporal_state,
         bind_online_temporal_contract,
@@ -363,6 +366,7 @@ def _online_backward_step(
 
     if not isinstance(temporal_state, OnlineTemporalState):
         raise TypeError("temporal_state must be OnlineTemporalState")
+    _online_backbone(model).validate_online()
     if not isinstance(inputs, Tensor) or not isinstance(targets, Tensor):
         raise TypeError("online training currently requires tensor inputs and targets")
     if inputs.dim() < 2 or targets.shape[:2] != inputs.shape[:2]:
@@ -375,14 +379,12 @@ def _online_backward_step(
         raise ValueError("temporal_chunk_size must be positive")
     from ..temporal_credit import _online_blocks
 
-    blocks = _online_blocks(model)
-    if chunk_size < total_steps:
-        bad = [index for index, block in enumerate(blocks) if block.read_geometry != "seq"]
-        if bad:
-            raise ValueError(
-                "bounded multi-chunk online training requires seq read geometry; "
-                f"noncausal field/hybrid blocks: {bad}"
-            )
+    (layer,) = _online_blocks(model)
+    if chunk_size < total_steps and layer.read_geometry != "seq":
+        raise ValueError(
+            "bounded multi-chunk online training requires seq read geometry; "
+            "noncausal field/hybrid blocks: [0]"
+        )
     if stream_ids is None:
         if temporal_state.stream_policy == "carry_lanes":
             raise ValueError("carry_lanes requires explicit stream_ids on every update")
@@ -416,11 +418,13 @@ def _online_backward_step(
 
     forward_online = (None if _prepared_sequence_module(model) is not None
                       else getattr(model, "forward_sequence_online", None))
-    loss_declarations, _ = _result_declarations(model)
+    loss_declarations, report_declarations = _result_declarations(model)
+    with_terms = bool(loss_declarations or report_declarations)
     group_states = []
     group_outputs = []
     weighted_losses: list[Tensor] = []
     weighted_terms: list[list[Tensor]] = [[] for _ in loss_declarations]
+    reports: list[list[Tensor]] = [[] for _ in report_declarations]
     for lane_start in range(0, batch, group_size):
         lane_stop = min(batch, lane_start + group_size)
         next_state = _slice_online_temporal_state(prepared, lane_start, lane_stop)
@@ -429,7 +433,7 @@ def _online_backward_step(
             stop = min(total_steps, start + chunk_size)
             chunk_inputs = inputs[lane_start:lane_stop, start:stop]
             if callable(forward_online):
-                if loss_declarations:
+                if with_terms:
                     result, pending_state = forward_online(
                         chunk_inputs, next_state, with_terms=True
                     )
@@ -439,7 +443,7 @@ def _online_backward_step(
                 result = model(
                     chunk_inputs,
                     temporal_state=next_state,
-                    with_terms=bool(loss_declarations),
+                    with_terms=with_terms,
                 )
                 if not isinstance(result, tuple) or len(result) != 2:
                     raise TypeError("prepared model did not return online output and state")
@@ -447,6 +451,10 @@ def _online_backward_step(
             if isinstance(result, ComponentOutput):
                 output = cast(Tensor, result.value)
                 terms = result.loss_terms
+                if len(result.reports) != len(reports):
+                    raise RuntimeError("online report count changed")
+                for values, report in zip(reports, result.reports):
+                    values.append(report.detach())
             else:
                 output = result
                 terms = ()
@@ -489,7 +497,10 @@ def _online_backward_step(
             schema_version=completed.schema_version,
         )
     aggregate_terms = tuple(torch.stack(values).sum() for values in weighted_terms)
-    result = ComponentOutput(torch.cat(group_outputs, dim=0), aggregate_terms)
+    # Each router report describes its own dispatch. Preserve per-dispatch
+    # counts and ratios when an update contains multiple work units.
+    grouped_reports = tuple(items[0] if len(items) == 1 else torch.stack(items) for items in reports)
+    result = ComponentOutput(torch.cat(group_outputs, dim=0), aggregate_terms, grouped_reports)
     return torch.stack(weighted_losses).sum(), completed, result
 
 
@@ -575,12 +586,7 @@ def export_dabsn(
     destination = Path(path)
     normalized = format.lower()
     if normalized in {"weights", "safetensors"}:
-        from ..graph import DABSNGraph
-
-        if isinstance(model, DABSNGraph):
-            save_graph(model, destination)
-        else:
-            save_dabsn(cast(Any, model), destination)
+        save_dabsn(cast(Any, model), destination)
         return
     if normalized == "torch-export":
         if sample_input is None:
@@ -628,10 +634,10 @@ def verify_gradients(
     backbone = getattr(model, "backbone", None)
     if backbone is None and hasattr(model, "body"):
         backbone = cast(Any, model).body.backbone
-    if backbone is not None and hasattr(backbone, "blocks"):
+    if backbone is not None and hasattr(backbone, "layer"):
         rows: list[dict[str, object]] = []
         failures: list[int] = []
-        for index, block in enumerate(cast(Any, backbone).blocks):
+        for index, block in enumerate((backbone.layer,)):
             core_gradient = block.core.W.weight.grad
             gain_gradient = block.read_gain.grad
             core_norm = 0.0 if core_gradient is None else float(core_gradient.detach().norm())
@@ -662,17 +668,7 @@ def verify_gradients(
             )
         return rows
 
-    from ..graph import DABSNGraph
-
-    graph = model if isinstance(model, DABSNGraph) else getattr(model, "graph", None)
-    if graph is None and backbone is not None:
-        graph = getattr(backbone, "graph", None)
-    if isinstance(graph, DABSNGraph):
-        stages = tuple(
-            (binding.component_id, binding.module) for binding in cast(Any, graph)._bindings
-        )
-    else:
-        stages = (("model", model),)
+    stages = (("model", model),)
 
     rows = []
     component_failures: list[str] = []

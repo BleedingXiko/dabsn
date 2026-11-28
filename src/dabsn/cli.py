@@ -14,15 +14,12 @@ import torch.nn.functional as F
 
 from . import __version__
 from .checkpoint import (
-    build_graph_from_config,
-    inspect_dabsn,
+    build_dabsn_from_checkpoint_config,
     load_dabsn,
-    load_graph,
 )
 from .config import DABSNConfig, DABSNPretrainConfig
 from .conformance import check_component
 from .distributed import inspect_sharded_training_checkpoint, optimizer_checkpoint_path
-from .graph import DABSNGraph
 from .kernels import enable as enable_kernels
 from .kernels import status as kernel_status
 from .model import build_dabsn_from_config, dabsn_adamw_param_groups
@@ -40,7 +37,6 @@ from .runtime import (
     no_sync_context,
     parse_parallel_topology,
     prepare_distributed_model,
-    prepare_distributed_module,
     resolve_precision,
     save_distributed_dabsn,
     save_sharded_training_checkpoint,
@@ -96,11 +92,13 @@ def _build_training_artifact(
     grad_checkpoint: bool,
     trusted_providers: tuple[str, ...],
 ):
-    if config.get("model_kind") == "graph" or "components" in config:
-        return build_graph_from_config(
-            config,
-            trusted_providers=trusted_providers,
-        ).to(device)
+    if trusted_providers:
+        from .components import component_registry
+        component_registry.discover()
+        for key in trusted_providers:
+            component_registry.authorize(key)
+    if "model_kind" in config:
+        return build_dabsn_from_checkpoint_config(config).to(device)
     return build_dabsn_from_config(
         DABSNConfig(**cast(Any, dict(config))),
         grad_checkpoint=grad_checkpoint,
@@ -113,13 +111,6 @@ def _load_portable_artifact(
     device: torch.device,
     trusted_providers: tuple[str, ...],
 ):
-    metadata = inspect_dabsn(path)
-    if metadata["config"].get("model_kind") == "graph":
-        return load_graph(
-            path,
-            map_location=device,
-            trusted_providers=trusted_providers,
-        )
     return load_dabsn(
         path,
         map_location=device,
@@ -130,20 +121,12 @@ def _load_portable_artifact(
 def _set_grad_checkpoint(artifact, enabled: bool | None) -> None:
     if enabled is None:
         return
-    if isinstance(artifact, DABSNGraph):
-        artifact.set_activation_checkpointing(bool(enabled))
-        return
     backbone = getattr(artifact, "backbone", None)
     if backbone is not None and hasattr(backbone, "grad_checkpoint"):
         backbone.grad_checkpoint = bool(enabled)
-        graph = getattr(backbone, "graph", None)
-        if isinstance(graph, DABSNGraph):
-            graph.set_activation_checkpointing(bool(enabled))
 
 
 def _prepare_training_artifact(artifact, state, precision: str):
-    if isinstance(artifact, DABSNGraph):
-        return prepare_distributed_module(artifact, state, precision=precision)
     return prepare_distributed_model(artifact, state, precision=precision)
 
 
@@ -182,11 +165,8 @@ def _doctor(args) -> int:
         else DABSNConfig(
             input_dim=5,
             out_dim=3,
-            layers=[
-                {"hidden_dim": 7, "state_dim": 6, "read_geometry": "seq"},
-                {"hidden_dim": 9, "state_dim": 7, "read_geometry": "field"},
-                {"hidden_dim": 11, "state_dim": 8, "read_geometry": "hybrid"},
-            ],
+            hidden_dim=7,
+            state_dim=6,
         )
     )
     device = torch.device(
@@ -380,10 +360,7 @@ def _supervised_train(args, *, initial_checkpoint: str | None = None) -> int:
                 with no_sync_context(train_model, synchronize=synchronize):
                     with autocast_context(state.device, precision):
                         raw_model = unwrap_dabsn_artifact(train_model)
-                        graph = raw_model if isinstance(raw_model, DABSNGraph) else getattr(
-                            raw_model, "graph", None
-                        )
-                        if graph is not None and graph.loss_declarations:
+                        if raw_model.backbone.loss_declarations:
                             component_result = train_model(micro_inputs, with_terms=True)
                             loss = _loss(component_result.value, micro_targets)
                             loss = loss + sum(component_result.loss_terms)

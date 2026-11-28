@@ -18,7 +18,7 @@ from dabsn.memory import (
     memory_cost,
     save,
 )
-from dabsn.model import DABSNLayerSpec, DABSNSequenceLM
+from dabsn.model import DABSNSequenceLM
 
 VOCAB, BATCH, TOKENS = 61, 2, 48
 
@@ -28,11 +28,7 @@ def build_model(geometry: str = "seq", seed: int = 0) -> DABSNSequenceLM:
     return DABSNSequenceLM(
         vocab=VOCAB,
         hidden_dim=16,
-        depth=2,
-        layers=[
-            DABSNLayerSpec(hidden_dim=16, state_dim=16, read_geometry=geometry),
-            DABSNLayerSpec(hidden_dim=16, state_dim=16, read_geometry=geometry),
-        ],
+        read_geometry=geometry,
     ).eval()
 
 
@@ -44,7 +40,7 @@ def token_ids(seed: int = 3, tokens: int = TOKENS) -> torch.Tensor:
 def make_selective(model: DABSNSequenceLM) -> None:
     """Tighten the admit window so the bank is sparse, not the full sequence."""
     with torch.no_grad():
-        for block in model.backbone.blocks:
+        for block in (model.backbone.layer,):
             block.read.admit_window.fill_(-3.0)
 
 
@@ -65,16 +61,11 @@ def test_residual_mlp_width_changes_match_dense_forward(chunk_size):
     torch.manual_seed(17)
     model = DABSNSequenceLM(
         vocab=VOCAB,
-        hidden_dim=16,
-        depth=2,
-        layers=[
-            DABSNLayerSpec(hidden_dim=19, state_dim=17, read_geometry="seq"),
-            DABSNLayerSpec(hidden_dim=13, state_dim=15, read_geometry="seq"),
-        ],
+        embedding_dim=16, hidden_dim=19, state_dim=17,
         residual=True,
         mlp_ratio=2.0,
     ).eval()
-    for block in model.backbone.blocks:
+    for block in (model.backbone.layer,):
         with torch.no_grad():
             block.mlp_fc2.weight.normal_(mean=0.0, std=0.02)
     ids = token_ids()
@@ -91,7 +82,7 @@ def test_exact_when_admission_is_sparse():
     make_selective(model)
     with torch.no_grad():
         reference = model.forward_sequence(ids)
-    assert model.backbone.blocks[0].read.last_n_max < TOKENS, "bank was not sparse"
+    assert model.backbone.layer.read.last_n_max < TOKENS, "bank was not sparse"
     logits, _ = forward_with_memory(model, ids, chunk_size=8, extend=True)
     assert torch.allclose(logits, reference, atol=1e-5, rtol=1e-4)
 
@@ -193,7 +184,7 @@ def test_extract_returns_none_without_memory(tmp_path):
 
 def test_rejects_memory_from_another_architecture(tmp_path):
     memory = ingest(build_model(), token_ids())
-    other = DABSNSequenceLM(vocab=VOCAB, hidden_dim=16, depth=3).eval()
+    other = DABSNSequenceLM(vocab=VOCAB, hidden_dim=17).eval()
     with pytest.raises(ValueError, match="different architecture"):
         forward_with_memory(other, token_ids(tokens=4), memory)
 
@@ -207,24 +198,11 @@ def test_rejects_memory_with_different_residual_mlp_architecture(residual, mlp_r
     other = DABSNSequenceLM(
         vocab=VOCAB,
         hidden_dim=16,
-        depth=2,
-        layers=[
-            DABSNLayerSpec(16, 16, "seq"),
-            DABSNLayerSpec(16, 16, "seq"),
-        ],
         residual=residual,
         mlp_ratio=mlp_ratio,
     ).eval()
     with pytest.raises(ValueError, match="different architecture"):
         forward_with_memory(other, token_ids(tokens=4), memory)
-
-
-def test_legacy_memory_fingerprint_means_features_disabled():
-    model = build_model()
-    memory = ingest(model, token_ids())
-    memory.fingerprint.pop("residual")
-    memory.fingerprint.pop("mlp_ratio")
-    forward_with_memory(model, token_ids(tokens=4), memory)
 
 
 def test_rejects_batch_mismatch():

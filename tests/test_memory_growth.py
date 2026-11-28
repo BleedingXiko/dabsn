@@ -14,7 +14,7 @@ import io
 import torch
 
 import dabsn.memory as mem
-from dabsn.model import DABSNLayerSpec, DABSNSequenceLM
+from dabsn.model import DABSNSequenceLM
 
 VOCAB, BATCH = 61, 2
 
@@ -22,8 +22,7 @@ VOCAB, BATCH = 61, 2
 def _model():
     torch.manual_seed(0)
     return DABSNSequenceLM(
-        vocab=VOCAB, hidden_dim=16, depth=2,
-        layers=[DABSNLayerSpec(hidden_dim=16, state_dim=16, read_geometry="seq")] * 2,
+        vocab=VOCAB, hidden_dim=16, state_dim=12,
     ).eval()
 
 

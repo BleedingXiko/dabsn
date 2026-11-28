@@ -171,14 +171,14 @@ def _checkpoint_worker(rank, rendezvous, checkpoint):
             torch.manual_seed(123)
             module = build_dabsn(3, 2, 5, state_dim=4,
                 capacity=CapacityConfig(mode="sparse", size=10, active_units=2))
-            cap = module.backbone.blocks[0].capacity_module
+            cap = module.backbone.layer.capacity_module
             shard_capacity_rows(cap, dist.group.WORLD, axis="data")
             return module, build_training_optimizer(module, lr=.01)
         def update(module, optim):
             optim.zero_grad()
             x = torch.randn(2, 3, 3, generator=torch.Generator().manual_seed(17 + rank))
             (module.forward_sequence(x) - 1).square().mean().backward()
-            cap = module.backbone.blocks[0].capacity_module
+            cap = module.backbone.layer.capacity_module
             row_ids = {id(p) for p in cap.sparse_parameters()}
             for p in module.parameters():
                 if p.grad is not None and id(p) not in row_ids:
@@ -193,7 +193,7 @@ def _checkpoint_worker(rank, rendezvous, checkpoint):
         if rank == 0:
             torch.save(full_saved, checkpoint + ".expected.pt")
         exported = load_dabsn(checkpoint + ".safetensors")
-        assert exported.backbone.blocks[0].capacity_module.key.shape == (10, 3)
+        assert exported.backbone.layer.capacity_module.key.shape == (10, 3)
         update(module, optim)
         restored, restored_optimizer = make()
         load_sharded_training_checkpoint(restored, restored_optimizer, checkpoint, state)
@@ -202,7 +202,7 @@ def _checkpoint_worker(rank, rendezvous, checkpoint):
             torch.testing.assert_close(p, q, atol=0, rtol=0)
         consolidated = full_training_state_dict(module, optim)
         if rank == 0:
-            assert consolidated["model"]["backbone.blocks.0.capacity_module.key"].shape == (10, 3)
+            assert consolidated["model"]["backbone.layer.capacity_module.key"].shape == (10, 3)
         dist.barrier()  # every rank done before teardown (see cleanup_distributed)
         dist.destroy_process_group()
         _exit_worker()
@@ -322,23 +322,23 @@ def test_uneven_partition_with_empty_owner_gradient_and_global_norm(tmp_path):
     mp.spawn(_uneven_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
 
 
-def _tp_graph():
-    from dabsn import ComponentSpec, DABSNGraph, component_registry
-    return DABSNGraph([component_registry.build(ComponentSpec("capacity", "dabsn:block", {
-        "input_dim": 4, "hidden_dim": 6, "state_dim": 4, "read_geometry": "seq",
-        "tensor_parallel_axis": "tensor", "capacity": {"mode": "sparse", "size": 5, "active_units": 1},
-    }))])
+def _tp_model():
+    from dabsn import build_dabsn
+    return build_dabsn(
+        4, 6, 6, state_dim=4, read_geometry="seq", tensor_parallel_axis="tensor",
+        capacity={"mode": "sparse", "size": 5, "active_units": 1},
+    )
 
 
 def _tp_checkpoint_worker(rank, rendezvous, checkpoint):
     from dabsn import ParallelTopology, ParallelAxis
-    from dabsn.distributed import prepare_distributed_module, full_training_state_dict, save_sharded_training_checkpoint
+    from dabsn.distributed import prepare_distributed_model, full_training_state_dict, save_sharded_training_checkpoint
     dist.init_process_group("gloo", init_method="file://" + rendezvous, rank=rank, world_size=2)
     try:
         torch.manual_seed(19)
         state = DistributedState(kind="ddp", rank=rank, world_size=2,
             topology=ParallelTopology((ParallelAxis("data", 1), ParallelAxis("tensor", 2))))
-        module = prepare_distributed_module(_tp_graph(), state)
+        module = prepare_distributed_model(_tp_model(), state)
         optimizer = build_training_optimizer(module, lr=.01)
         x = torch.randn(2, 3, 4, generator=torch.Generator().manual_seed(63))
         for index in range(2):
@@ -359,10 +359,10 @@ def _tp_checkpoint_worker(rank, rendezvous, checkpoint):
 
 
 def test_tp_capacity_checkpoint_reshards_and_continues_in_single_process(tmp_path):
-    from dabsn.distributed import load_sharded_training_checkpoint, full_training_state_dict, prepare_distributed_module
+    from dabsn.distributed import load_sharded_training_checkpoint, full_training_state_dict, prepare_distributed_model
     checkpoint = str(tmp_path / "checkpoint")
     mp.spawn(_tp_checkpoint_worker, args=(str(tmp_path / "rendezvous"), checkpoint), nprocs=2, join=True)
-    module = prepare_distributed_module(_tp_graph(), DistributedState())
+    module = prepare_distributed_model(_tp_model(), DistributedState())
     optimizer = build_training_optimizer(module, lr=.01)
     with pytest.raises(ValueError, match="restore_rng=False"):
         load_sharded_training_checkpoint(module, optimizer, checkpoint, DistributedState(), allow_topology_change=True)

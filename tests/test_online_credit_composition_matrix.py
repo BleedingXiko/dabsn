@@ -5,7 +5,6 @@ import torch
 
 from dabsn import (
     ComponentSpec,
-    DABSNGraph,
     DABSNLayerSpec,
     DABSNModel,
     DABSNTaskModel,
@@ -33,23 +32,20 @@ def _composition_device():
         torch.set_default_device(previous)
 
 
+CAPACITY_OPTIONS = [None, {"mode": "dense", "size": 8}]
+
+
+@pytest.mark.parametrize("capacity", CAPACITY_OPTIONS, ids=["bare", "capacity"])
 @pytest.mark.parametrize("geometry", ["seq", "field", "hybrid"])
-@pytest.mark.parametrize("depth", [1, 2])
-def test_online_model_composition_forward_and_update(geometry: str, depth: int) -> None:
-    torch.manual_seed(501 + depth)
-    layers = [
-        DABSNLayerSpec(7, 5, geometry),
-        DABSNLayerSpec(6, 4, geometry),
-    ][:depth]
+def test_online_model_composition_forward_and_update(geometry: str, capacity) -> None:
+    torch.manual_seed(502)
     model = DABSNModel(
         input_dim=4,
         out_dim=3,
-        layers=layers,
+        hidden_dim=7, state_dim=5, read_geometry=geometry,
+        capacity=capacity, temporal_credit="online",
         output_adapter="token",
         residual=True,
-        mlp_ratio=1.5,
-        mlp_middle_depth=2 if depth == 2 else 0,
-        mlp_depth_index=0,
     )
     inputs = torch.randn(2, 4, 4)
     targets = torch.randn(2, 4, 3)
@@ -75,13 +71,15 @@ def test_online_model_composition_forward_and_update(geometry: str, depth: int) 
     completed.assert_checkpointable()
 
 
-def test_task_adapter_online_composition() -> None:
+@pytest.mark.parametrize("capacity", CAPACITY_OPTIONS, ids=["bare", "capacity"])
+def test_task_adapter_online_composition(capacity) -> None:
     torch.manual_seed(510)
     model = DABSNTaskModel(
         raw_input_dim=3,
         model_input_dim=5,
         out_dim=2,
-        layers=[DABSNLayerSpec(6, 4, "seq")],
+        layer=DABSNLayerSpec(6, 4, "seq", capacity),
+        temporal_credit="online",
         input_adapter="linear",
         output_adapter="token",
         residual=True,
@@ -103,20 +101,13 @@ def test_task_adapter_online_composition() -> None:
     assert pending.active_frames
 
 
-def test_sequence_lm_online_training_composition() -> None:
+@pytest.mark.parametrize("capacity", CAPACITY_OPTIONS, ids=["bare", "capacity"])
+def test_sequence_lm_online_training_composition(capacity) -> None:
     torch.manual_seed(511)
     model = DABSNSequenceLM(
         vocab=29,
-        hidden_dim=8,
-        depth=2,
-        layers=[
-            DABSNLayerSpec(9, 7, "seq"),
-            DABSNLayerSpec(8, 6, "seq"),
-        ],
-        residual=True,
-        mlp_ratio=2.0,
-        mlp_middle_depth=1,
-        mlp_depth_index=0,
+        embedding_dim=8, hidden_dim=9, state_dim=7,
+        capacity=capacity, temporal_credit="online", residual=True,
     )
     ids = torch.randint(0, 29, (2, 5))
     targets = torch.randint(0, 29, (2, 5))
@@ -169,109 +160,3 @@ def test_builtin_providers_declare_online_temporal_policy() -> None:
     assert dabsn.capabilities.temporal_credit == "dabsn"
     assert mlp.capabilities.temporal_credit == "stateless"
     assert moe.capabilities.temporal_credit == "stateless"
-
-
-def test_graph_dabsn_mlp_dabsn_trains_online() -> None:
-    torch.manual_seed(512)
-    graph = DABSNGraph(
-        [
-            _binding(
-                "dabsn.0",
-                "dabsn:block",
-                {
-                    "input_dim": 6,
-                    "hidden_dim": 6,
-                    "state_dim": 5,
-                    "read_geometry": "seq",
-                },
-            ),
-            _binding("mlp.0", "dabsn:residual_mlp", {"dim": 6, "ratio": 2.0}),
-            _binding(
-                "dabsn.1",
-                "dabsn:block",
-                {
-                    "input_dim": 6,
-                    "hidden_dim": 6,
-                    "state_dim": 4,
-                    "read_geometry": "seq",
-                },
-            ),
-        ],
-        require_world_builder=True,
-    )
-    model = DABSNSequenceLM.from_graph(graph, vocab=19, temporal_credit="online")
-    state = initial_online_temporal_state(
-        model,
-        2,
-        stream_policy="reset_each_batch",
-        stream_ids=(0, 1),
-        device=DEVICE,
-        dtype=torch.float32,
-    )
-    loss, completed = train_step(
-        model,
-        torch.randint(0, 19, (2, 4)),
-        torch.randint(0, 19, (2, 4)),
-        torch.optim.SGD(model.parameters(), lr=1e-4),
-        temporal_state=state,
-        temporal_chunk_size=2,
-    )
-    assert torch.isfinite(torch.tensor(loss))
-    assert len(completed.layers) == 2
-    completed.assert_checkpointable()
-
-
-def test_graph_dabsn_moe_auxiliary_objective_trains_online() -> None:
-    torch.manual_seed(513)
-    graph = DABSNGraph(
-        [
-            _binding(
-                "dabsn.0",
-                "dabsn:block",
-                {
-                    "input_dim": 6,
-                    "hidden_dim": 6,
-                    "state_dim": 5,
-                    "read_geometry": "seq",
-                },
-            ),
-            _binding(
-                "moe.0",
-                "dabsn:sparse_moe",
-                {
-                    "hidden_dim": 6,
-                    "experts": 3,
-                    "top_k": 1,
-                    "inner_dim": 8,
-                    "router": "switch",
-                    "balance_coefficient": 0.01,
-                },
-            ),
-        ],
-        require_world_builder=True,
-    )
-    model = DABSNSequenceLM.from_graph(graph, vocab=19, temporal_credit="online")
-    state = initial_online_temporal_state(
-        model,
-        2,
-        stream_policy="reset_each_batch",
-        stream_ids=(0, 1),
-        device=DEVICE,
-        dtype=torch.float32,
-    )
-    metrics = {}
-    loss, completed = train_step(
-        model,
-        torch.randint(0, 19, (2, 4)),
-        torch.randint(0, 19, (2, 4)),
-        torch.optim.SGD(model.parameters(), lr=1e-4),
-        temporal_state=state,
-        temporal_chunk_size=2,
-        metrics_callback=metrics.update,
-    )
-    assert torch.isfinite(torch.tensor(loss))
-    assert "loss_term/0:router_balance" in metrics
-    assert graph.bindings[0].module.core.W.weight.grad is not None
-    assert graph.bindings[1].module.router.proj.weight.grad is not None
-    assert graph.bindings[1].module.expert_group.w1.grad is not None
-    completed.assert_checkpointable()

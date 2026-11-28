@@ -8,20 +8,18 @@ import pytest
 import torch
 
 from dabsn import (
-    BuildContext,
-    ComponentSpec,
-    DABSNGraph,
+    DABSNModel,
     ExpertParallelExpertGroup,
     ParallelAxis,
     ParallelTopology,
     ReLU2MLPExpertGroup,
-    component_registry,
     parse_parallel_topology,
 )
 from dabsn.distributed import (
     cleanup_distributed,
     clip_grad_norm,
-    prepare_distributed_module,
+    prepare_distributed_model,
+    _parallel_bindings,
     setup_distributed,
 )
 
@@ -52,26 +50,21 @@ def _config(*, distributed: bool) -> dict[str, object]:
     return config
 
 
-def _binding(*, distributed: bool):
-    return component_registry.build(
-        ComponentSpec("moe.0", "dabsn:sparse_moe", _config(distributed=distributed)),
-        BuildContext(device=torch.device("cpu"), dtype=torch.float32),
+def _expert_model(*, distributed: bool):
+    return DABSNModel(
+        _HIDDEN, _HIDDEN, read_geometry="seq", output_adapter="token",
+        moe=_config(distributed=distributed),
     )
 
 
-def _dabsn_binding(*, distributed: bool):
-    config: dict[str, object] = {
-        "input_dim": _DABSN_INPUT,
-        "hidden_dim": _DABSN_HIDDEN,
-        "state_dim": _DABSN_HIDDEN,
-        "read_geometry": "seq",
-        "residual": False,
-    }
-    if distributed:
-        config["tensor_parallel_axis"] = "tensor"
-    return component_registry.build(
-        ComponentSpec("dabsn.0", "dabsn:block", config),
-        BuildContext(device=torch.device("cpu"), dtype=torch.float32),
+def _tensor_model(*, distributed: bool):
+    from dabsn import DABSNLayerSpec
+
+    return DABSNModel(
+        _DABSN_INPUT, _DABSN_HIDDEN,
+        DABSNLayerSpec(_DABSN_HIDDEN, _DABSN_HIDDEN, "seq",
+                       tensor_parallel_axis="tensor" if distributed else None),
+        output_adapter="token",
     )
 
 
@@ -102,20 +95,20 @@ def test_parallel_topology_parser_is_explicit_and_architecture_neutral():
 
 def _centralized_reference():
     torch.manual_seed(731)
-    binding = _binding(distributed=False)
-    graph = DABSNGraph([binding])
+    model = _expert_model(distributed=False)
+    moe = model.backbone.moe
     value = _input().requires_grad_(True)
-    output = graph(value)
+    output = model.forward_sequence(value)
     output.square().mean().backward()
-    group = binding.module.expert_group
+    group = moe.expert_group
     assert isinstance(group, ReLU2MLPExpertGroup)
     assert value.grad is not None
-    assert binding.module.router.proj.weight.grad is not None
+    assert moe.router.proj.weight.grad is not None
     assert group.w1.grad is not None and group.w2.grad is not None
     return {
         "output": output.detach(),
         "input_grad": value.grad.detach(),
-        "router_grad": binding.module.router.proj.weight.grad.detach(),
+        "router_grad": moe.router.proj.weight.grad.detach(),
         "w1_grad": group.w1.grad.detach(),
         "w2_grad": group.w2.grad.detach(),
     }
@@ -126,13 +119,14 @@ def _rank_main(rank: int, output_path: str) -> int:
     state = setup_distributed("ddp", "cpu", backend="gloo", topology=topology)
     try:
         torch.manual_seed(731)
-        binding = _binding(distributed=True)
-        graph = DABSNGraph([binding])
-        model = prepare_distributed_module(graph, state)
+        raw = _expert_model(distributed=True)
+        model = prepare_distributed_model(raw, state)
+        moe = raw.backbone.moe
+        (binding,) = _parallel_bindings(raw)
         value = _input().requires_grad_(True)
         output = model(value)
         output.square().mean().backward()
-        group = binding.module.expert_group
+        group = moe.expert_group
         assert isinstance(group, ExpertParallelExpertGroup)
         local = group.local_group
         assert isinstance(local, ReLU2MLPExpertGroup)
@@ -147,13 +141,13 @@ def _rank_main(rank: int, output_path: str) -> int:
             context,
         )
         assert value.grad is not None
-        assert binding.module.router.proj.weight.grad is not None
+        assert moe.router.proj.weight.grad is not None
         assert local.w1.grad is not None and local.w2.grad is not None
         torch.save(
             {
                 "output": output.detach(),
                 "input_grad": value.grad.detach(),
-                "router_grad": binding.module.router.proj.weight.grad.detach(),
+                "router_grad": moe.router.proj.weight.grad.detach(),
                 "w1_grad": local.w1.grad.detach(),
                 "w2_grad": local.w2.grad.detach(),
                 "report": state.report(),
@@ -215,12 +209,12 @@ def _run_world() -> dict[int, dict[str, object]]:
 
 def _dabsn_reference():
     torch.manual_seed(993)
-    binding = _dabsn_binding(distributed=False)
+    model = _tensor_model(distributed=False)
     value = _dabsn_input().requires_grad_(True)
-    output = binding.module(value)
+    output = model.forward_sequence(value)
     output.square().mean().backward()
-    unclipped_norm = torch.nn.utils.clip_grad_norm_(binding.module.parameters(), 0.05)
-    core = binding.module.core
+    unclipped_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 0.05)
+    core = model.backbone.layer.core
     return {
         "output": output.detach(),
         "input_grad": value.grad.detach(),
@@ -238,9 +232,9 @@ def _dabsn_rank_main(rank: int, output_path: str) -> int:
     state = setup_distributed("ddp", "cpu", backend="gloo", topology=topology)
     try:
         torch.manual_seed(993)
-        binding = _dabsn_binding(distributed=True)
-        graph = DABSNGraph([binding])
-        model = prepare_distributed_module(graph, state)
+        raw = _tensor_model(distributed=True)
+        model = prepare_distributed_model(raw, state)
+        (binding,) = _parallel_bindings(raw)
         optimizer = torch.optim.AdamW(model.parameters(), lr=1.0e-3)
         live_parameter_ids = {id(parameter) for parameter in model.parameters()}
         optimizer_parameter_ids = {

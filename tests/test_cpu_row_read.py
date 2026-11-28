@@ -12,12 +12,12 @@ from dabsn.read import _bank_read_by_rows
 
 def _model(window):
     torch.manual_seed(0)
-    model = DABSNSequenceLM(61, 32, 1, layers="seq:32:32").eval()
+    model = DABSNSequenceLM(61, 32).eval()
     with torch.no_grad():
         for p in model.parameters():
             p.add_(torch.randn_like(p) * 0.05)
         if window is not None:
-            model.backbone.blocks[0].read.admit_window.fill_(window)
+            model.backbone.layer.read.admit_window.fill_(window)
     return model
 
 
@@ -37,7 +37,7 @@ def _decode(model, monkeypatch, row_read):
                                                      extend=True)
             outs.append(logits)
         query, _ = mem.forward_with_memory(model, tokens[:, :5], memory)
-    backend = model.backbone.blocks[0].read._last_three_way_backend
+    backend = model.backbone.layer.read._last_three_way_backend
     return torch.cat(outs, 1), query, backend
 
 

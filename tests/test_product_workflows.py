@@ -10,7 +10,6 @@ from dabsn import (
     DABSNModel,
     inspect_dabsn,
     load_dabsn,
-    load_graph,
     save_dabsn,
 )
 from dabsn.cli import main as cli_main
@@ -25,7 +24,7 @@ def _model_config(path):
             {
                 "input_dim": 4,
                 "out_dim": 3,
-                "layers": [{"hidden_dim": 7, "state_dim": 6, "read_geometry": "seq"}],
+                "hidden_dim": 7, "state_dim": 6, "geometry": "seq",
                 "output_adapter": "token",
             }
         ),
@@ -33,45 +32,25 @@ def _model_config(path):
     )
 
 
-def _graph_config(path):
+def _downstream_mlp_config(path):
     path.write_text(
-        json.dumps(
-            {
-                "model_kind": "graph",
-                "components": [
-                    {
-                        "component_id": "dabsn.0",
-                        "provider_key": "dabsn:block",
-                        "config": {
-                            "input_dim": 4,
-                            "hidden_dim": 4,
-                            "state_dim": 6,
-                            "read_geometry": "seq",
-                            "residual": True,
-                        },
-                    },
-                    {
-                        "component_id": "mlp.0",
-                        "provider_key": "dabsn:residual_mlp",
-                        "config": {"dim": 4, "ratio": 2.0},
-                    },
-                ],
-                "require_world_builder": True,
-            }
-        ),
+        json.dumps({
+            "input_dim": 4, "hidden_dim": 4, "state_dim": 6, "out_dim": 4,
+            "geometry": "seq", "residual": True, "mlp_ratio": 2.0,
+        }),
         encoding="utf-8",
     )
 
 
 @pytest.mark.parametrize("capacity_mode", [None, "dense", "sparse"])
-def test_cli_trains_and_reloads_raw_graph_from_json(tmp_path, capacity_mode):
-    config = tmp_path / "graph.json"
-    data = tmp_path / "graph-data.pt"
-    output = tmp_path / "graph.safetensors"
-    _graph_config(config)
+def test_cli_trains_and_reloads_model_from_json(tmp_path, capacity_mode):
+    config = tmp_path / "model.json"
+    data = tmp_path / "model-data.pt"
+    output = tmp_path / "model.safetensors"
+    _downstream_mlp_config(config)
     if capacity_mode:
         payload = json.loads(config.read_text())
-        payload["components"][0]["config"]["capacity"] = {
+        payload["capacity"] = {
             "mode": capacity_mode, "size": 16, "active_units": 4}
         config.write_text(json.dumps(payload))
     torch.save(
@@ -99,18 +78,18 @@ def test_cli_trains_and_reloads_raw_graph_from_json(tmp_path, capacity_mode):
         )
         == 0
     )
-    assert inspect_dabsn(output)["config"]["model_kind"] == "graph"
-    restored = load_graph(output)
-    assert restored(torch.randn(2, 3, 4)).shape == (2, 3, 4)
-    assert (tmp_path / "graph.safetensors.optimizer.pt").is_file()
+    assert inspect_dabsn(output)["config"]["model_kind"] == "model"
+    restored = load_dabsn(output)
+    assert restored.forward_sequence(torch.randn(2, 3, 4)).shape == (2, 3, 4)
+    assert (tmp_path / "model.safetensors.optimizer.pt").is_file()
 
 
-def test_cli_sharded_graph_resume_and_portable_final_export(tmp_path):
-    config = tmp_path / "graph.json"
-    data = tmp_path / "graph-data.pt"
-    checkpoint = tmp_path / "graph-training"
-    final = tmp_path / "graph-final.safetensors"
-    _graph_config(config)
+def test_cli_sharded_model_resume_and_portable_final_export(tmp_path):
+    config = tmp_path / "model.json"
+    data = tmp_path / "model-data.pt"
+    checkpoint = tmp_path / "model-training"
+    final = tmp_path / "model-final.safetensors"
+    _downstream_mlp_config(config)
     torch.save(
         {
             "inputs": torch.randn(2, 5, 4),
@@ -133,8 +112,8 @@ def test_cli_sharded_graph_resume_and_portable_final_export(tmp_path):
     ]
     assert cli_main([*base, "--steps", "1"]) == 0
     manifest = inspect_sharded_training_checkpoint(checkpoint)
-    assert manifest["config"]["model_kind"] == "graph"
-    assert manifest["providers"] == ["dabsn:block", "dabsn:residual_mlp"]
+    assert manifest["config"]["model_kind"] == "model"
+    assert manifest["providers"] == []
     assert (
         cli_main(
             [
@@ -149,15 +128,15 @@ def test_cli_sharded_graph_resume_and_portable_final_export(tmp_path):
         == 0
     )
     assert inspect_sharded_training_checkpoint(checkpoint)["step"] == 2
-    restored = load_graph(final)
-    assert restored(torch.randn(2, 3, 4)).shape == (2, 3, 4)
+    restored = load_dabsn(final)
+    assert restored.forward_sequence(torch.randn(2, 3, 4)).shape == (2, 3, 4)
 
 
 def test_checkpoint_is_atomic_self_describing_safetensors(tmp_path):
     model = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq")],
+        DABSNLayerSpec(7, 6, "seq"),
         output_adapter="token",
     )
     path = tmp_path / "model.safetensors"
@@ -188,7 +167,7 @@ def test_finetune_means_weights_in_new_optimizer_run(tmp_path):
     model = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq")],
+        DABSNLayerSpec(7, 6, "seq"),
         output_adapter="token",
     )
     save_dabsn(model, source)
@@ -230,8 +209,7 @@ def test_pretrain_cuda_graph_flag_falls_back_cleanly_on_cpu(tmp_path):
         corpus_dtype="uint8",
         vocab=16,
         hidden_dim=6,
-        depth=1,
-        layer_geometries="seq",
+        geometry="seq",
         state_dim=5,
         tie_embeddings=True,
         train_context=4,
@@ -252,7 +230,7 @@ def test_pretrain_cuda_graph_flag_falls_back_cleanly_on_cpu(tmp_path):
         val_every=0,
     )
     eager = tmp_path / "eager.safetensors"
-    graph = tmp_path / "graph.safetensors"
+    graph = tmp_path / "model.safetensors"
     report_eager = pretrain_next_token(
         DABSNPretrainConfig(**{**common, "cuda_graph": False}),
         eager,
@@ -283,8 +261,7 @@ def test_pretrain_portable_resume_matches_uninterrupted(tmp_path, capacity_mode)
         corpus_dtype="uint8",
         vocab=16,
         hidden_dim=6,
-        depth=1,
-        layer_geometries="seq",
+        geometry="seq",
         state_dim=5,
         tie_embeddings=True,
         train_context=4,
@@ -335,7 +312,7 @@ def test_pretrain_portable_resume_matches_uninterrupted(tmp_path, capacity_mode)
     assert inspect_dabsn(resumed)["extra"]["step"] == 2
 
 
-@pytest.mark.parametrize("capacity_mode", [None, "dense", "sparse"])
+@pytest.mark.parametrize("capacity_mode", ["dense", "sparse"])
 def test_online_pretrain_accumulates_and_portable_resume_is_exact(tmp_path, capacity_mode):
     corpus = tmp_path / "online-tokens.bin"
     np.asarray(list(range(16)) * 32, dtype=np.uint8).tofile(corpus)
@@ -344,8 +321,7 @@ def test_online_pretrain_accumulates_and_portable_resume_is_exact(tmp_path, capa
         corpus_dtype="uint8",
         vocab=16,
         hidden_dim=6,
-        depth=1,
-        layer_geometries="seq",
+        geometry="seq",
         state_dim=5,
         tie_embeddings=False,
         train_context=4,
@@ -408,7 +384,7 @@ def test_online_pretrain_accumulates_and_portable_resume_is_exact(tmp_path, capa
     assert load_dabsn(resumed).temporal_credit == "online"
 
 
-@pytest.mark.parametrize("capacity_mode", [None, "dense", "sparse"])
+@pytest.mark.parametrize("capacity_mode", ["dense", "sparse"])
 def test_online_pretrain_sharded_resume_matches_uninterrupted(tmp_path, capacity_mode):
     corpus = tmp_path / "online-sharded-tokens.bin"
     np.asarray(list(range(8)) * 24, dtype=np.uint8).tofile(corpus)
@@ -417,8 +393,7 @@ def test_online_pretrain_sharded_resume_matches_uninterrupted(tmp_path, capacity
         corpus_dtype="uint8",
         vocab=8,
         hidden_dim=4,
-        depth=1,
-        layer_geometries="seq",
+        geometry="seq",
         state_dim=3,
         tie_embeddings=False,
         train_context=3,

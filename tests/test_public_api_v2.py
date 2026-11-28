@@ -18,7 +18,7 @@ def test_public_api_matches_reviewed_v2_snapshot():
 
 def test_stable_abi_and_schema_versions_are_pinned():
     assert dabsn.COMPONENT_ABI_VERSION == 2
-    assert CHECKPOINT_VERSION == 2
+    assert CHECKPOINT_VERSION == 3
 
 
 def test_registered_operator_and_event_names_are_pinned():

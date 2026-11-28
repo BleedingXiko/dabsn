@@ -110,17 +110,22 @@ def _environment(backend: str) -> dict[str, object]:
     return data
 
 
+GEOMETRIES = ("seq", "field", "hybrid")
+
+
 def _model_reference(
     device: torch.device,
+    geometry: str,
 ) -> tuple[
     DABSNModel, DABSNModel, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]
 ]:
-    torch.manual_seed(20260715)
-    layers = [DABSNLayerSpec(8, 8, geometry) for geometry in ("seq", "field", "hybrid")]
+    """One single-layer model per read geometry; each owns exactly one DABSN layer."""
+
+    torch.manual_seed(20260715 + GEOMETRIES.index(geometry))
     reference = DABSNModel(
         5,
         3,
-        layers,
+        DABSNLayerSpec(8, 8, geometry),
         output_adapter="token",
         residual=True,
         mlp_ratio=2.0,
@@ -128,8 +133,7 @@ def _model_reference(
     # The branch is an intentional no-op at initialization. Move fc2 off zero
     # so this gate also proves every MLP parameter gradient through native cores.
     with torch.no_grad():
-        for block in reference.backbone.blocks:
-            block.mlp_fc2.weight.normal_(mean=0.0, std=0.02)
+        reference.backbone.layer.mlp_fc2.weight.normal_(mean=0.0, std=0.02)
     native = copy.deepcopy(reference)
     base = torch.randn(2, 8, 5, device=device)
     reference_input = base.detach().clone().requires_grad_(True)
@@ -392,7 +396,7 @@ def _model_native_parity(
         )
 
     traces = native.read_traces()
-    for index, block in enumerate(native.backbone.blocks):
+    for index, block in enumerate((native.backbone.layer,)):
         expected_core = "cuda_registered" if backend == "cuda" else "cpu_native_cpp"
         expected_long = {"cuda_triton", "cuda_triton_fused"} if backend == "cuda" else {
             "cpu_native_cpp"
@@ -416,7 +420,7 @@ def _model_native_parity(
             raise AssertionError(f"block {index} admitted read backend: {read_backend}")
 
     return {
-        "geometries": ["seq", "field", "hybrid"],
+        "geometry": native.backbone.layer.read_geometry,
         "output_max_abs": _max_abs(native_output, reference_output),
         "input_grad_max_abs": _max_abs(native_input.grad, reference_input_grad),
         "parameter_gradients": len(native_grads),
@@ -525,40 +529,46 @@ def main() -> int:
         return environment
 
     def reference_check() -> str:
-        native, _reference, base, output, input_grad, parameter_grads = _model_reference(device)
-        captured.update(
-            native=native,
-            base=base,
-            output=output,
-            input_grad=input_grad,
-            parameter_grads=parameter_grads,
-            core_state=_core_state_reference(device),
-        )
+        models = []
+        for geometry in GEOMETRIES:
+            native, _reference, base, output, input_grad, parameter_grads = _model_reference(
+                device, geometry
+            )
+            models.append(
+                dict(native=native, base=base, output=output, input_grad=input_grad,
+                     parameter_grads=parameter_grads)
+            )
+        captured.update(models=models, core_state=_core_state_reference(device))
         return "eager forward/backward reference captured before native activation"
+
+    def model_parity() -> list[dict[str, object]]:
+        return [
+            _model_native_parity(
+                args.backend,
+                entry["native"],
+                entry["base"],
+                entry["output"],
+                entry["input_grad"],
+                entry["parameter_grads"],
+            )
+            for entry in captured["models"]
+        ]
+
+    def checkpoint_roundtrip() -> str:
+        for entry in captured["models"]:
+            _checkpoint_roundtrip(entry["native"], entry["base"])
+        return "configuration + weights reload bit-exact for seq, field and hybrid"
 
     gate.check("environment", environment_check)
     gate.check("eager-reference", reference_check)
     gate.check("required-backend-activation", lambda: _backend_status(args.backend))
     if captured:
-        gate.check(
-            "native-model-forward-backward-parity",
-            lambda: _model_native_parity(
-                args.backend,
-                captured["native"],
-                captured["base"],
-                captured["output"],
-                captured["input_grad"],
-                captured["parameter_grads"],
-            ),
-        )
+        gate.check("native-model-forward-backward-parity", model_parity)
         gate.check(
             "native-carried-core-state-forward-backward-parity",
             lambda: _core_state_native_parity(args.backend, captured["core_state"]),
         )
-        gate.check(
-            "checkpoint-roundtrip",
-            lambda: _checkpoint_roundtrip(captured["native"], captured["base"]),
-        )
+        gate.check("checkpoint-roundtrip", checkpoint_roundtrip)
     else:
         gate.check(
             "native-model-forward-backward-parity",

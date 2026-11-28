@@ -29,16 +29,16 @@ def test_constructed_model_exposes_resolved_temporal_credit_mode() -> None:
 
 
 def test_sequence_lm_exposes_and_validates_temporal_credit_mode() -> None:
-    assert DABSNSequenceLM(vocab=17, hidden_dim=4, depth=1).temporal_credit == "bptt"
+    assert DABSNSequenceLM(vocab=17, hidden_dim=4).temporal_credit == "bptt"
     assert (
         DABSNSequenceLM(
-            vocab=17, hidden_dim=4, depth=1, temporal_credit="online"
+            vocab=17, hidden_dim=4, temporal_credit="online"
         ).temporal_credit
         == "online"
     )
     with pytest.raises(ValueError, match="temporal_credit"):
         DABSNSequenceLM(  # type: ignore[arg-type]
-            vocab=17, hidden_dim=4, depth=1, temporal_credit="rtrl"
+            vocab=17, hidden_dim=4, temporal_credit="rtrl"
         )
 
 
@@ -95,13 +95,12 @@ def test_pretrain_online_chunk_and_lane_group_contract_is_validated() -> None:
 
 
 def test_pretrain_resume_validation_refuses_temporal_credit_mode_change() -> None:
-    model = DABSNSequenceLM(vocab=17, hidden_dim=4, depth=1, temporal_credit="bptt")
+    model = DABSNSequenceLM(vocab=17, hidden_dim=4, temporal_credit="bptt")
     config = DABSNPretrainConfig(
         corpus_bin="unused.bin",
         vocab=17,
         hidden_dim=4,
-        depth=1,
-        layers="seq:4:4",
+        tie_embeddings=False,
         temporal_credit="online",
     )
     with pytest.raises(ValueError, match="temporal_credit"):

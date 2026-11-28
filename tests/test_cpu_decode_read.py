@@ -95,12 +95,12 @@ def test_native_decode_matches_python_decode(native, window):
     from dabsn import DABSNSequenceLM, memory as mem
 
     torch.manual_seed(2)
-    model = DABSNSequenceLM(61, 32, 1, layers="seq:32:32").eval()
+    model = DABSNSequenceLM(61, 32).eval()
     with torch.no_grad():
         for p in model.parameters():
             p.add_(torch.randn_like(p) * 0.05)
         if window is not None:  # selective admission
-            model.backbone.blocks[0].read.admit_window.fill_(window)
+            model.backbone.layer.read.admit_window.fill_(window)
     ids = torch.randint(0, 61, (2, 53), generator=torch.Generator().manual_seed(3))
 
     def decode(on):
@@ -113,7 +113,7 @@ def test_native_decode_matches_python_decode(native, window):
                 tok = ids[:, 40 + step:41 + step]
                 logits, carried = mem.forward_with_memory(model, tok, carried, extend=True)
                 logits_all.append(logits)
-        backend = model.backbone.blocks[0].read._last_three_way_backend
+        backend = model.backbone.layer.read._last_three_way_backend
         return torch.cat(logits_all, dim=1), backend
 
     native_logits, backend_n = decode(True)

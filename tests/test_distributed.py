@@ -32,8 +32,7 @@ def test_sequence_lm_checkpoint_roundtrip(tmp_path):
     model = DABSNSequenceLM(
         vocab=31,
         hidden_dim=12,
-        depth=2,
-        layers="seq:12:10,hybrid:12:10",
+        state_dim=10, read_geometry="hybrid",
         tie_embeddings=True,
         grad_checkpoint=True,
     )
@@ -56,7 +55,7 @@ def test_non_distributed_portable_training_checkpoint(tmp_path):
     model = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq"), DABSNLayerSpec(8, 7, "field")],
+        DABSNLayerSpec(8, 7, "field"),
         output_adapter="token",
         grad_checkpoint=True,
         residual=True,
@@ -119,7 +118,7 @@ def test_sharded_checkpoint_inspects_last_commit_without_mutating_disk(tmp_path)
     model = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq")],
+        DABSNLayerSpec(7, 6, "seq"),
         output_adapter="token",
     )
     wrapped = prepare_distributed_model(model, state)
@@ -141,7 +140,7 @@ def test_non_distributed_sharded_training_checkpoint(tmp_path):
     model = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq")],
+        DABSNLayerSpec(7, 6, "seq"),
         output_adapter="token",
         residual=True,
         mlp_ratio=2.0,
@@ -169,7 +168,7 @@ def test_non_distributed_sharded_training_checkpoint(tmp_path):
     restored = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq")],
+        DABSNLayerSpec(7, 6, "seq"),
         output_adapter="token",
         residual=True,
         mlp_ratio=2.0,
@@ -201,7 +200,7 @@ def test_nested_fsdp_state_names_normalize_to_portable_model_keys():
     model = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq"), DABSNLayerSpec(8, 7, "field")],
+        DABSNLayerSpec(8, 7, "field"),
         output_adapter="token",
         residual=True,
         mlp_ratio=2.0,
@@ -211,8 +210,8 @@ def test_nested_fsdp_state_names_normalize_to_portable_model_keys():
     for name, value in wrapped.state_dict().items():
         name = "_fsdp_wrapped_module." + name
         name = name.replace(
-            ".backbone.blocks.0.",
-            ".backbone.blocks.0._fsdp_wrapped_module.",
+            ".backbone.layer.",
+            ".backbone.layer._fsdp_wrapped_module.",
         )
         nested[name] = value
     portable = _portable_state_dict(wrapped, nested)
@@ -279,7 +278,7 @@ def test_cli_resume_rejects_missing_optimizer_sidecar(tmp_path):
     )
     checkpoint = tmp_path / "model.safetensors"
     save_dabsn(
-        DABSNModel(4, 3, [DABSNLayerSpec(7, 6, "seq")], output_adapter="token"),
+        DABSNModel(4, 3, DABSNLayerSpec(7, 6, "seq"), output_adapter="token"),
         checkpoint,
     )
     with pytest.raises(FileNotFoundError, match="optimizer sidecar"):

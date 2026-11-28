@@ -20,12 +20,12 @@ Each `DABSNBlock` contains:
 1. `DABSNCore`, a recurrent novelty-budget-plasticity system.
 2. `DABSNRead`, an admitted read over committed writes and carried memory.
 3. A learned read gain and an optional state-width projection.
-4. An optional stack residual and optional post-DABSN residual MLP.
+4. An optional layer residual and optional post-DABSN residual MLP.
 
 The core emits the recurrent trajectory `cat[y, budget]` together with novelty,
 plasticity, expression, committed write, energy, and saturation signals. The
 read combines admitted short memory, successor induction, permanent associative
-memory, predictive expectation, and recurrent long memory. A block returns:
+memory, predictive expectation, and recurrent long memory.
 
 With optional Capacity, let
 `d = state_to_hidden(y + read_gain * read + capacity(input))`; the Capacity term
@@ -45,31 +45,9 @@ input, recurrence, read, output, and residual trunk are never normalized.
 initialization. With `mlp_ratio=None`, no MLP or normalization parameters exist;
 with `residual=True` that leaves the pure `skip(x) + dabsn(x)` block.
 
-`DABSNBackbone` stacks blocks with independently selected hidden widths,
-recurrent-state widths, and read geometries. `residual` and `mlp_ratio` are
-model-level settings shared by every block; there are no per-block MLP modes.
-
-The inline MLP is a convenience, not the composition mechanism. Anything richer
-than "the same dense MLP after every DABSN" — a sparse mixture of experts, an
-attention block, a transformer, a CNN, an SSM, a mixed stack, or an architecture
-that does not exist yet — is expressed as further components in the ordered
-graph rather than as a mode inside `DABSNBlock`. The block gains no branch for
-each new architecture, which is the property that keeps the core stable while
-the search space stays open.
-
-## Optional interposed MLP tower
-
-`mlp_middle_depth` inserts that many ordinary residual MLP blocks after the
-DABSN block selected by zero-based `mlp_depth_index`. The configured DABSN list
-remains DABSN-only: with two blocks and an index of zero, execution is
-`DABSN[0] -> middle MLPs -> DABSN[1]`. The tower uses the selected block's output
-width, which is already the following DABSN block's input width, and uses the
-same `mlp_ratio` contract above. At depth zero it is absent without changing
-existing parameters or execution.
-
-The tower is stateless. `dabsn.memory` replays it at the same boundary during
-carried inference, but `.dmem` continues to store exactly one carried state and
-read bank per configured DABSN block.
+Each model owns one DABSN layer. In BPTT, `mlp_ratio` selects a dense MLP or
+`moe` selects sparse experts. Both use the layer's output. Online temporal
+credit trains the layer itself, with or without native Capacity inside it.
 
 ## Read geometry
 
@@ -97,20 +75,13 @@ core state, and propagate gradients through that boundary. The release gate
 compares one full scan with two state-connected scans for outputs, final state,
 input gradients, initial-state gradients, and parameter gradients.
 
-## Composition contract
+## Provider contracts
 
-A model is an ordered graph of components. `DABSNBlock` is one component among
-several, not a container the rest of the architecture is bolted onto. This is
-what makes an architecture describable rather than hand-assembled, and it is the
-reason adding attention, a CNN, an SSM, a transformer, or a nested mixture of
-experts requires no core edit, no DABSN kernel, no `if attention` branch in the
-framework, and no special model loader.
+A registered provider declares:
 
-A component declares, and is held to:
-
-- an input and output `ValueContract` — named axes with fixed or dynamic
-  extents. The graph validates every producer/consumer edge at construction, so
-  an incompatible pair fails when the model is built rather than mid-training.
+- Input and output `ValueContract` objects that describe named axes with fixed
+  or dynamic extents. For example, the sparse MoE builder checks that a registered
+  expert accepts and returns one hidden vector per routed item.
 - `ComponentCapabilities` — `eager`, `compile_fullgraph`, `dynamic_shapes`,
   `export`, `cuda_graph`, `activation_checkpoint`, `amp_fp32`, `amp_bf16`,
   `amp_fp16`, `distributed`, `streaming_state`, `world_builder`,
@@ -127,11 +98,8 @@ validation, the contract it implies, construction, and config-schema migration.
 version, distribution, version) is the complete portable description of one
 component. Component ABI version is 2.
 
-Only the DABSN component consumes the language-input representation and builds
-the recurrent world representation. Downstream components receive that world
-output — never embeddings, token IDs, DABSN memory banks, or a hidden bypass.
-`.dmem` cardinality follows DABSN components only; ordinary downstream
-components never create DABSN memories.
+The language-model wrapper sends embeddings through the DABSN layer before any
+optional downstream transformation. The layer owns the carried `.dmem` state.
 
 ## Conformance
 
@@ -157,31 +125,61 @@ The public model API is identical across three runtime families:
 
 Call `dabsn.kernels.enable(backend, required=True)` before model execution to
 require a native runtime. Backend selection is process-wide because activation
-installs dispatch hooks on the core and read classes.
+installs dispatch hooks on the core and read classes. Required native execution
+raises rather than silently switching runtime families.
+
+CUDA paths include a persistent core scan and BPTT reverse, fused online replay,
+a fused three-way admitted read, coupled long-memory scans, and grouped Capacity
+GEMMs. Read backward recomputes scores without materializing a full `[B,T,N]`
+score tensor. On supported configurations, fused kernels use deterministic
+reductions without data atomics and support CUDA-graph capture. BPTT core GEMMs,
+fused reads, and grouped Capacity GEMMs use 16-bit operands under FP16/BF16
+autocast with FP32 accumulation. The online core retains FP32 operands and
+tapes. FP32 GEMMs follow `torch.get_float32_matmul_precision()`.
+
+### Route selection and overrides
+
+Where several exact CUDA routes exist for a shape (core scan layouts; fused or
+chunked read), the faster one is measured on first use per shape bucket and
+cached per GPU in `~/.cache/dabsn/autotune.json`, the way cuDNN benchmark mode
+picks convolution algorithms. Nothing is measured during CUDA-graph capture,
+compilation or `torch.distributed` runs. The large-batch core layout replays its
+timestep loop as one CUDA graph per shape, so its speed does not depend on the
+host's kernel-launch rate. Under `torch.distributed`, ranks read the cached
+routes but never measure (every rank must take the same route), so for
+multi-GPU training run one single-process step of the same shapes first to fill
+the cache.
+
+No variable needs to be set; these are overrides:
+
+```bash
+export DABSN_TRAIN_READ_BACKEND=fused    # fused | dense_chunked | dense | flash
+export DABSN_INFER_READ_BACKEND=fused    # fused | auto
+export DABSN_LONG_BACKEND=fused          # fused | linrec
+export DABSN_CORE_PERSISTENT=1           # 0 restores earlier core routes
+export DABSN_AUTOTUNE=1                  # 0: fixed thresholds instead of measured routes
+export DABSN_STEPWISE_GRAPH=1            # 0: launch every core timestep
+export DABSN_READ_CHUNKED_RAW=1          # 0: chunked read on normalized copies
+export DABSN_CPU_INFER_DIRECT=1          # 0: CPU inference through the registered op
+export DABSN_CPU_DECODE_READ=1           # 0: CPU decode read in PyTorch ops
+export DABSN_CPU_LONG_NATIVE=1           # 0: CPU long-memory inference scan in PyTorch ops
+export DABSN_ONLINE_OPERANDS=fp32         # bf16_forward | bf16: online core products with bf16 operands (opt-in)
+export DABSN_READ_CHUNK_SCORES=33554432  # scores per chunked-read block (default sized to GPU memory)
+export DABSN_DISTRIBUTED_PREFLIGHT_TIMEOUT=120  # seconds for the startup all-reduce; 0 skips
+```
 
 ## Persistence contract
 
-A checkpoint is a self-describing, non-pickle SafeTensors artifact carrying the
-format name and schema version, the complete ordered graph specification, stable
-component IDs, provider keys with their distributions and versions and
-configuration, a representation-contract fingerprint, the parameter namespace
-map, the tied/shared tensor map, DABSN memory ownership, and construction and
-framework versions. Metadata is canonical JSON under explicit size, nesting, and
-value limits.
+A DABSN SafeTensors checkpoint stores weights, the single-layer model
+configuration, a configuration digest, and shared tensor names. Metadata is
+canonical JSON under explicit size, nesting, and value limits.
 
 Saving validates the schema, checks tensor and metadata consistency, writes to a
 temporary file, flushes and synchronizes it, and atomically replaces the target.
 
-Loading reconstructs the graph from provider keys and configuration through the
-registry and verifies the contract fingerprint before any tensor is applied.
-**There is no architecture-specific branch in the loader.** That absence is the
-contract: if reconstructing some architecture required the loader to know what it
-is, that architecture would not be portable. Third-party providers must be named
-as trusted at load time, because reconstruction executes their construction code.
-
-Migration is explicit rather than loose defaulting — v1 artifacts migrate to the
-v2 graph form, and a legacy inline `mlp_ratio` migrates to a residual MLP after
-each corresponding DABSN. Every existing `0.1.x` artifact remains loadable.
+The loader checks the v3 manifest and reconstructs the model from its saved
+configuration. Third-party expert providers require explicit trust or direct
+registration.
 
 ## Package map
 
@@ -195,7 +193,6 @@ each corresponding DABSN. Every existing `0.1.x` artifact remains loadable.
   declared results, specs, bindings, the provider registry, and parallel plans.
 - `dabsn.providers`: the built-in providers (`dabsn:block`,
   `dabsn:residual_mlp`, `dabsn:sparse_moe`).
-- `dabsn.graph`: the ordered component graph and its edge validation.
 - `dabsn.moe`: routers, expert groups, dropless dispatch, and the sparse MoE
   component.
 - `dabsn.ops`: registered custom operators used by dispatch.
@@ -222,6 +219,13 @@ auto-wrap policy over `DABSNBlock`. It shards parameters, gradients, and
 optimizer state while distributing independent batch examples across workers.
 One sequence and each wrapped block remain executable on one worker. **DDP**
 replicates the model and reduces gradients across batch shards.
+
+`setup_distributed` ends with a preflight: a one-element all-reduce under a
+deadline (`DABSN_DISTRIBUTED_PREFLIGHT_TIMEOUT`, default 120 s, `0` skips). The
+collective is launched from a helper thread, because a communicator that cannot
+be built blocks the launching call itself. A probe that misses the deadline or
+sums to the wrong value aborts the process group and raises
+`DistributedPreflightError`, which names the likely cause for the backend.
 
 **Tensor parallelism** splits the recurrent hidden dimension itself:
 `TensorParallelDABSNCore` gives each worker a contiguous set of state units and

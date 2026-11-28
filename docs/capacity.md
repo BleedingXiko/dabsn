@@ -1,37 +1,32 @@
 # Optional native Capacity
 
-Capacity is an optional part of each DABSN block. It computes recurrent features
-over the block's input experience axis and adds its output beside native Read,
-before the state-to-hidden projection:
+Capacity is a native branch of the DABSN layer. It sees the same experience as
+Core and adds its output alongside Read before the state-to-hidden projection.
 
 ```text
 state_to_hidden(core_state + read_gain * read + capacity(input))
 ```
 
-It works with sequence, field, and hybrid Read geometries. Read retains its own
-geometry; enabling Capacity does not make a noncausal field streamable.
+Capacity is optional in both BPTT and online temporal credit. A downstream MLP
+or MoE consumes the completed layer output and requires BPTT.
 
 ## Construction
 
 ```python
-from dabsn import CapacityConfig, DABSNConfig, build_dabsn_from_config
+from dabsn import CapacityConfig, DABSNModel
 
-model = build_dabsn_from_config(DABSNConfig(
+model = DABSNModel(
     input_dim=8, out_dim=3, hidden_dim=12, state_dim=10,
+    read_geometry="seq", output_adapter="token",
+    temporal_credit="online",
     capacity=CapacityConfig(mode="sparse", size=64, active_units=8),
-    layers=[
-        {"hidden_dim": 12, "state_dim": 10, "read_geometry": "seq"},
-        {"hidden_dim": 16, "state_dim": 10, "read_geometry": "seq",
-         "capacity": {"enabled": False}},
-    ],
-))
+)
 ```
 
-The same mapping is accepted by direct builders, `DABSNSequenceLM`,
-`DABSNPretrainConfig`, JSON configuration loading, and the `dabsn:block` graph
-provider. A layer's explicit configuration overrides the model setting;
-`enabled=False` disables that layer. Omitting Capacity creates no Capacity
-parameters and preserves the existing initialization and execution path.
+Pass a `CapacityConfig` or a mapping with `mode` and `size`. Sparse mode
+also requires `active_units`. The same settings apply in the LM constructor,
+pretraining config, and JSON configs. Capacity runs with seq, field, and
+hybrid Read. For BPTT without Capacity, omit the `capacity` argument.
 
 Output weights start at zero. The input keys retain the supplied initialization.
 Dense mode updates every feature. Sparse mode uses fixed geometric addressing,

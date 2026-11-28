@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import gc
-import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 
@@ -17,7 +15,6 @@ from .components import (
     component_registry,
 )
 from .events import EventCode, emit_event
-from .graph import DABSNGraph
 
 
 @dataclass(frozen=True)
@@ -225,14 +222,21 @@ def check_component(
         ),
     )
 
-    graph = DABSNGraph([binding])
+    def run_with_results(sample, state=None):
+        with_state = getattr(binding.module, "forward_with_state", None)
+        if callable(with_state):
+            return with_state(sample, state)
+        with_terms = getattr(binding.module, "forward_with_terms", None)
+        return with_terms(sample) if callable(with_terms) else ComponentOutput(binding.module(sample))
 
     def terms():
-        result = graph.forward_with_terms(fresh_input())
+        result = run_with_results(fresh_input())
         if not isinstance(result, ComponentOutput):
-            raise TypeError("graph training path did not return ComponentOutput")
+            raise TypeError("provider training path did not return ComponentOutput")
         if len(result.loss_terms) != len(binding.loss_terms):
             raise RuntimeError("declared and returned loss-term arity disagree")
+        if len(result.next_state) != len(binding.states):
+            raise RuntimeError('declared and returned state arity disagree')
         if len(result.reports) != len(binding.reports):
             raise RuntimeError("declared and returned report arity disagree")
 
@@ -241,10 +245,10 @@ def check_component(
     def state_carry():
         if not binding.states:
             return
-        first = graph.forward_with_state(fresh_input(), None)
+        first = run_with_results(fresh_input(), None)
         if len(first.next_state) != len(binding.states):
             raise RuntimeError("initial state result has incorrect arity")
-        second = graph.forward_with_state(fresh_input(), first.next_state)
+        second = run_with_results(fresh_input(), first.next_state)
         if len(second.next_state) != len(binding.states):
             raise RuntimeError("carried state result has incorrect arity")
 
@@ -315,47 +319,11 @@ def check_component(
     _record(checks, "save-load-reconstruction", reconstruction)
 
     def lifecycle():
-        graph.post_optimizer_step(step_applied=False)
-        graph.post_optimizer_step(step_applied=True)
+        post_step = getattr(binding.module, "post_optimizer_step", None)
+        if callable(post_step):
+            post_step()
 
     _record(checks, "lifecycle-timing", lifecycle)
-
-    def direct_vs_composed():
-        sample = fresh_input().detach()
-        for _ in range(2):
-            binding.module(sample)
-            graph(sample)
-        # Ten times the fastest per-call time over 21 interleaved call pairs.
-        # Host stalls only ever add time: a container whose CPU quota is below
-        # the intra-op thread count is frozen for the rest of each 100 ms
-        # scheduler period (measured: ~90 ms stalls on 40% of periods), and
-        # those stalls phase-lock onto one side of an interleaved pair, so even
-        # medians moved 12x. The fastest call is the run without a stall; a
-        # real per-call composition overhead is present in every call,
-        # including the fastest. The cyclic collector is paused while timing.
-        direct_times: list[float] = []
-        composed_times: list[float] = []
-        collector_was_enabled = gc.isenabled()
-        gc.disable()
-        try:
-            for _ in range(21):
-                started = time.perf_counter()
-                binding.module(sample)
-                direct_times.append(time.perf_counter() - started)
-                started = time.perf_counter()
-                graph(sample)
-                composed_times.append(time.perf_counter() - started)
-        finally:
-            if collector_was_enabled:
-                gc.enable()
-        direct = min(direct_times) * 10
-        composed = min(composed_times) * 10
-        # This local smoke check records gross accidental overhead. Formal <=1%
-        # release gates use synchronized repeated trials and confidence bounds.
-        if composed > direct * 5 + 1.0e-3:
-            raise RuntimeError(f"gross composition overhead direct={direct} composed={composed}")
-
-    _record(checks, "direct-versus-composed-smoke", direct_vs_composed)
 
     def cuda_graph_replay():
         stream = torch.cuda.Stream(device=selected_device)
@@ -400,7 +368,7 @@ def check_component(
             torch.float16: "fp16",
         }[dtype]
         binding.module.zero_grad(set_to_none=True)
-        wrapped = wrap_distributed(graph, distributed_state, precision=precision)
+        wrapped = wrap_distributed(binding.module, distributed_state, precision=precision)
         output = wrapped(fresh_input())
         output.float().square().mean().backward()
 

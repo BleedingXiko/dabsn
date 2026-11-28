@@ -2,7 +2,6 @@ import torch
 
 from dabsn import (
     CapacityConfig,
-    DABSNConfig,
     DABSNSequenceLM,
     build_dabsn,
     build_dabsn_from_config,
@@ -18,19 +17,19 @@ from dabsn.capacity import DABSNCapacitySubsystem
 
 def test_existing_build_dabsn_modes():
     off = build_dabsn(8, 5, 8, read_geometry="seq", state_dim=8)
-    assert off.backbone.blocks[0].capacity_module is None
+    assert off.backbone.layer.capacity_module is None
 
     dense = build_dabsn(
         8, 5, 8, read_geometry="seq", state_dim=8,
         capacity=CapacityConfig(mode="dense", size=64),
     )
-    assert dense.backbone.blocks[0].capacity_module.mode == "dense"
+    assert dense.backbone.layer.capacity_module.mode == "dense"
 
     sparse = build_dabsn(
         8, 5, 8, read_geometry="seq", state_dim=8,
         capacity=CapacityConfig(mode="sparse", size=64, active_units=8),
     )
-    cap = sparse.backbone.blocks[0].capacity_module
+    cap = sparse.backbone.layer.capacity_module
     assert cap.mode == "sparse"
     assert cap.size == 64
     assert cap.active_units == 8
@@ -45,27 +44,8 @@ def test_existing_build_from_mapping():
         "state_dim": 8,
         "capacity": {"mode": "sparse", "size": 128, "active_units": 8},
     })
-    cap = model.backbone.blocks[0].capacity_module
+    cap = model.backbone.layer.capacity_module
     assert cap is not None and cap.mode == "sparse" and cap.active_units == 8
-
-
-def test_per_layer_capacity_config():
-    cfg = DABSNConfig(
-        input_dim=8,
-        out_dim=5,
-        hidden_dim=8,
-        layers=[
-            {"hidden_dim": 8, "state_dim": 8, "read_geometry": "seq",
-             "capacity": {"mode": "sparse", "size": 64, "active_units": 4}},
-            {"hidden_dim": 8, "state_dim": 8, "read_geometry": "seq",
-             "capacity": {"mode": "dense", "size": 32}},
-            {"hidden_dim": 8, "state_dim": 8, "read_geometry": "seq"},
-        ],
-    )
-    model = build_dabsn_from_config(cfg)
-    assert model.backbone.blocks[0].capacity_module.mode == "sparse"
-    assert model.backbone.blocks[1].capacity_module.mode == "dense"
-    assert model.backbone.blocks[2].capacity_module is None
 
 
 def _capacity_online_parity(mode: str):
@@ -112,8 +92,6 @@ def test_sequence_lm_online_uses_canonical_state():
     model = DABSNSequenceLM(
         vocab=64,
         hidden_dim=16,
-        depth=1,
-        layer_geometries="seq",
         state_dim=16,
         temporal_credit="online",
         capacity=CapacityConfig(mode="sparse", size=128, active_units=8),
@@ -128,7 +106,7 @@ def test_sequence_lm_online_uses_canonical_state():
     loss = torch.nn.functional.cross_entropy(logits.reshape(-1, 64), target.reshape(-1))
     loss.backward()
     state = finalize_online_temporal_state(pending)
-    cap = model.backbone.blocks[0].capacity_module
+    cap = model.backbone.layer.capacity_module
     assert cap.key.grad is not None and cap.key.grad.is_sparse
     assert tuple(state.layers[0].capacity_recurrent["features"].shape) == (2, 128)
 
@@ -148,7 +126,7 @@ def test_model_checkpoint_roundtrip(tmp_path):
     path = tmp_path / "capacity.safetensors"
     save_dabsn(model, path)
     restored = load_dabsn(path)
-    cap = restored.backbone.blocks[0].capacity_module
+    cap = restored.backbone.layer.capacity_module
     assert cap.mode == "sparse" and cap.size == 64 and cap.active_units == 8
     torch.manual_seed(19)
     x = torch.randn(2, 4, 8)

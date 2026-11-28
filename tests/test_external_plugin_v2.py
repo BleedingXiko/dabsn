@@ -7,13 +7,10 @@ import torch
 from dabsn import (
     ComponentRegistry,
     ComponentSpec,
-    DABSNGraph,
     DABSNSequenceLM,
     component_registry,
     load_dabsn,
-    load_graph,
     save_dabsn,
-    save_graph,
 )
 from dabsn.conformance import check_component
 
@@ -36,36 +33,11 @@ def test_external_package_registers_custom_op_and_composes_without_core_edit():
     binding = registry.build(
         ComponentSpec("external.0", "fixture.scale", {"width": 8, "scale": 1.5})
     )
-    graph = DABSNGraph([binding])
     value = torch.randn(2, 4, 8, requires_grad=True)
-    output = graph(value)
+    output = binding.module(value)
     torch.testing.assert_close(output, value * 1.5)
     output.sum().backward()
     torch.library.opcheck(torch.ops.dabsn_fixture.scale.default, (value.detach(), 1.5))
-
-
-def test_stateless_external_kernel_graph_is_a_portable_artifact(tmp_path):
-    package = _providers()
-    key = "fixture.scale"
-    if key not in component_registry.keys():
-        component_registry.register(
-            package.ScaleProvider(),
-            distribution="dabsn-external-fixture",
-            version="1.0.0",
-        )
-    graph = DABSNGraph(
-        [
-            component_registry.build(
-                ComponentSpec("external.scale", key, {"width": 8, "scale": 1.5})
-            )
-        ]
-    )
-    value = torch.randn(2, 4, 8)
-    path = tmp_path / "stateless-external.safetensors"
-    save_graph(graph, path)
-    restored = load_graph(path, trusted_providers=[key])
-    assert restored.state_dict() == {}
-    torch.testing.assert_close(restored(value), value * 1.5)
 
 
 def test_h_native_attention_cnn_and_transformer_are_only_provider_code():
@@ -82,9 +54,10 @@ def test_h_native_attention_cnn_and_transformer_are_only_provider_code():
         bindings.append(
             registry.build(ComponentSpec(f"external.{index}", provider.provider_key, config))
         )
-    graph = DABSNGraph(bindings)
     value = torch.randn(2, 5, 8, requires_grad=True)
-    output = graph(value)
+    output = value
+    for binding in bindings:
+        output = binding.module(output)
     assert output.shape == value.shape
     output.square().mean().backward()
     assert value.grad is not None and torch.isfinite(value.grad).all()
@@ -187,38 +160,10 @@ def test_nested_transformer_expert_checkpoint_reconstructs_exactly(tmp_path):
         }
         for _ in range(2)
     ]
-    first = component_registry.build(
-        ComponentSpec(
-            "dabsn.0",
-            "dabsn:block",
-            {
-                "input_dim": 8,
-                "hidden_dim": 8,
-                "state_dim": 8,
-                "read_geometry": "seq",
-                "residual": True,
-            },
-        )
-    )
-    moe = component_registry.build(
-        ComponentSpec(
-            "moe.0",
-            "dabsn:sparse_moe",
-            {
-                "hidden_dim": 8,
-                "experts": 2,
-                "top_k": 1,
-                "router": "switch",
-                "balance_coefficient": 0.01,
-                "normalization": "none",
-                "residual": True,
-                "routing_granularity": "individual_h",
-                "expert_specs": expert_specs,
-            },
-        )
-    )
-    model = DABSNSequenceLM.from_graph(
-        DABSNGraph([first, moe], require_world_builder=True), vocab=23
+    model = DABSNSequenceLM(
+        23, 8, residual=True,
+        moe={"experts": 2, "top_k": 1, "router": "switch", "balance_coefficient": 0.01,
+             "normalization": "none", "residual": True, "expert_specs": expert_specs},
     ).eval()
     ids = torch.randint(0, 23, (2, 4))
     expected = model.forward_sequence(ids)
@@ -226,34 +171,3 @@ def test_nested_transformer_expert_checkpoint_reconstructs_exactly(tmp_path):
     save_dabsn(model, path)
     restored = load_dabsn(path, trusted_providers=[key]).eval()
     torch.testing.assert_close(restored.forward_sequence(ids), expected, atol=0, rtol=0)
-
-
-def test_external_nonlanguage_graph_checkpoint_needs_no_core_edit(tmp_path):
-    package = _providers()
-    providers = [
-        (package.CNNProvider(), {"width": 8, "kernel": 3}),
-        (package.HAttentionProvider(), {"width": 8, "latent": 4, "heads": 2}),
-    ]
-    bindings = []
-    for index, (provider, config) in enumerate(providers):
-        if provider.provider_key not in component_registry.keys():
-            component_registry.register(
-                provider,
-                distribution="dabsn-external-fixture",
-                version="1.0.0",
-            )
-        bindings.append(
-            component_registry.build(
-                ComponentSpec(f"external.domain.{index}", provider.provider_key, config)
-            )
-        )
-    graph = DABSNGraph(bindings)
-    value = torch.randn(2, 6, 8)
-    expected = graph(value)
-    path = tmp_path / "external-domain-graph.safetensors"
-    save_graph(graph, path)
-    restored = load_graph(
-        path,
-        trusted_providers=[provider.provider_key for provider, _ in providers],
-    )
-    torch.testing.assert_close(restored(value), expected, atol=0, rtol=0)

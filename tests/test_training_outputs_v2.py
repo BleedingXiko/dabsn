@@ -3,11 +3,7 @@ import torch
 import torch.nn as nn
 
 from dabsn import (
-    AxisContract,
-    ComponentCapabilities,
-    ComponentContract,
     ComponentOutput,
-    DABSNGraph,
     DABSNSequenceLM,
     DistributedState,
     ParallelAxis,
@@ -15,52 +11,27 @@ from dabsn import (
     ParallelExecutionReceipt,
     ParallelTopology,
     ResultDeclaration,
-    ValueContract,
-    bind_module,
 )
 from dabsn.distributed import DABSNSequenceModule, clip_grad_norm, reduce_declared_results
 from dabsn.runtime import ManualGradientAccumulator
 from dabsn.runtime.api import apply_optimizer_step, train_step, verify_gradients
 
 
-def _world(width):
-    return ValueContract.tensor(
-        AxisContract("batch", "B", dynamic=True),
-        AxisContract("experience", "T", dynamic=True),
-        AxisContract("world", width),
-    )
-
-
-class TermsComponent(nn.Module):
-    def __init__(self, width):
-        super().__init__()
-        self.proj = nn.Linear(width, width)
-        self.lifecycle_calls = 0
-
-    def forward(self, value):
-        return self.proj(value)
-
-    def forward_with_terms(self, value):
-        output = self.proj(value)
-        return ComponentOutput(output, (self.proj.weight.square().mean(),))
-
-    def post_optimizer_step(self):
-        self.lifecycle_calls += 1
-
-
 def _model():
-    width = 6
-    contract = ComponentContract(_world(width), _world(width))
-    first_module = TermsComponent(width)
-    first = bind_module(
-        "dabsn.0",
-        first_module,
-        contract,
-        capabilities=ComponentCapabilities(world_builder=True, dabsn_memory_owner=True),
-        loss_terms=(ResultDeclaration("fixture_aux", "mean"),),
+    model = DABSNSequenceLM(
+        19, 6, moe={"experts": 3, "top_k": 1, "inner_dim": 8,
+                     "router": "switch", "balance_coefficient": 0.1},
     )
-    graph = DABSNGraph([first], require_world_builder=True)
-    return DABSNSequenceLM.from_graph(graph, vocab=19), first_module
+    module = model.backbone.moe
+    module.lifecycle_calls = 0
+    original = module.post_optimizer_step
+
+    def on_step():
+        module.lifecycle_calls += 1
+        original()
+
+    module.post_optimizer_step = on_step
+    return model, module
 
 
 def test_all_public_model_wrappers_return_fixed_component_output():
@@ -69,7 +40,7 @@ def test_all_public_model_wrappers_return_fixed_component_output():
     assert isinstance(result, ComponentOutput)
     assert result.value.shape == (2, 4, 19)
     assert len(result.loss_terms) == 1
-    assert result.reports == ()
+    assert len(result.reports) == 10
     assert result.next_state == ()
 
 
@@ -79,7 +50,7 @@ def test_generic_trainer_adds_auxiliary_loss_and_runs_lifecycle_after_step():
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
     inputs = torch.randint(0, 19, (2, 4))
     targets = torch.randn(2, 4, 19)
-    before = component.proj.weight.detach().clone()
+    before = component.router.proj.weight.detach().clone()
     observed = train_step(
         model,
         inputs,
@@ -89,26 +60,8 @@ def test_generic_trainer_adds_auxiliary_loss_and_runs_lifecycle_after_step():
         clip_grad_norm=1.0,
     )
     assert observed > 0
-    assert not torch.equal(component.proj.weight, before)
+    assert not torch.equal(component.router.proj.weight, before)
     assert component.lifecycle_calls == 1
-
-
-def test_gradient_preflight_is_component_native_for_raw_graphs():
-    model, _ = _model()
-    graph = model.backbone.graph
-    rows = verify_gradients(graph, torch.randn(2, 4, 6))
-    assert rows == [
-        {
-            "kind": "component",
-            "component": "dabsn.0",
-            "trainable_parameters": 42,
-            "parameters_with_gradients": 2,
-            "gradient_norm": rows[0]["gradient_norm"],
-            "finite": True,
-            "ok": True,
-        }
-    ]
-    assert rows[0]["gradient_norm"] > 0.0
 
 
 def test_gradient_preflight_rejects_a_disconnected_trainable_component():
@@ -120,10 +73,8 @@ def test_gradient_preflight_rejects_a_disconnected_trainable_component():
         def forward(self, value):
             return value + self.weight.detach()
 
-    contract = ComponentContract(_world(6), _world(6))
-    graph = DABSNGraph([bind_module("detached", DetachedComponent(), contract)])
-    with pytest.raises(RuntimeError, match="detached"):
-        verify_gradients(graph, torch.randn(2, 4, 6), compile_forward=False)
+    with pytest.raises(RuntimeError, match="model"):
+        verify_gradients(DetachedComponent(), torch.randn(2, 4, 6), compile_forward=False)
 
 
 def test_task_neutral_runtime_preserves_structured_values_for_user_loss():
@@ -135,29 +86,7 @@ def test_task_neutral_runtime_preserves_structured_values_for_user_loss():
         def forward(self, value):
             return {"prediction": self.projection(value["observations"])}
 
-    structured = ValueContract(
-        (_world(3).leaves[0],),
-        tree={"observations": "tensor"},
-    )
-    predicted = ValueContract(
-        (
-            ValueContract.tensor(
-                AxisContract("batch", "B", dynamic=True),
-                AxisContract("agent", "A", dynamic=True),
-                AxisContract("action", 2),
-            ).leaves[0],
-        ),
-        tree={"prediction": "tensor"},
-    )
-    graph = DABSNGraph(
-        [
-            bind_module(
-                "structured.policy",
-                StructuredComponent(),
-                ComponentContract(structured, predicted),
-            )
-        ]
-    )
+    graph = StructuredComponent()
     optimizer = torch.optim.SGD(graph.parameters(), lr=0.05)
     inputs = {"observations": torch.randn(2, 4, 3)}
     targets = {"actions": torch.randn(2, 4, 2)}
@@ -173,66 +102,12 @@ def test_task_neutral_runtime_preserves_structured_values_for_user_loss():
     )
     assert loss > 0.0
     rows = verify_gradients(graph, inputs, compile_forward=False)
-    assert rows[0]["component"] == "structured.policy"
+    assert rows[0]["component"] == "model"
     assert rows[0]["ok"] is True
 
 
-def test_graph_activation_checkpoint_preserves_terms_and_parameter_gradients():
-    torch.manual_seed(712)
-    width = 6
-    contract = ComponentContract(_world(width), _world(width))
-    first = TermsComponent(width)
-    second = TermsComponent(width)
-    graph = DABSNGraph(
-        [
-            bind_module(
-                "checkpointed.first",
-                first,
-                contract,
-                capabilities=ComponentCapabilities(activation_checkpoint=True),
-                loss_terms=(ResultDeclaration("fixture_aux_first", "mean"),),
-            ),
-            bind_module(
-                "checkpointed.second",
-                second,
-                contract,
-                capabilities=ComponentCapabilities(activation_checkpoint=True),
-                loss_terms=(ResultDeclaration("fixture_aux_second", "mean"),),
-            ),
-        ]
-    )
-    value = torch.randn(2, 4, width)
-
-    plain = graph.forward_with_terms(value)
-    plain_loss = plain.value.square().mean() + sum(plain.loss_terms)
-    plain_loss.backward()
-    expected = {
-        name: parameter.grad.detach().clone()
-        for name, parameter in graph.named_parameters()
-    }
-
-    graph.zero_grad(set_to_none=True)
-    graph.set_activation_checkpointing(True)
-    recomputed = graph.forward_with_terms(value)
-    recomputed_loss = recomputed.value.square().mean() + sum(recomputed.loss_terms)
-    recomputed_loss.backward()
-    torch.testing.assert_close(recomputed.value, plain.value, atol=0, rtol=0)
-    assert len(recomputed.loss_terms) == len(plain.loss_terms) == 2
-    for actual, expected_term in zip(recomputed.loss_terms, plain.loss_terms):
-        torch.testing.assert_close(actual, expected_term, atol=0, rtol=0)
-    for name, parameter in graph.named_parameters():
-        torch.testing.assert_close(parameter.grad, expected[name], atol=0, rtol=0)
-
-
-def test_graph_activation_checkpoint_refuses_an_unsupported_component():
-    contract = ComponentContract(_world(6), _world(6))
-    graph = DABSNGraph([bind_module("unsupported", nn.Linear(6, 6), contract)])
-    with pytest.raises(RuntimeError, match="unsupported"):
-        graph.set_activation_checkpointing(True)
-
-
-def test_legacy_model_training_output_has_empty_static_terms():
-    model = DABSNSequenceLM(vocab=19, hidden_dim=6, depth=1)
+def test_unaugmented_model_training_output_has_empty_static_terms():
+    model = DABSNSequenceLM(vocab=19, hidden_dim=6)
     result = model.forward_with_terms(torch.randint(0, 19, (2, 4)))
     assert result.value.shape == (2, 4, 19)
     assert result.loss_terms == ()
@@ -276,14 +151,20 @@ def test_declared_distributed_report_reductions_are_owned_and_exact(monkeypatch)
 
 
 def test_provider_shard_clipping_counts_unique_parameters_once(monkeypatch):
-    contract = ComponentContract(_world(1), _world(1))
+    from types import SimpleNamespace
+
     module = nn.Linear(1, 1)
-    binding = bind_module("fixture.parallel", module, contract)
-    binding.parallel_execution_receipt = ParallelExecutionReceipt(
+    receipt = ParallelExecutionReceipt(
         ("fixture.distribute",),
         parameter_sharding={"weight": ("tensor",), "bias": ()},
     )
-    graph = DABSNGraph([binding])
+    binding = SimpleNamespace(module=module, parallel_execution_receipt=receipt,
+                              parallelized_topology="test",
+                              capabilities=SimpleNamespace(parallel_plan=SimpleNamespace(directives=(1,))))
+    graph = nn.Module()
+    graph.backbone = nn.Module()
+    graph.backbone.module = module
+    graph.backbone._parallel_bindings = (binding,)
     context = ParallelExecutionContext(
         topology=ParallelTopology((ParallelAxis("tensor", 2),)),
         rank=0,
@@ -331,15 +212,9 @@ def test_generic_trainer_reduces_declared_metrics_only_over_data_axis(monkeypatc
                 (output.detach().new_tensor(3.0),),
             )
 
-    contract = ComponentContract(_world(2), _world(2))
-    binding = bind_module(
-        "fixture.metrics",
-        MetricsComponent(),
-        contract,
-        loss_terms=(ResultDeclaration("regularizer", "mean", "framework"),),
-        reports=(ResultDeclaration("items", "sum", "framework"),),
-    )
-    graph = DABSNGraph([binding])
+    graph = MetricsComponent()
+    graph.loss_declarations = (ResultDeclaration("regularizer", "mean", "framework"),)
+    graph.report_declarations = (ResultDeclaration("items", "sum", "framework"),)
     optimizer = torch.optim.SGD(graph.parameters(), lr=0.01)
     state = DistributedState(
         kind="ddp",
@@ -386,25 +261,36 @@ class _FakeScaler:
             self.scale /= 2.0
 
 
+def _parameters(component):
+    # Which parameters a first step moves depends on the MoE's initialization
+    # (zero output projection, top-1 switch router trained by its balance
+    # loss); the lifecycle contract is about the step as a whole.
+    return [parameter.detach().clone() for parameter in component.parameters()]
+
+
 def test_amp_skipped_step_runs_no_component_lifecycle_action():
     model, component = _model()
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
     model.forward_with_terms(torch.randint(0, 19, (2, 4))).value.square().mean().backward()
-    before = component.proj.weight.detach().clone()
+    before = _parameters(component)
     applied = apply_optimizer_step(model, optimizer, scaler=_FakeScaler(skip=True))
     assert applied is False
-    assert torch.equal(component.proj.weight, before)
+    assert all(torch.equal(a, b) for a, b in zip(before, _parameters(component)))
     assert component.lifecycle_calls == 0
 
 
 def test_successful_scaled_step_runs_lifecycle_exactly_once():
     model, component = _model()
+    # At the default 0.02 embedding scale the expert gradients are ~1e-15, so an
+    # SGD step is below float32 resolution; unit-scale inputs make it visible.
+    with torch.no_grad():
+        model.embed.weight.normal_(0.0, 1.0)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
     model.forward_with_terms(torch.randint(0, 19, (2, 4))).value.square().mean().backward()
-    before = component.proj.weight.detach().clone()
+    before = _parameters(component)
     applied = apply_optimizer_step(model, optimizer, scaler=_FakeScaler(skip=False))
     assert applied is True
-    assert not torch.equal(component.proj.weight, before)
+    assert any(not torch.equal(a, b) for a, b in zip(before, _parameters(component)))
     assert component.lifecycle_calls == 1
 
 

@@ -147,52 +147,49 @@ def test_public_constructors_thread_only_the_two_canonical_settings():
     config = DABSNConfig(
         input_dim=4,
         out_dim=3,
-        layers=[DABSNLayerSpec(7, 6, "seq")],
+        hidden_dim=7, state_dim=6, geometry="seq",
         output_adapter="token",
         residual=True,
         mlp_ratio=2.0,
     )
     model = build_dabsn_from_config(config)
-    block = model.backbone.blocks[0]
+    block = model.backbone.layer
     assert block.residual is True
     assert block.mlp_ratio == 2.0
 
     lm = DABSNSequenceLM(
         vocab=31,
-        hidden_dim=6,
-        depth=1,
-        layers=[DABSNLayerSpec(7, 6, "seq")],
+        embedding_dim=6, hidden_dim=7, state_dim=6,
         residual=True,
         mlp_ratio=3.0,
     )
-    assert lm.backbone.blocks[0].residual is True
-    assert lm.backbone.blocks[0].mlp_ratio == 3.0
+    assert lm.backbone.layer.residual is True
+    assert lm.backbone.layer.mlp_ratio == 3.0
 
     task = DABSNTaskModel(
         raw_input_dim=4,
         model_input_dim=6,
         out_dim=3,
-        layers=[DABSNLayerSpec(7, 6, "seq")],
+        layer=DABSNLayerSpec(7, 6, "seq"),
         input_adapter="linear",
         output_adapter="token",
         residual=True,
         mlp_ratio=2.0,
     )
-    assert task.backbone.blocks[0].residual is True
-    assert task.backbone.blocks[0].mlp_ratio == 2.0
+    assert task.backbone.layer.residual is True
+    assert task.backbone.layer.mlp_ratio == 2.0
 
 
-def test_legacy_checkpoint_config_defaults_to_plain_blocks():
+def test_checkpoint_config_defaults_to_bare_layer():
     model = build_dabsn_from_checkpoint_config(
         {
             "model_kind": "sequence_lm",
             "vocab": 31,
             "hidden_dim": 6,
-            "depth": 1,
-            "layers": [{"hidden_dim": 6, "state_dim": 5, "read_geometry": "seq"}],
+            "state_dim": 5,
         }
     )
-    block = model.backbone.blocks[0]
+    block = model.backbone.layer
     assert model.residual is False
     assert model.mlp_ratio is None
     assert block.residual_skip is None
@@ -203,16 +200,11 @@ def test_enabled_checkpoint_roundtrip_records_and_rebuilds_both_settings(tmp_pat
     torch.manual_seed(18)
     model = DABSNSequenceLM(
         vocab=31,
-        hidden_dim=6,
-        depth=2,
-        layers=[
-            DABSNLayerSpec(8, 7, "seq"),
-            DABSNLayerSpec(5, 6, "seq"),
-        ],
+        embedding_dim=6, hidden_dim=8, state_dim=7,
         residual=True,
         mlp_ratio=2.0,
     ).eval()
-    for block in model.backbone.blocks:
+    for block in (model.backbone.layer,):
         with torch.no_grad():
             block.mlp_fc2.weight.normal_(mean=0.0, std=0.02)
     tokens = torch.randint(0, 31, (2, 7))
@@ -240,7 +232,7 @@ def test_optimizer_decay_policy_covers_new_parameter_kinds():
     model = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq")],
+        DABSNLayerSpec(7, 6, "seq"),
         output_adapter="token",
         residual=True,
         mlp_ratio=2.0,
@@ -248,7 +240,7 @@ def test_optimizer_decay_policy_covers_new_parameter_kinds():
     groups = dabsn_adamw_param_groups(model, 0.1)
     decayed = {id(parameter) for parameter in groups[0]["params"]}
     no_decay = {id(parameter) for parameter in groups[1]["params"]}
-    block = model.backbone.blocks[0]
+    block = model.backbone.layer
     assert id(block.residual_skip.weight) in decayed
     assert id(block.mlp_fc1.weight) in decayed
     assert id(block.mlp_fc2.weight) in decayed
@@ -263,8 +255,7 @@ def test_resume_validation_includes_residual_and_mlp_architecture(tmp_path):
         corpus_dtype="uint8",
         vocab=31,
         hidden_dim=6,
-        depth=1,
-        layer_geometries="seq",
+        geometry="seq",
         state_dim=5,
         train_context=4,
         steps=1,
@@ -276,7 +267,6 @@ def test_resume_validation_includes_residual_and_mlp_architecture(tmp_path):
     model = DABSNSequenceLM(
         vocab=31,
         hidden_dim=6,
-        depth=1,
         state_dim=5,
         residual=True,
         mlp_ratio=2.0,
@@ -295,17 +285,17 @@ def test_resume_validation_includes_residual_and_mlp_architecture(tmp_path):
         )
 
 
-def test_compiled_enabled_stack_preserves_forward_and_gradients():
+def test_compiled_layer_preserves_forward_and_gradients():
     torch.manual_seed(16)
     model = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq"), DABSNLayerSpec(5, 6, "field")],
+        DABSNLayerSpec(7, 6, "seq"),
         output_adapter="token",
         residual=True,
         mlp_ratio=2.0,
     )
-    for block in model.backbone.blocks:
+    for block in (model.backbone.layer,):
         with torch.no_grad():
             block.mlp_fc2.weight.normal_(mean=0.0, std=0.02)
     reference = copy.deepcopy(model)
@@ -332,19 +322,19 @@ def test_gradient_checkpointing_trains_enabled_width_changing_stack():
     model = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq"), DABSNLayerSpec(5, 6, "field")],
+        DABSNLayerSpec(7, 6, "seq"),
         output_adapter="token",
         grad_checkpoint=True,
         residual=True,
         mlp_ratio=2.0,
     ).train()
-    for block in model.backbone.blocks:
+    for block in (model.backbone.layer,):
         with torch.no_grad():
             block.mlp_fc2.weight.normal_(mean=0.0, std=0.02)
     inputs = torch.randn(2, 6, 4, requires_grad=True)
     model.forward_sequence(inputs).square().mean().backward()
     assert inputs.grad is not None and torch.isfinite(inputs.grad).all()
-    for block in model.backbone.blocks:
+    for block in (model.backbone.layer,):
         for parameter in (
             block.residual_skip.weight,
             block.mlp_norm.weight,
@@ -364,12 +354,12 @@ def test_cuda_graph_trains_enabled_residual_mlp_stack():
     model = DABSNModel(
         4,
         3,
-        [DABSNLayerSpec(7, 6, "seq"), DABSNLayerSpec(5, 6, "seq")],
+        DABSNLayerSpec(7, 6, "seq"),
         output_adapter="token",
         residual=True,
         mlp_ratio=2.0,
     ).cuda()
-    for block in model.backbone.blocks:
+    for block in (model.backbone.layer,):
         with torch.no_grad():
             block.mlp_fc2.weight.normal_(mean=0.0, std=0.02)
     for module in model.modules():
@@ -380,6 +370,6 @@ def test_cuda_graph_trains_enabled_residual_mlp_stack():
     loss = graphed(inputs).float().square().mean()
     loss.backward()
     assert torch.isfinite(loss)
-    for block in model.backbone.blocks:
+    for block in (model.backbone.layer,):
         assert block.mlp_fc2.weight.grad is not None
         assert torch.isfinite(block.mlp_fc2.weight.grad).all()

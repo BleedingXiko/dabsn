@@ -10,16 +10,11 @@ from .benchmarking import (
 )
 from .checkpoint import (
     artifact_digest,
-    build_graph_from_config,
     dabsn_config_dict,
-    graph_config_dict,
-    import_prototype_moe_checkpoint,
     inspect_dabsn,
     load_dabsn,
-    load_graph,
     migrate_dabsn_checkpoint,
     save_dabsn,
-    save_graph,
 )
 from .components import (
     COMPONENT_ABI_VERSION,
@@ -65,9 +60,6 @@ from .config import (
     EligibilityBatchMode,
     TemporalCreditMode,
     TemporalStreamPolicy,
-    parse_dabsn_layer_specs,
-    resolve_dabsn_layers,
-    resolve_layer_geometries,
 )
 from .conformance import ConformanceCheck, ConformanceReport, check_component
 from .core import DABSNCore
@@ -80,7 +72,6 @@ from .events import (
     remove_event_listener,
     strict_events,
 )
-from .graph import DABSNGraph, UnsupportedExecutionModeError
 from .memory import (
     PreparedAdmittedBank,
     PreparedBankPage,
@@ -186,7 +177,6 @@ __all__ = [
     "DABSNRead",
     "DABSNHostMemory",
     "DABSNModel",
-    "DABSNGraph",
     "DABSNSequenceLM",
     "DABSNTaskModel",
     "DABSNSequenceModule",
@@ -230,18 +220,15 @@ __all__ = [
     "StrictFallbackError",
     "StructuredEvent",
     "UntrustedProviderError",
-    "UnsupportedExecutionModeError",
     "ValueContract",
     "bind_module",
     "benchmark_callable",
     "build_dabsn",
-    "build_graph_from_config",
     "artifact_digest",
     "add_event_listener",
     "build_dabsn_from_config",
     "dabsn_adamw_param_groups",
     "dabsn_config_dict",
-    "graph_config_dict",
     "dropless_dispatch",
     "emit_event",
     "cleanup_distributed",
@@ -255,9 +242,7 @@ __all__ = [
     "initial_core_eligibility",
     "initial_long_read_eligibility",
     "initial_online_temporal_state",
-    "import_prototype_moe_checkpoint",
     "load_dabsn",
-    "load_graph",
     "load_online_temporal_state",
     "load_online_training_state",
     "load_prepared",
@@ -267,12 +252,9 @@ __all__ = [
     "load_sharded_training_checkpoint",
     "inspect_dabsn",
     "hardware_fingerprint",
-    "parse_dabsn_layer_specs",
     "parse_parallel_topology",
     "online_temporal_state_dict",
     "online_training_state_dict",
-    "resolve_dabsn_layers",
-    "resolve_layer_geometries",
     "prepare_distributed_model",
     "prepare_distributed_module",
     "prepare_for_inference",
@@ -282,7 +264,6 @@ __all__ = [
     "register_component",
     "remove_event_listener",
     "save_dabsn",
-    "save_graph",
     "save_prepared",
     "save_distributed_dabsn",
     "save_sharded_training_checkpoint",
@@ -295,6 +276,6 @@ __all__ = [
     "verify_gradients",
 ]
 
-__version__ = "1.0.2"
+__version__ = "1.1.0"
 
 register_builtin_components()

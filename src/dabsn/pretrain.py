@@ -164,7 +164,6 @@ def _oom_actionable_message(
     dead end.
     """
     hidden = getattr(config, "hidden_dim", "?")
-    depth = getattr(config, "depth", "?")
     mem = _memory_report(state.device) if getattr(state, "device", None) is not None else {}
     mem_str = (
         f"allocated={mem.get('allocated_gb', 0):.2f}GB "
@@ -187,7 +186,7 @@ def _oom_actionable_message(
     return (
         f"CUDA out of memory during {phase}. "
         f"Live shape: batch={config.batch_size} context={getattr(config, 'train_context', '?')} "
-        f"hidden={hidden} depth={depth} precision={config.precision} "
+        f"hidden={hidden} precision={config.precision} "
         f"grad_accum={config.grad_accum_steps}. Allocator: {mem_str}.\n"
         f"Actionable fixes (most effective first):\n{ranked}\n"
         f"Original error: {type(exc).__name__}: {str(exc)[:300]}"
@@ -195,15 +194,13 @@ def _oom_actionable_message(
 
 
 def _validate_model_config(model: DABSNSequenceLM, config: DABSNPretrainConfig) -> None:
-    expected_layers = [spec.to_metadata() for spec in config.layer_specs()]
-    actual_layers = [spec.to_metadata() for spec in model.layers]
     mismatches = []
     if model.vocab != config.vocab:
         mismatches.append(f"vocab checkpoint={model.vocab} requested={config.vocab}")
     if model.hidden_dim != config.hidden_dim:
         mismatches.append(f"hidden_dim checkpoint={model.hidden_dim} requested={config.hidden_dim}")
-    if actual_layers != expected_layers:
-        mismatches.append("layers differ")
+    if model.layer_spec != config.layer_spec():
+        mismatches.append("DABSN layer settings differ")
     if model.tie_embeddings != config.tie_embeddings:
         mismatches.append(
             f"tie_embeddings checkpoint={model.tie_embeddings} requested={config.tie_embeddings}"
@@ -212,15 +209,11 @@ def _validate_model_config(model: DABSNSequenceLM, config: DABSNPretrainConfig) 
         mismatches.append(f"residual checkpoint={model.residual} requested={config.residual}")
     if model.mlp_ratio != config.mlp_ratio:
         mismatches.append(f"mlp_ratio checkpoint={model.mlp_ratio} requested={config.mlp_ratio}")
-    if model.mlp_middle_depth != config.mlp_middle_depth:
-        mismatches.append(
-            "mlp_middle_depth "
-            f"checkpoint={model.mlp_middle_depth} requested={config.mlp_middle_depth}"
-        )
-    if model.mlp_depth_index != config.mlp_depth_index:
-        mismatches.append(
-            f"mlp_depth_index checkpoint={model.mlp_depth_index} requested={config.mlp_depth_index}"
-        )
+    expected_moe = None if config.moe is None else {"hidden_dim": config.hidden_dim, **config.moe}
+    if model.backbone.moe_config != expected_moe:
+        mismatches.append("MoE settings differ")
+    if model.embedding_dim != (config.embedding_dim or config.hidden_dim):
+        mismatches.append("embedding widths differ")
     if model.temporal_credit != config.temporal_credit:
         mismatches.append(
             "temporal_credit "
@@ -381,16 +374,15 @@ def pretrain_next_token(
             model = DABSNSequenceLM(
                 vocab=config.vocab,
                 hidden_dim=config.hidden_dim,
-                depth=config.depth,
-                layers=config.layers,
-                layer_geometries=config.layer_geometries,
+                read_geometry=config.geometry,
+                tensor_parallel_axis=config.tensor_parallel_axis,
+                embedding_dim=config.embedding_dim,
                 state_dim=config.state_dim,
                 tie_embeddings=config.tie_embeddings,
                 grad_checkpoint=config.grad_checkpoint,
                 residual=config.residual,
                 mlp_ratio=config.mlp_ratio,
-                mlp_middle_depth=config.mlp_middle_depth,
-                mlp_depth_index=config.mlp_depth_index,
+                moe=config.moe,
                 temporal_credit=config.temporal_credit,
                 capacity=config.capacity,
             ).to(state.device)
@@ -555,8 +547,7 @@ def pretrain_next_token(
         graph_call = train_model
         accumulator: ManualGradientAccumulator | None = None
         graph_note = None
-        training_graph = getattr(model, "graph", None)
-        has_component_terms = bool(training_graph is not None and training_graph.loss_declarations)
+        has_component_terms = bool(model.backbone.loss_declarations)
         if config.cuda_graph:
             if state.device.type != "cuda":
                 graph_note = "skipped: cuda_graph requires a CUDA device"

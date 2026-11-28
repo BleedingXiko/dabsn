@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any, cast
 
 import torch
@@ -13,25 +13,16 @@ from torch._subclasses.fake_tensor import is_fake
 from torch.utils.checkpoint import checkpoint
 
 from .adapters import build_input_adapter, build_output_head
-from .components import (
-    AxisContract,
-    ComponentCapabilities,
-    ComponentContract,
-    ComponentOutput,
-    ValueContract,
-    bind_module,
-)
+from .components import BuildContext, ComponentOutput
 from .config import (
     DABSNConfig,
     DABSNLayerSpec,
-    CapacityConfig,
+    CapacityOption,
     TemporalCreditMode,
-    coerce_layer_specs,
-    resolve_dabsn_layers,
+    validate_training_architecture,
 )
 from .core import DABSNCore
 from .capacity import DABSNCapacitySubsystem, capacity_config
-from .graph import DABSNGraph
 from .read import DABSNRead, _stream_is_capturing
 
 
@@ -67,62 +58,6 @@ class ResidualMLPComponent(nn.Module):
     def forward(self, inputs: Tensor) -> Tensor:
         branch = self.fc2(F.relu(self.fc1(self.norm(inputs))).square())
         return inputs + branch
-
-
-# Private aliases remain import-compatible with the 0.1.x implementation while
-# the public component names are used by all new composition code.
-_MLPRMSNorm = MLPRMSNorm
-_ResidualMLP = ResidualMLPComponent
-
-
-def _sequence_world_contract(width: int) -> ValueContract:
-    return ValueContract.tensor(
-        AxisContract("batch", "B", dynamic=True),
-        AxisContract("experience", "T", dynamic=True),
-        AxisContract("world", int(width)),
-    )
-
-
-class _OwnedModuleView(nn.Module):
-    """Non-owning execution view that follows replacements of its owner entry."""
-
-    def __init__(self, owner: nn.ModuleList, index: int) -> None:
-        super().__init__()
-        object.__setattr__(self, "_owner", owner)
-        self._owner_index = int(index)
-
-    @property
-    def module(self) -> nn.Module:
-        return self._owner[self._owner_index]
-
-    def forward(self, inputs: Tensor) -> Tensor:
-        return self.module(inputs)
-
-
-class _DABSNWorldView(_OwnedModuleView):
-    """Non-owning graph view of the DABSN computation in a legacy block."""
-
-    @property
-    def block(self):
-        return self.module
-
-    def forward(self, inputs: Tensor) -> Tensor:
-        # Route through nn.Module.__call__ so user forward hooks retain their
-        # 0.1.x behavior while the private static flag selects only the DABSN
-        # component for ordered graph execution.
-        return self.block(inputs, _dabsn_only=True)
-
-
-class _InlineMLPView(_DABSNWorldView):
-    """Non-owning explicit component view of a legacy block's MLP modules."""
-
-    def forward(self, inputs: Tensor) -> Tensor:
-        block = self.block
-        if type(block) is DABSNBlock:
-            # Preserve ordinary legacy block hooks: the world call already
-            # invoked them. A wrapper needs its own parameter-gather boundary.
-            return block.forward_mlp(inputs)
-        return block(inputs, _mlp_only=True)
 
 
 class _WriteBankRows(torch.autograd.Function):
@@ -261,7 +196,7 @@ class DABSNBlock(nn.Module):
         *,
         residual: bool = False,
         mlp_ratio: float | None = None,
-        capacity: CapacityConfig | Mapping[str, object] | None = None,
+        capacity: CapacityOption = None,
     ) -> None:
         super().__init__()
         self.input_dim = input_dim
@@ -313,7 +248,7 @@ class DABSNBlock(nn.Module):
         self.last_signals: dict[str, Tensor] = {}
 
     def _finish_block(self, inputs: Tensor, dabsn_output: Tensor) -> Tensor:
-        """Apply only the DABSN stack residual."""
+        """Apply the configured residual projection."""
 
         hidden = dabsn_output
         if self.residual:
@@ -322,7 +257,7 @@ class DABSNBlock(nn.Module):
         return hidden
 
     def forward_mlp(self, hidden: Tensor) -> Tensor:
-        """Compatibility execution for the translated inline MLP component."""
+        """Apply the downstream dense MLP to the completed DABSN output."""
 
         if self.mlp_fc2 is None:
             return hidden
@@ -525,6 +460,9 @@ class DABSNBlock(nn.Module):
             OnlineLongReadFrame,
         )
 
+        validate_training_architecture(
+            "online", self.capacity_config, mlp_ratio=self.mlp_ratio, moe=None,
+        )
         if not isinstance(layer_state, OnlineLayerState):
             raise TypeError("forward_world_online requires OnlineLayerState")
         core_frame = OnlineCoreFrame(layer_state.core_eligibility)
@@ -660,153 +598,57 @@ class DABSNBlock(nn.Module):
         return self.capacity_module.routing_health(inputs)
 
     def forward_online(self, inputs: Tensor, layer_state):
-        hidden, next_layer, frames = self.forward_world_online(inputs, layer_state)
-        return self.forward_mlp(hidden), next_layer, frames
+        return self.forward_world_online(inputs, layer_state)
 
-    def forward(self, inputs: Tensor, _dabsn_only: bool = False,
-                _mlp_only: bool = False, _online_state=None):
-        """0.1.x wrapper: DABSN world transform followed by translated MLP."""
-
+    def forward(self, inputs: Tensor, *, _online_state=None):
         if _online_state is not None:
             return self.forward_online(inputs, _online_state)
-        if _mlp_only:
-            return self.forward_mlp(inputs)
-        hidden = self.forward_world(inputs)
-        return hidden if _dabsn_only else self.forward_mlp(hidden)
+        return self.forward_mlp(self.forward_world(inputs))
 
 
 class DABSNBackbone(nn.Module):
-    """Stacked DABSN body with explicit width and geometry per block."""
+    """One DABSN layer and its optional downstream transformation."""
 
     def __init__(
         self,
         input_dim: int,
-        layers: Sequence[DABSNLayerSpec | Mapping[str, object]],
+        layer: DABSNLayerSpec,
         grad_checkpoint: bool = False,
         *,
         residual: bool = False,
         mlp_ratio: float | None = None,
-        mlp_middle_depth: int = 0,
-        mlp_depth_index: int = 0,
+        moe: Mapping[str, object] | None = None,
+        temporal_credit: TemporalCreditMode = "bptt",
     ) -> None:
         super().__init__()
+        validate_training_architecture(temporal_credit, layer.capacity, mlp_ratio=mlp_ratio, moe=moe)
+        self.temporal_credit = temporal_credit
         self.input_dim = input_dim
-        self.layer_specs = coerce_layer_specs(layers)
+        self.output_dim = layer.hidden_dim
+        self.layer_spec = layer
+        self.mlp_ratio = mlp_ratio
         self.grad_checkpoint = grad_checkpoint
-        self.residual = bool(residual)
-        self.mlp_ratio = None if mlp_ratio is None else float(mlp_ratio)
-        self.mlp_middle_depth = int(mlp_middle_depth)
-        self.mlp_depth_index = int(mlp_depth_index)
-        if self.mlp_middle_depth < 0:
-            raise ValueError("mlp_middle_depth must be non-negative")
-        if self.mlp_middle_depth:
-            if self.mlp_ratio is None:
-                raise ValueError("mlp_middle_depth requires mlp_ratio")
-            if len(self.layer_specs) < 2:
-                raise ValueError("mlp_middle_depth requires at least two DABSN blocks")
-            if not 0 <= self.mlp_depth_index < len(self.layer_specs) - 1:
-                raise ValueError("mlp_depth_index must select a DABSN block before the final block")
-        blocks: list[DABSNBlock] = []
-        width = input_dim
-        for spec in self.layer_specs:
-            blocks.append(
-                DABSNBlock(
-                    input_dim=width,
-                    hidden_dim=spec.hidden_dim,
-                    state_dim=spec.resolved_state_dim,
-                    read_geometry=spec.read_geometry,
-                    residual=self.residual,
-                    mlp_ratio=self.mlp_ratio,
-                    capacity=spec.capacity,
-                )
-            )
-            width = spec.hidden_dim
-        self.blocks = nn.ModuleList(blocks)
-        if self.mlp_middle_depth:
-            assert self.mlp_ratio is not None
-            middle_width = self.layer_specs[self.mlp_depth_index].hidden_dim
-            self.middle_mlps = nn.ModuleList(
-                ResidualMLPComponent(middle_width, self.mlp_ratio)
-                for _ in range(self.mlp_middle_depth)
-            )
-        else:
-            self.middle_mlps = nn.ModuleList()
-        self.output_dim = width
-
-        ordered = []
-        middle_index = 0
-        for index, block in enumerate(blocks):
-            input_contract = _sequence_world_contract(block.input_dim)
-            output_contract = _sequence_world_contract(block.hidden_dim)
-            ordered.append(
-                bind_module(
-                    f"dabsn.{index}",
-                    _DABSNWorldView(self.blocks, index),
-                    ComponentContract(input_contract, output_contract),
-                    capabilities=ComponentCapabilities(
-                        eager=True,
-                        activation_checkpoint=True,
-                        amp_fp32=True,
-                        amp_bf16=True,
-                        amp_fp16=True,
-                        distributed=True,
-                        world_builder=index == 0,
-                        dabsn_memory_owner=True,
-                    ),
-                )
-            )
-            if block.mlp_ratio is not None:
-                ordered.append(
-                    bind_module(
-                        f"legacy-inline-mlp.{index}",
-                        _InlineMLPView(self.blocks, index),
-                        ComponentContract(output_contract, output_contract),
-                        capabilities=ComponentCapabilities(
-                            eager=True,
-                            compile_fullgraph=True,
-                            dynamic_shapes=True,
-                            export=True,
-                            cuda_graph=True,
-                            activation_checkpoint=True,
-                            amp_fp32=True,
-                            amp_bf16=True,
-                            amp_fp16=True,
-                            distributed=True,
-                        ),
-                    )
-                )
-            if index == self.mlp_depth_index:
-                for mlp in self.middle_mlps:
-                    ordered.append(
-                        bind_module(
-                            f"legacy-middle-mlp.{middle_index}",
-                            _OwnedModuleView(self.middle_mlps, middle_index),
-                            ComponentContract(output_contract, output_contract),
-                            capabilities=ComponentCapabilities(
-                                eager=True,
-                                compile_fullgraph=True,
-                                dynamic_shapes=True,
-                                export=True,
-                                cuda_graph=True,
-                                activation_checkpoint=True,
-                                amp_fp32=True,
-                                amp_bf16=True,
-                                amp_fp16=True,
-                                distributed=True,
-                            ),
-                        )
-                    )
-                    middle_index += 1
-        self.graph = DABSNGraph(
-            ordered,
-            input_contract=_sequence_world_contract(self.input_dim),
-            require_world_builder=True,
-            register_modules=False,
+        self.layer = DABSNBlock(
+            input_dim, layer.hidden_dim, layer.resolved_state_dim, layer.read_geometry,
+            residual=residual, mlp_ratio=mlp_ratio, capacity=layer.capacity,
         )
+        self.moe = None
+        self.moe_config = None
+        self.loss_declarations = ()
+        self.report_declarations = ()
+        if moe is not None:
+            from .providers import SparseMoEProvider
 
-    def forward(self, inputs: Tensor) -> Tensor:
-        """Run the ordered component graph without introducing a graph break."""
+            self.moe_config = {"hidden_dim": layer.hidden_dim, **moe}
+            if self.moe_config["hidden_dim"] != layer.hidden_dim:
+                raise ValueError("MoE hidden_dim must match the DABSN output width")
+            provider = SparseMoEProvider()
+            provider.validate_config(self.moe_config)
+            self.moe = provider.build(self.moe_config, BuildContext())
+            self.loss_declarations = provider.loss_terms
+            self.report_declarations = provider.reports
 
+    def _forward(self, inputs: Tensor, *, with_terms: bool):
         field_rank = inputs.dim() in (4, 5)
         if inputs.dim() == 5:
             batch, height, width, steps, dim = inputs.shape
@@ -823,17 +665,31 @@ class DABSNBackbone(nn.Module):
         # whole warmup+capture window; this is the guard for a capture taken
         # without that helper, so the step degrades to plain (correct, heavier)
         # activations instead of corrupting the recorded graph.
-        recompute = self.grad_checkpoint and self.training and not _stream_is_capturing()
-        if recompute:
-            for component in self.graph.components:
-                hidden = checkpoint(component, hidden, use_reentrant=False)
-        else:
-            hidden = self.graph.forward_sequence(hidden)
-        if field_rank and hidden.dim() > 2:
-            return hidden.reshape(batch, height, width, -1)
-        return hidden
+        # The terms entry point historically runs without activation checkpointing.
+        recompute = (
+            not with_terms
+            and self.grad_checkpoint
+            and self.training
+            and not _stream_is_capturing()
+        )
+        hidden = checkpoint(self.layer, hidden, use_reentrant=False) if recompute else self.layer(hidden)
+        result = self._downstream(hidden, with_terms=with_terms)
+        value = result.value if isinstance(result, ComponentOutput) else result
+        if field_rank and value.dim() > 2:
+            value = value.reshape(batch, height, width, -1)
+        if isinstance(result, ComponentOutput):
+            return ComponentOutput(value, result.loss_terms, result.reports, result.next_state)
+        return value
 
-    def forward_online(self, inputs: Tensor, temporal_state):
+    def _downstream(self, hidden: Tensor, *, with_terms: bool):
+        if self.moe is None:
+            return ComponentOutput(hidden) if with_terms else hidden
+        return self.moe(hidden, with_terms=True) if with_terms else self.moe(hidden)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        return self._forward(inputs, with_terms=False)
+
+    def forward_online(self, inputs: Tensor, temporal_state, *, with_terms: bool = False):
         """Run one bounded chunk with explicit per-layer online state."""
 
         from .temporal_credit import OnlineTemporalState
@@ -844,25 +700,12 @@ class DABSNBackbone(nn.Module):
             raise RuntimeError("previous online chunk still has pending replay")
         if inputs.dim() != 3:
             raise ValueError("online backbone chunks currently require [B,T,H] inputs")
-        if len(temporal_state.layers) != len(self.blocks):
-            raise ValueError("online temporal state layer count does not match backbone")
-        hidden = inputs
-        next_layers = []
-        frames = []
-        for index, (block, layer_state) in enumerate(
-            zip(cast(list[DABSNBlock], list(self.blocks)), temporal_state.layers)
-        ):
-            if type(block) is DABSNBlock:
-                hidden, next_layer, layer_frames = block.forward_online(hidden, layer_state)
-            else:
-                hidden, next_layer, layer_frames = block(hidden, _online_state=layer_state)
-            next_layers.append(next_layer)
-            frames.extend(layer_frames)
-            if index == self.mlp_depth_index:
-                for mlp in cast(list[nn.Module], list(self.middle_mlps)):
-                    hidden = mlp(hidden)
+        self.validate_online()
+        if len(temporal_state.layers) != 1:
+            raise ValueError("online temporal state must contain one DABSN layer")
+        hidden, next_layer, frames = self.layer(inputs, _online_state=temporal_state.layers[0])
         pending = OnlineTemporalState(
-            layers=tuple(next_layers),
+            layers=(next_layer,),
             stream_policy=temporal_state.stream_policy,
             stream_ids=temporal_state.stream_ids,
             pending_reset_mask=torch.zeros_like(temporal_state.pending_reset_mask),
@@ -874,40 +717,29 @@ class DABSNBackbone(nn.Module):
             active_frames=tuple(frames),
             schema_version=temporal_state.schema_version,
         )
-        return hidden, pending
+        return (ComponentOutput(hidden) if with_terms else hidden), pending
+
+    def validate_online(self) -> None:
+        validate_training_architecture(
+            "online", self.layer_spec.capacity, mlp_ratio=self.mlp_ratio, moe=self.moe_config,
+        )
 
     def forward_with_terms(self, inputs: Tensor) -> ComponentOutput:
-        field_rank = inputs.dim() in (4, 5)
-        if inputs.dim() == 5:
-            batch, height, width, steps, dim = inputs.shape
-            hidden = inputs.reshape(batch, height * width, steps, dim)
-        elif inputs.dim() == 4:
-            batch, height, width, dim = inputs.shape
-            hidden = inputs.reshape(batch, height * width, dim)
-        else:
-            hidden = inputs
-        result = self.graph.forward_with_terms(hidden)
-        value = cast(Tensor, result.value)
-        if field_rank and value.dim() > 2:
-            value = value.reshape(batch, height, width, -1)
-        return ComponentOutput(value, result.loss_terms, result.reports, result.next_state)
+        return self._forward(inputs, with_terms=True)
 
     def post_optimizer_step(self, *, step_applied: bool) -> None:
-        self.graph.post_optimizer_step(step_applied=step_applied)
+        if step_applied and self.moe is not None:
+            self.moe.post_optimizer_step()
 
     def read_traces(self) -> list[dict[str, object]]:
-        blocks = cast(list[DABSNBlock], list(self.blocks))
-        return [block.last_trace for block in blocks]
+        return [self.layer.last_trace]
 
     def signal_traces(self) -> list[dict[str, Tensor]]:
-        blocks = cast(list[DABSNBlock], list(self.blocks))
-        return [block.last_signals for block in blocks]
+        return [self.layer.last_signals]
 
     def set_hybrid_gate_override(self, value: float | None) -> None:
-        blocks = cast(list[DABSNBlock], list(self.blocks))
-        for block in blocks:
-            if block.read_geometry == "hybrid":
-                block.read.hybrid_gate_override = value
+        if self.layer.read_geometry == "hybrid":
+            self.layer.read.hybrid_gate_override = value
 
 
 class DABSNModel(nn.Module):
@@ -918,33 +750,51 @@ class DABSNModel(nn.Module):
 
     @property
     def temporal_credit(self) -> TemporalCreditMode:
-        config = getattr(self, "_dabsn_config", None)
-        return "bptt" if config is None else config.temporal_credit
+        return self._temporal_credit
 
     def __init__(
         self,
         input_dim: int,
         out_dim: int,
-        layers: Sequence[DABSNLayerSpec | Mapping[str, object]],
+        layer: DABSNLayerSpec | None = None,
         output_adapter: str = "field",
         grad_checkpoint: bool = False,
         residual: bool = False,
         mlp_ratio: float | None = None,
-        mlp_middle_depth: int = 0,
-        mlp_depth_index: int = 0,
+        moe: Mapping[str, object] | None = None,
+        *,
+        hidden_dim: int | None = None,
+        state_dim: int | None = None,
+        read_geometry: str = "field",
+        capacity: CapacityOption = None,
+        temporal_credit: TemporalCreditMode = "bptt",
     ) -> None:
         super().__init__()
+        if layer is not None and not isinstance(layer, DABSNLayerSpec):
+            raise TypeError(
+                "layer must be one DABSNLayerSpec; a DABSN model owns exactly one layer "
+                f"(got {type(layer).__name__})"
+            )
+        if layer is None:
+            layer = DABSNLayerSpec(input_dim if hidden_dim is None else hidden_dim,
+                                   state_dim, read_geometry, capacity)
+        elif hidden_dim is not None or state_dim is not None or read_geometry != "field" or capacity is not None:
+            raise ValueError("pass either a layer spec or individual layer settings")
+        self._temporal_credit = temporal_credit
+        validate_training_architecture(
+            temporal_credit, layer.capacity, mlp_ratio=mlp_ratio, moe=moe,
+        )
         self.input_dim = input_dim
         self.out_dim = out_dim
         self.output_adapter_kind = output_adapter
         self.backbone = DABSNBackbone(
             input_dim,
-            layers,
+            layer,
             grad_checkpoint,
             residual=residual,
             mlp_ratio=mlp_ratio,
-            mlp_middle_depth=mlp_middle_depth,
-            mlp_depth_index=mlp_depth_index,
+            moe=moe,
+            temporal_credit=temporal_credit,
         )
         self.output_adapter = build_output_head(
             output_adapter,
@@ -955,8 +805,8 @@ class DABSNModel(nn.Module):
     def forward_hidden(self, inputs: Tensor) -> Tensor:
         return self.backbone(inputs)
 
-    def forward_hidden_online(self, inputs: Tensor, temporal_state):
-        return self.backbone.forward_online(inputs, temporal_state)
+    def forward_hidden_online(self, inputs: Tensor, temporal_state, *, with_terms: bool = False):
+        return self.backbone.forward_online(inputs, temporal_state, with_terms=with_terms)
 
     def project_sequence(self, hidden: Tensor) -> Tensor:
         return self.output_adapter(hidden)
@@ -980,9 +830,11 @@ class DABSNModel(nn.Module):
         return self.project_sequence(self.forward_hidden(inputs))
 
     def forward_sequence_online(self, inputs: Tensor, temporal_state, *, with_terms: bool = False):
-        hidden, pending = self.forward_hidden_online(inputs, temporal_state)
-        output = self.project_sequence(hidden)
-        return (ComponentOutput(output) if with_terms else output), pending
+        hidden, pending = self.forward_hidden_online(inputs, temporal_state, with_terms=with_terms)
+        if isinstance(hidden, ComponentOutput):
+            return ComponentOutput(self.project_sequence(hidden.value), hidden.loss_terms,
+                                   hidden.reports, hidden.next_state), pending
+        return self.project_sequence(hidden), pending
 
     def forward_with_terms(self, inputs: Tensor) -> ComponentOutput:
         result = self.backbone.forward_with_terms(inputs)
@@ -1026,24 +878,29 @@ class DABSNTaskModel(nn.Module):
 
     @property
     def temporal_credit(self) -> TemporalCreditMode:
-        config = getattr(self, "_dabsn_config", None)
-        return "bptt" if config is None else config.temporal_credit
+        return self._temporal_credit
 
     def __init__(
         self,
         raw_input_dim: int,
         model_input_dim: int,
         out_dim: int,
-        layers: Sequence[DABSNLayerSpec | Mapping[str, object]],
+        layer: DABSNLayerSpec | None = None,
         input_adapter: str = "identity",
         output_adapter: str = "field",
         grad_checkpoint: bool = False,
         residual: bool = False,
         mlp_ratio: float | None = None,
-        mlp_middle_depth: int = 0,
-        mlp_depth_index: int = 0,
+        moe: Mapping[str, object] | None = None,
+        *,
+        hidden_dim: int | None = None,
+        state_dim: int | None = None,
+        read_geometry: str = "field",
+        capacity: CapacityOption = None,
+        temporal_credit: TemporalCreditMode = "bptt",
     ) -> None:
         super().__init__()
+        self._temporal_credit = temporal_credit
         self.raw_input_dim = int(raw_input_dim)
         self.model_input_dim = int(model_input_dim)
         self.out_dim = int(out_dim)
@@ -1057,13 +914,17 @@ class DABSNTaskModel(nn.Module):
         self.body = DABSNModel(
             input_dim=int(getattr(self.input_adapter, "output_dim", self.model_input_dim)),
             out_dim=self.out_dim,
-            layers=layers,
+            layer=layer,
+            hidden_dim=hidden_dim,
+            state_dim=state_dim,
+            read_geometry=read_geometry,
+            capacity=capacity,
             output_adapter=output_adapter,
             grad_checkpoint=grad_checkpoint,
             residual=residual,
             mlp_ratio=mlp_ratio,
-            mlp_middle_depth=mlp_middle_depth,
-            mlp_depth_index=mlp_depth_index,
+            moe=moe,
+            temporal_credit=temporal_credit,
         )
 
     @property
@@ -1073,8 +934,8 @@ class DABSNTaskModel(nn.Module):
     def forward_hidden(self, inputs: Tensor) -> Tensor:
         return self.body.forward_hidden(self.input_adapter(inputs))
 
-    def forward_hidden_online(self, inputs: Tensor, temporal_state):
-        return self.body.forward_hidden_online(self.input_adapter(inputs), temporal_state)
+    def forward_hidden_online(self, inputs: Tensor, temporal_state, *, with_terms: bool = False):
+        return self.body.forward_hidden_online(self.input_adapter(inputs), temporal_state, with_terms=with_terms)
 
     def project_sequence(self, hidden: Tensor) -> Tensor:
         return self.body.project_sequence(hidden)
@@ -1086,9 +947,11 @@ class DABSNTaskModel(nn.Module):
         return self.project_sequence(self.forward_hidden(inputs))
 
     def forward_sequence_online(self, inputs: Tensor, temporal_state, *, with_terms: bool = False):
-        hidden, pending = self.forward_hidden_online(inputs, temporal_state)
-        output = self.project_sequence(hidden)
-        return (ComponentOutput(output) if with_terms else output), pending
+        hidden, pending = self.forward_hidden_online(inputs, temporal_state, with_terms=with_terms)
+        if isinstance(hidden, ComponentOutput):
+            return ComponentOutput(self.project_sequence(hidden.value), hidden.loss_terms,
+                                   hidden.reports, hidden.next_state), pending
+        return self.project_sequence(hidden), pending
 
     def forward_with_terms(self, inputs: Tensor) -> ComponentOutput:
         result = self.body.forward_with_terms(self.input_adapter(inputs))
@@ -1118,158 +981,30 @@ class DABSNTaskModel(nn.Module):
         return sum(parameter.numel() for parameter in self.parameters())
 
 
-class _GraphBackbone(nn.Module):
-    """Backbone owner used by first-class graph language models."""
-
-    def __init__(self, graph: DABSNGraph, output_dim: int) -> None:
-        super().__init__()
-        self.graph = graph
-        self.output_dim = int(output_dim)
-        self.grad_checkpoint = False
-
-    def forward(self, inputs: Tensor) -> Tensor:
-        return self.graph.forward_sequence(inputs)
-
-    def forward_with_terms(self, inputs: Tensor):
-        return self.graph.forward_with_terms(inputs)
-
-    def forward_online(self, inputs: Tensor, temporal_state, *, with_terms: bool = False):
-        from .temporal_credit import OnlineTemporalState
-
-        if not isinstance(temporal_state, OnlineTemporalState):
-            raise TypeError("forward_online requires OnlineTemporalState")
-        if temporal_state.active_frames:
-            raise RuntimeError("previous online graph chunk still has pending replay")
-        hidden = inputs
-        next_layers = []
-        frames = []
-        losses = []
-        reports = []
-        layer_index = 0
-        for binding in self.graph.bindings:
-            policy = binding.capabilities.temporal_credit
-            if policy == "dabsn":
-                if layer_index >= len(temporal_state.layers):
-                    raise ValueError("online graph has more DABSN blocks than temporal layers")
-                method = getattr(binding.module, "forward_online", None)
-                if not callable(method):
-                    raise TypeError(
-                        f"component {binding.component_id!r} declares DABSN temporal credit "
-                        "without forward_online"
-                    )
-                hidden, next_layer, layer_frames = method(
-                    hidden, temporal_state.layers[layer_index]
-                )
-                next_layers.append(next_layer)
-                frames.extend(layer_frames)
-                layer_index += 1
-                continue
-            if policy != "stateless":
-                raise TypeError(
-                    f"component {binding.component_id!r} does not support online temporal credit"
-                )
-            state_method = getattr(type(binding.module), "forward_with_state", None)
-            if state_method is not None:
-                raise TypeError(
-                    f"stateless online component {binding.component_id!r} declares streaming state"
-                )
-            terms_method = getattr(type(binding.module), "forward_with_terms", None)
-            if terms_method is None:
-                hidden = binding.module(hidden)
-            else:
-                result = terms_method(binding.module, hidden)
-                if not isinstance(result, ComponentOutput):
-                    raise TypeError(
-                        f"component {binding.component_id!r} forward_with_terms returned "
-                        f"{type(result).__name__}"
-                    )
-                if len(result.loss_terms) != len(binding.loss_terms):
-                    raise RuntimeError(
-                        f"component {binding.component_id!r} returned the wrong loss-term count"
-                    )
-                hidden = cast(Tensor, result.value)
-                losses.extend(result.loss_terms)
-                reports.extend(result.reports)
-        if layer_index != len(temporal_state.layers):
-            raise ValueError("online graph has fewer DABSN blocks than temporal layers")
-        pending = OnlineTemporalState(
-            layers=tuple(next_layers),
-            stream_policy=temporal_state.stream_policy,
-            stream_ids=temporal_state.stream_ids,
-            pending_reset_mask=torch.zeros_like(temporal_state.pending_reset_mask),
-            chunk_position=temporal_state.chunk_position + 1,
-            accumulation_position=temporal_state.accumulation_position,
-            temporal_chunk_size=temporal_state.temporal_chunk_size,
-            eligibility_batch_mode=temporal_state.eligibility_batch_mode,
-            eligibility_lane_group_size=temporal_state.eligibility_lane_group_size,
-            active_frames=tuple(frames),
-            schema_version=temporal_state.schema_version,
-        )
-        value = ComponentOutput(hidden, tuple(losses), tuple(reports), ()) if with_terms else hidden
-        return value, pending
-
-    def post_optimizer_step(self, *, step_applied: bool) -> None:
-        self.graph.post_optimizer_step(step_applied=step_applied)
-
-    def read_traces(self) -> list[dict[str, object]]:
-        traces: list[dict[str, object]] = []
-        for binding in self.graph.bindings:
-            trace = getattr(binding.module, "last_trace", None)
-            if isinstance(trace, dict):
-                traces.append(cast(dict[str, object], trace))
-        return traces
-
-    def signal_traces(self) -> list[dict[str, Tensor]]:
-        traces: list[dict[str, Tensor]] = []
-        for binding in self.graph.bindings:
-            signals = getattr(binding.module, "last_signals", None)
-            if isinstance(signals, dict):
-                traces.append(cast(dict[str, Tensor], signals))
-        return traces
-
-    def set_hybrid_gate_override(self, value: float | None) -> None:
-        for binding in self.graph.bindings:
-            action = getattr(binding.module, "set_hybrid_gate_override", None)
-            if callable(action):
-                action(value)
-
-
-def _world_width(contract: ValueContract) -> int:
-    if len(contract.leaves) != 1:
-        raise ValueError("language-model graph endpoints must be one tensor leaf")
-    matches = [axis for axis in contract.leaves[0].axes if axis.name == "world"]
-    if len(matches) != 1 or not isinstance(matches[0].size, int):
-        raise ValueError("language-model graph endpoints require one static world axis")
-    return matches[0].size
-
-
 class DABSNSequenceLM(nn.Module):
     """Token embedding/readout wrapper around the canonical backbone."""
 
     is_dabsn_sequence_lm = True
-    backbone: DABSNBackbone | _GraphBackbone
+    backbone: DABSNBackbone
 
     def __init__(
         self,
         vocab: int,
         hidden_dim: int,
-        depth: int,
-        layer_geometries: str | Sequence[str] | None = None,
         *,
-        layers: str | Sequence[object] | None = None,
+        read_geometry: str = "seq",
+        embedding_dim: int | None = None,
+        tensor_parallel_axis: str | None = None,
         state_dim: int | None = None,
         tie_embeddings: bool = False,
         grad_checkpoint: bool = False,
         residual: bool = False,
         mlp_ratio: float | None = None,
-        mlp_middle_depth: int = 0,
-        mlp_depth_index: int = 0,
+        moe: Mapping[str, object] | None = None,
         temporal_credit: TemporalCreditMode = "bptt",
-        capacity: CapacityConfig | Mapping[str, object] | None = None,
+        capacity: CapacityOption = None,
     ) -> None:
         super().__init__()
-        if temporal_credit not in {"bptt", "online"}:
-            raise ValueError("temporal_credit must be bptt or online")
         self.block_name = "dabsn"
         self.vocab = int(vocab)
         self.hidden_dim = int(hidden_dim)
@@ -1277,97 +1012,22 @@ class DABSNSequenceLM(nn.Module):
         self.tie_embeddings = bool(tie_embeddings)
         self.residual = bool(residual)
         self.mlp_ratio = None if mlp_ratio is None else float(mlp_ratio)
-        self.mlp_middle_depth = int(mlp_middle_depth)
-        self.mlp_depth_index = int(mlp_depth_index)
         self._temporal_credit: TemporalCreditMode = temporal_credit
-        self.layers = resolve_dabsn_layers(
-            layers=layers,
-            hidden_dim=self.hidden_dim,
-            depth=int(depth),
-            layer_geometries=layer_geometries,
-            state_dim=self.state_dim,
+        self.layer_spec = DABSNLayerSpec(hidden_dim, state_dim, read_geometry, capacity, tensor_parallel_axis)
+        validate_training_architecture(
+            temporal_credit, self.layer_spec.capacity, mlp_ratio=mlp_ratio, moe=moe,
         )
-        resolved_capacity = capacity_config(capacity)
-        if resolved_capacity is not None:
-            self.layers = [
-                spec if spec.capacity is not None else DABSNLayerSpec(
-                    hidden_dim=spec.hidden_dim,
-                    state_dim=spec.state_dim,
-                    read_geometry=spec.read_geometry,
-                    capacity=resolved_capacity,
-                )
-                for spec in self.layers
-            ]
-        self.capacity_config = resolved_capacity
-        self.depth = len(self.layers)
-        self.layer_geometries = [spec.read_geometry for spec in self.layers]
-        self.embed = nn.Embedding(self.vocab, self.hidden_dim)
+        self.embedding_dim = hidden_dim if embedding_dim is None else embedding_dim
+        self.embed = nn.Embedding(self.vocab, self.embedding_dim)
         self.backbone = DABSNBackbone(
-            input_dim=self.hidden_dim,
-            layers=self.layers,
-            grad_checkpoint=grad_checkpoint,
-            residual=self.residual,
-            mlp_ratio=self.mlp_ratio,
-            mlp_middle_depth=self.mlp_middle_depth,
-            mlp_depth_index=self.mlp_depth_index,
+            self.embedding_dim, self.layer_spec, grad_checkpoint,
+            residual=residual, mlp_ratio=mlp_ratio, moe=moe, temporal_credit=temporal_credit,
         )
         self.readout = nn.Linear(self.backbone.output_dim, self.vocab)
-        if self.tie_embeddings and self.backbone.output_dim == self.hidden_dim:
+        if self.tie_embeddings and self.backbone.output_dim == self.embedding_dim:
             self.readout.weight = self.embed.weight
         nn.init.normal_(self.embed.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.readout.bias)
-
-    @classmethod
-    def from_graph(
-        cls,
-        graph: DABSNGraph,
-        *,
-        vocab: int,
-        tie_embeddings: bool = False,
-        temporal_credit: TemporalCreditMode = "bptt",
-    ) -> DABSNSequenceLM:
-        """Construct a language model whose only body is ``graph``.
-
-        Token IDs are embedded once, the first DABSN component consumes that
-        representation and builds the world, and downstream components receive
-        only the preceding component's world value.
-        """
-
-        if temporal_credit not in {"bptt", "online"}:
-            raise ValueError("temporal_credit must be bptt or online")
-        if not graph.bindings[0].capabilities.world_builder:
-            raise ValueError("a language-model graph must begin with DABSN")
-        input_width = _world_width(graph.input_contract)
-        output_width = _world_width(graph.output_contract)
-        model = cls.__new__(cls)
-        nn.Module.__init__(model)
-        model.block_name = "dabsn-graph"
-        model.vocab = int(vocab)
-        model.hidden_dim = input_width
-        model.state_dim = None
-        model.tie_embeddings = bool(tie_embeddings)
-        model.residual = False
-        model.mlp_ratio = None
-        model.mlp_middle_depth = 0
-        model.mlp_depth_index = 0
-        model._temporal_credit = temporal_credit
-        model.layers = []
-        model.depth = graph.dabsn_memory_count
-        model.layer_geometries = []
-        model.embed = nn.Embedding(model.vocab, input_width)
-        model.backbone = _GraphBackbone(graph, output_width)
-        model.readout = nn.Linear(output_width, model.vocab)
-        if model.tie_embeddings:
-            if input_width != output_width:
-                raise ValueError("tied embeddings require equal graph input/output world widths")
-            model.readout.weight = model.embed.weight
-        nn.init.normal_(model.embed.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(model.readout.bias)
-        return model
-
-    @property
-    def graph(self) -> DABSNGraph:
-        return self.backbone.graph
 
     @property
     def temporal_credit(self) -> TemporalCreditMode:
@@ -1389,15 +1049,7 @@ class DABSNSequenceLM(nn.Module):
         return self.backbone(self.embed(ids))
 
     def forward_hidden_online(self, ids: Tensor, temporal_state, *, with_terms: bool = False):
-        forward_online = getattr(self.backbone, "forward_online", None)
-        if not callable(forward_online):
-            raise TypeError(
-                "this graph-backed language model has no declared online temporal policy"
-            )
-        if isinstance(self.backbone, _GraphBackbone):
-            return forward_online(self.embed(ids), temporal_state, with_terms=with_terms)
-        hidden, pending = forward_online(self.embed(ids), temporal_state)
-        return (ComponentOutput(hidden) if with_terms else hidden), pending
+        return self.backbone.forward_online(self.embed(ids), temporal_state, with_terms=with_terms)
 
     def project_sequence(self, hidden: Tensor) -> Tensor:
         return self.readout(hidden)
@@ -1454,29 +1106,29 @@ def build_dabsn(
     out_dim: int,
     hidden_dim: int,
     read_geometry: str = "field",
-    depth: int = 1,
     state_dim: int | None = None,
     output_adapter: str = "field",
     grad_checkpoint: bool = False,
     residual: bool = False,
     mlp_ratio: float | None = None,
-    mlp_middle_depth: int = 0,
-    mlp_depth_index: int = 0,
-    capacity: CapacityConfig | Mapping[str, object] | None = None,
+    moe: Mapping[str, object] | None = None,
+    capacity: CapacityOption = None,
+    temporal_credit: TemporalCreditMode = "bptt",
+    tensor_parallel_axis: str | None = None,
 ) -> DABSNModel:
     config = DABSNConfig(
         input_dim=input_dim,
         out_dim=out_dim,
         hidden_dim=hidden_dim,
-        depth=depth,
         geometry=read_geometry,
         state_dim=state_dim,
         output_adapter=output_adapter,
         residual=residual,
         mlp_ratio=mlp_ratio,
-        mlp_middle_depth=mlp_middle_depth,
-        mlp_depth_index=mlp_depth_index,
+        moe=moe,
         capacity=capacity,
+        temporal_credit=temporal_credit,
+        tensor_parallel_axis=tensor_parallel_axis,
     )
     model = build_dabsn_from_config(config, grad_checkpoint=grad_checkpoint)
     if not isinstance(model, DABSNModel):
@@ -1491,32 +1143,32 @@ def build_dabsn_from_config(
 ) -> DABSNModel | DABSNTaskModel:
     if not isinstance(config, DABSNConfig):
         config = DABSNConfig(**cast(Any, dict(config)))
-    layers = config.layer_specs()
+    layer = config.layer_spec()
     if config.input_adapter not in {"identity", "tensor"}:
         model: DABSNModel | DABSNTaskModel = DABSNTaskModel(
             raw_input_dim=config.input_dim,
-            model_input_dim=config.hidden_dim,
+            model_input_dim=config.hidden_dim if config.adapter_dim is None else config.adapter_dim,
             out_dim=config.out_dim,
-            layers=layers,
+            layer=layer,
             input_adapter=config.input_adapter,
             output_adapter=config.output_adapter,
             grad_checkpoint=grad_checkpoint,
             residual=config.residual,
             mlp_ratio=config.mlp_ratio,
-            mlp_middle_depth=config.mlp_middle_depth,
-            mlp_depth_index=config.mlp_depth_index,
+            moe=config.moe,
+            temporal_credit=config.temporal_credit,
         )
     else:
         model = DABSNModel(
             input_dim=config.input_dim,
             out_dim=config.out_dim,
-            layers=layers,
+            layer=layer,
             output_adapter=config.output_adapter,
             grad_checkpoint=grad_checkpoint,
             residual=config.residual,
             mlp_ratio=config.mlp_ratio,
-            mlp_middle_depth=config.mlp_middle_depth,
-            mlp_depth_index=config.mlp_depth_index,
+            moe=config.moe,
+            temporal_credit=config.temporal_credit,
         )
     model._dabsn_config = config
     return model

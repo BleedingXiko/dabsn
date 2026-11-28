@@ -615,8 +615,9 @@ class SparseMoEComponent(nn.Module):
             (),
         )
 
-    def forward(self, value: Tensor) -> Tensor:
-        return cast(Tensor, self._compute(value).value)
+    def forward(self, value: Tensor, *, with_terms: bool = False):
+        result = self._compute(value)
+        return result if with_terms else cast(Tensor, result.value)
 
     def forward_with_terms(self, value: Tensor) -> ComponentOutput:
         return self._compute(value)

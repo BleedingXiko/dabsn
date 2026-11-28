@@ -1,15 +1,11 @@
 import torch
 
-from dabsn import DABSNConfig, DABSNCore, DABSNLayerSpec, parse_dabsn_layer_specs
+from dabsn import DABSNConfig, DABSNCore, DABSNLayerSpec
 
 
-def test_compact_layer_spec_roundtrip() -> None:
-    layers = parse_dabsn_layer_specs("seq:7:6,field:9,hybrid:11:8")
-    assert layers == [
-        DABSNLayerSpec(7, 6, "seq"),
-        DABSNLayerSpec(9, None, "field"),
-        DABSNLayerSpec(11, 8, "hybrid"),
-    ]
+def test_single_layer_configuration():
+    config = DABSNConfig(3, 4, hidden_dim=7, state_dim=6, geometry="hybrid")
+    assert config.layer_spec() == DABSNLayerSpec(7, 6, "hybrid")
 
 
 def test_config_has_no_dropout_or_substrate_surface() -> None:

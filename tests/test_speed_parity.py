@@ -14,7 +14,7 @@ from dabsn import memory as dmem
 
 def _lm(capacity=None):
     torch.manual_seed(0)
-    model = DABSNSequenceLM(31, 12, 2, layers="seq:12:12,seq:12:8", capacity=capacity)
+    model = DABSNSequenceLM(31, 12, state_dim=8, capacity=capacity)
     model.eval()
     return model
 

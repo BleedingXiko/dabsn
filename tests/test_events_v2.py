@@ -3,15 +3,9 @@ import torch
 import torch.nn as nn
 
 from dabsn import (
-    AxisContract,
-    ComponentCapabilities,
-    ComponentContract,
-    DABSNGraph,
     EventCode,
     StrictFallbackError,
-    ValueContract,
     add_event_listener,
-    bind_module,
     emit_event,
     remove_event_listener,
     strict_events,
@@ -22,14 +16,6 @@ from dabsn.runtime.dispatch import (
     reset_routing_log,
     warn_routing_once,
 )
-
-
-def _world(width):
-    return ValueContract.tensor(
-        AxisContract("batch", "B", dynamic=True),
-        AxisContract("experience", "T", dynamic=True),
-        AxisContract("world", width),
-    )
 
 
 def test_fallback_events_require_every_corrective_field():
@@ -54,32 +40,6 @@ def test_strict_mode_turns_fallback_into_exception():
                 selected_path="slow",
                 corrective_action="install the fast backend",
             )
-
-
-def test_contract_and_capability_events_are_structured():
-    events = []
-    add_event_listener(events.append)
-    try:
-        contract = ComponentContract(_world(8), _world(8))
-        graph = DABSNGraph(
-            [
-                bind_module(
-                    "limited",
-                    nn.Identity(),
-                    contract,
-                    capabilities=ComponentCapabilities(eager=True),
-                )
-            ],
-            input_contract=_world(8),
-        )
-        with pytest.raises(Exception):
-            graph.require_capabilities("compile_fullgraph")
-    finally:
-        remove_event_listener(events.append)
-    assert any(event.code == EventCode.CONTRACT_VALIDATION for event in events)
-    fallback = next(event for event in events if event.fallback)
-    assert fallback.fields["requested_path"] == "compile_fullgraph"
-    assert fallback.fields["selected_path"] == "none"
 
 
 def test_legacy_dispatch_routes_emit_stable_structured_events():

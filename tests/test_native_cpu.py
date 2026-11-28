@@ -18,13 +18,13 @@ assert torch._C._dispatch_has_kernel_for_dispatch_key(
     "dabsn::_admitted_three_way_read_backward", "CPU"
 )
 assert DABSNRead._three_way_read is original_read
-model = DABSNModel(4, 2, [DABSNLayerSpec(6, read_geometry="seq")], output_adapter="token")
+model = DABSNModel(4, 2, DABSNLayerSpec(6, read_geometry="seq"), output_adapter="token")
 x = torch.randn(1, 4, 4, requires_grad=True)
 y = model.forward_sequence(x)
 y.square().mean().backward()
 assert torch.isfinite(y).all() and x.grad is not None
 compiled_model = DABSNModel(
-    4, 2, [DABSNLayerSpec(6, read_geometry="seq")], output_adapter="token"
+    4, 2, DABSNLayerSpec(6, read_geometry="seq"), output_adapter="token"
 )
 compiled_x = torch.randn(1, 4, 4, requires_grad=True)
 compiled = torch.compile(compiled_model.forward_sequence, backend="aot_eager", fullgraph=True)
@@ -34,7 +34,7 @@ assert torch.isfinite(compiled_y).all() and compiled_x.grad is not None
 single = model.forward_sequence(torch.randn(1, 1, 4))
 assert torch.isfinite(single).all()
 
-core = model.backbone.blocks[0].core
+core = model.backbone.layer.core
 state = tuple(value.requires_grad_(True) for value in core.initial_state(1))
 core_input = torch.randn(1, 5, 4, requires_grad=True)
 left, carry = core.forward_from_state(
@@ -79,7 +79,7 @@ import dabsn.kernels.cpu as cpu
 cpu._load_ext = lambda required=False: None
 result = cpu.enable_native_cpu_kernels(required=False)
 assert result == {"core_scan": False, "three_way_read": False}
-model = DABSNModel(4, 2, [DABSNLayerSpec(6, read_geometry="seq")], output_adapter="token")
+model = DABSNModel(4, 2, DABSNLayerSpec(6, read_geometry="seq"), output_adapter="token")
 x = torch.randn(1, 4, 4, requires_grad=True)
 y = model.forward_sequence(x)
 y.square().mean().backward()
@@ -105,7 +105,7 @@ from dabsn.kernels import enable
 from dabsn.runtime.dispatch import reset_routing_log
 
 enable("cpu", required=True)
-model = DABSNModel(4, 2, [DABSNLayerSpec(6, read_geometry="seq")], output_adapter="token")
+model = DABSNModel(4, 2, DABSNLayerSpec(6, read_geometry="seq"), output_adapter="token")
 x = torch.randn(1, 4, 4)
 with strict_events(), torch.autocast("cpu", dtype=torch.bfloat16):
     try:
@@ -127,7 +127,7 @@ fallback = next(event for event in events if event.code == EventCode.PERFORMANCE
 assert fallback.component_id == "core_scan_batched"
 assert fallback.fields["requested_path"] == "cpu_native_cpp"
 assert fallback.fields["selected_path"] == "registered_reference"
-assert model.backbone.blocks[0].core._last_core_backend == "registered_reference"
+assert model.backbone.layer.core._last_core_backend == "registered_reference"
 assert torch.isfinite(output).all()
 """
     result = subprocess.run([sys.executable, "-c", program], text=True, capture_output=True)
@@ -145,7 +145,7 @@ torch.manual_seed(441)
 reference = DABSNModel(
     4,
     3,
-    [DABSNLayerSpec(6, read_geometry="seq")],
+    DABSNLayerSpec(6, read_geometry="seq"),
     output_adapter="token",
 )
 native = copy.deepcopy(reference)

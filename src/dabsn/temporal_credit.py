@@ -1656,7 +1656,7 @@ def initial_long_read_eligibility(
     )
 
 
-def _online_blocks(model) -> tuple:
+def _online_backbone(model):
     pending = [model]
     seen: set[int] = set()
     while pending:
@@ -1664,35 +1664,21 @@ def _online_blocks(model) -> tuple:
         if candidate is None or id(candidate) in seen:
             continue
         seen.add(id(candidate))
-        blocks = getattr(candidate, "blocks", None)
-        if blocks is not None:
-            return tuple(blocks)
-        graph = getattr(candidate, "graph", None)
-        bindings = () if graph is None else tuple(getattr(graph, "bindings", ()))
-        canonical_backbone = getattr(candidate, "backbone", None)
-        has_canonical_blocks = getattr(canonical_backbone, "blocks", None) is not None
-        if bindings and not has_canonical_blocks:
-            unsupported = [
-                binding.component_id
-                for binding in bindings
-                if binding.capabilities.temporal_credit == "unsupported"
-            ]
-            if unsupported:
-                raise TypeError(
-                    "online temporal credit is unsupported by graph components "
-                    f"{unsupported}"
-                )
-            owned = tuple(
-                binding.module
-                for binding in bindings
-                if binding.capabilities.temporal_credit == "dabsn"
-            )
-            if owned:
-                return owned
+        if callable(getattr(candidate, "validate_online", None)):
+            return candidate
         pending.extend(
             getattr(candidate, name, None) for name in ("module", "body", "backbone")
         )
     raise TypeError("online temporal state requires a model with a canonical DABSN backbone")
+
+
+def _online_blocks(model) -> tuple:
+    backbone = _online_backbone(model)
+    from .model import DABSNBlock
+    layer = backbone.layer
+    while not isinstance(layer, DABSNBlock) and hasattr(layer, "module"):
+        layer = layer.module
+    return (layer,)
 
 
 def initial_online_temporal_state(
@@ -1717,6 +1703,7 @@ def initial_online_temporal_state(
     stored eligibility dtype rather than deriving it again from recurrent state.
     """
 
+    _online_backbone(model).validate_online()
     batch = int(batch_size)
     if eligibility_dtype is None:
         eligibility_dtype = torch.promote_types(dtype, torch.float32)

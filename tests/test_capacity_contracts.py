@@ -17,7 +17,7 @@ def dense(gradient):
 @pytest.mark.parametrize("online", [False, True])
 def test_learned_native_whole_model_all_geometries(mode, geometry, online):
     torch.manual_seed(192)
-    reference = build_dabsn(3, 2, 5, state_dim=4, depth=2, read_geometry=geometry,
+    reference = build_dabsn(3, 2, 5, state_dim=4, read_geometry=geometry,
         capacity={"mode": mode, "size": 16, "active_units": 4}).double()
     native = copy.deepcopy(reference)
     x = torch.randn(2, 4, 3, dtype=torch.float64)
@@ -48,7 +48,7 @@ def test_learned_native_whole_model_all_geometries(mode, geometry, online):
             assert results[0][2].keys() == results[1][2].keys()
             for name, grad in results[0][2].items():
                 torch.testing.assert_close(grad, results[1][2][name], atol=2e-8, rtol=2e-7)
-        assert all(block.capacity_module.last_backend == "cpu_native_cpp" for block in native.backbone.blocks)
+        assert native.backbone.layer.capacity_module.last_backend == "cpu_native_cpp"
     finally:
         enable_capacity("reference", required=True)
 

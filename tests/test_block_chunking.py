@@ -115,11 +115,11 @@ def test_auto_chunk_decision_is_stable_per_shape(monkeypatch):
 
 
 def test_pin_capture_safe_recompute_disables_and_restores():
-    from dabsn.model import DABSNBackbone
+    from dabsn.model import DABSNBackbone, DABSNLayerSpec
     from dabsn.runtime.graph import _pin_capture_safe_recompute
 
-    backbone = DABSNBackbone(4, [{"hidden_dim": 5, "state_dim": 5}], True)
-    blocks = list(backbone.blocks)
+    backbone = DABSNBackbone(4, DABSNLayerSpec(5, 5), True)
+    blocks = (backbone.layer,)
     assert backbone.grad_checkpoint is True
     assert not any(getattr(b, "_capture_no_chunk", False) for b in blocks)
 

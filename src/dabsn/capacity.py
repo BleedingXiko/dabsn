@@ -12,13 +12,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from typing import Any
 
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
-from .config import CapacityConfig
+from .config import CapacityConfig, CapacityOption, coerce_capacity_config
 
 
 def _row_sparse(rows: Tensor, values: Tensor, size: tuple[int, ...]) -> Tensor:
@@ -269,7 +268,11 @@ class DABSNCapacitySubsystem(nn.Module):
         self.state_dim = int(state_dim)
         self.size = int(cfg.size)
         self.mode = cfg.mode
-        self.active_units = self.size if self.mode == "dense" else int(cfg.active_units)
+        if self.mode == "dense":
+            self.active_units = self.size
+        else:
+            assert cfg.active_units is not None
+            self.active_units = cfg.active_units
         self.key = nn.Parameter(torch.empty(self.size, self.input_dim))
         self.bias = nn.Parameter(torch.zeros(self.size))
         self.value = nn.Parameter(torch.zeros(self.size, self.state_dim))
@@ -524,17 +527,8 @@ class DABSNCapacitySubsystem(nn.Module):
         return (self.key, self.bias, self.retention_logit, self.value)
 
 
-def capacity_config(value: CapacityConfig | Mapping[str, Any] | None) -> CapacityConfig | None:
-    if value is None:
-        return None
-    if isinstance(value, CapacityConfig):
-        cfg = value
-    elif isinstance(value, Mapping):
-        cfg = CapacityConfig(**dict(value))
-    else:
-        raise TypeError("capacity must be CapacityConfig, mapping, or None")
-    cfg.validate()
-    return cfg if cfg.enabled else None
+def capacity_config(value: CapacityOption) -> CapacityConfig | None:
+    return coerce_capacity_config(value)
 
 
 __all__ = ["DABSNCapacitySubsystem", "capacity_config"]

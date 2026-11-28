@@ -8,12 +8,11 @@ Logits and every parameter gradient must agree.
 
 from __future__ import annotations
 
-import dataclasses
 
 import torch
 import torch.nn.functional as F
 
-from dabsn import DABSNModel, parse_dabsn_layer_specs
+from dabsn import DABSNModel
 from dabsn.runtime.api import _online_backward_step
 from dabsn.temporal_credit import initial_online_temporal_state
 
@@ -22,8 +21,10 @@ CHUNK, CHUNKS, LANES = 32, 6, 3
 
 def _model(capacity_cfg):
     torch.manual_seed(0)
-    layers = [dataclasses.replace(s, capacity=capacity_cfg) for s in parse_dabsn_layer_specs("seq:16:16")]
-    model = DABSNModel(input_dim=257, out_dim=256, layers=layers, output_adapter="byte")
+    model = DABSNModel(
+        input_dim=257, out_dim=256, hidden_dim=16, read_geometry="seq",
+        capacity=capacity_cfg, temporal_credit="online", output_adapter="byte",
+    )
     with torch.no_grad():
         for p in model.parameters():
             p.copy_(torch.randn_like(p) * (0.5 if p.ndim < 2 else 0.3))
@@ -31,7 +32,7 @@ def _model(capacity_cfg):
 
 
 def _run(model, ids, *, fixed, capture_width):
-    block = model.backbone.blocks[0]
+    block = model.backbone.layer
     for name in ("_online_bank_capacity", "_capture_safe_bank"):
         if hasattr(block, name):
             delattr(block, name)
@@ -88,7 +89,7 @@ def test_fixed_bank_matches_growing_bank_with_capacity():
 
 def test_fixed_bank_overflow_is_refused():
     model = _model(None)
-    model.backbone.blocks[0]._online_bank_capacity = CHUNK
+    model.backbone.layer._online_bank_capacity = CHUNK
     state = initial_online_temporal_state(
         model, 1, stream_policy="carry_lanes", stream_ids=(0,), device="cpu",
         dtype=torch.float32, temporal_chunk_size=CHUNK)

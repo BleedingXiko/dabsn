@@ -27,7 +27,7 @@ def model(input_dim: int, out_dim: int, hidden: int, geometry: str, device: torc
     return DABSNModel(
         input_dim,
         out_dim,
-        [DABSNLayerSpec(hidden_dim=hidden, state_dim=hidden, read_geometry=geometry)],
+        DABSNLayerSpec(hidden_dim=hidden, state_dim=hidden, read_geometry=geometry),
         output_adapter="token",
     ).to(device)
 

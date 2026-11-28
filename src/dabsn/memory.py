@@ -49,7 +49,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from .model import DABSNBackbone, DABSNBlock, DABSNSequenceLM
+from .model import DABSNBlock, DABSNSequenceLM
 from .prepared_memory import (
     FORMAT as PREPARED_FORMAT,
     CAPACITY_FORMAT as PREPARED_CAPACITY_FORMAT,
@@ -188,42 +188,31 @@ def fingerprint_of(model: DABSNSequenceLM) -> dict[str, object]:
     return {
         "vocab": int(model.vocab),
         "hidden_dim": int(model.hidden_dim),
-        "depth": int(model.depth),
-        "layers": [spec.to_metadata() for spec in model.layers],
+        "embedding_dim": model.embedding_dim,
+        "layer": model.layer_spec.to_metadata(),
         "tie_embeddings": bool(model.tie_embeddings),
         "residual": bool(model.residual),
         "mlp_ratio": model.mlp_ratio,
-        "mlp_middle_depth": int(model.mlp_middle_depth),
-        "mlp_depth_index": int(model.mlp_depth_index),
+        "moe": model.backbone.moe_config,
     }
 
 
 def _check_fingerprint(memory: DABSNMemory, model: DABSNSequenceLM) -> None:
     expected = fingerprint_of(model)
-    blocks = list(_legacy_backbone(model).blocks)
-    if any(block.capacity_module is not None for block in blocks) or any(
-        layer.capacity is not None for layer in memory.layers
+    if len(memory.layers) != 1:
+        raise ValueError("memory must contain the state of one DABSN layer")
+    capacity = model.backbone.layer.capacity_module
+    features = memory.layers[0].capacity
+    if capacity is None and features is not None:
+        raise ValueError("Capacity memory exists but the model has Capacity disabled")
+    if capacity is not None and (
+        not isinstance(features, Tensor) or not features.is_floating_point()
+        or features.shape != (memory.batch_size, capacity.size)
     ):
-        if len(memory.layers) != len(blocks):
-            raise ValueError("Capacity memory layer count does not match the model")
-        for index, (layer, block) in enumerate(zip(memory.layers, blocks)):
-            capacity = block.capacity_module
-            features = layer.capacity
-            if capacity is None:
-                if features is not None:
-                    raise ValueError(f"Capacity memory exists for disabled layer {index}")
-            elif (not isinstance(features, Tensor) or not features.is_floating_point()
-                  or features.shape != (memory.batch_size, capacity.size)):
-                raise ValueError(f"Capacity memory features do not match layer {index}")
+        raise ValueError("Capacity memory features do not match the model")
     if not memory.fingerprint:
         return
     observed = dict(memory.fingerprint)
-    # Memory files created before residual/MLP support are exactly the disabled
-    # architecture, so missing keys normalize to the backward-compatible defaults.
-    observed.setdefault("residual", False)
-    observed.setdefault("mlp_ratio", None)
-    observed.setdefault("mlp_middle_depth", 0)
-    observed.setdefault("mlp_depth_index", 0)
     if observed != expected:
         mismatched = [
             f"{key}: memory={observed.get(key)!r} model={value!r}"
@@ -237,40 +226,14 @@ def _check_prepared_memory(memory: PreparedDABSNMemory, model: DABSNSequenceLM) 
     if memory.format not in (PREPARED_FORMAT, PREPARED_CAPACITY_FORMAT):
         raise ValueError(f"unsupported prepared memory format {memory.format!r}")
     _check_fingerprint(cast(DABSNMemory, memory), model)
-    blocks = cast(list[DABSNBlock], list(_legacy_backbone(model).blocks))
-    if len(memory.layers) != len(blocks):
-        raise ValueError(
-            f"prepared memory has {len(memory.layers)} layers but model has {len(blocks)}"
-        )
-    for index, (layer, block) in enumerate(zip(memory.layers, blocks)):
-        expected = read_parameter_identity(block.read)
-        if layer.bank.identity.get("read_parameters") != expected:
-            raise ValueError(
-                f"prepared memory layer {index} read parameters do not match the current model"
-            )
+    identity = memory.layers[0].bank.identity.get("read_parameters")
+    if identity != read_parameter_identity(model.backbone.layer.read):
+        raise ValueError("prepared memory read parameters do not match the current model")
 
 
 def _require_seq_geometry(model: DABSNSequenceLM) -> None:
-    backbone = _legacy_backbone(model)
-    bad = [
-        index
-        for index, block in enumerate(cast(list[DABSNBlock], list(backbone.blocks)))
-        if block.read_geometry != "seq"
-    ]
-    if bad:
-        raise NotImplementedError(
-            "carried memory is exact only for seq read geometry; "
-            f"blocks {bad} use field/hybrid. forward_query_bank refuses those."
-        )
-
-
-def _legacy_backbone(model: DABSNSequenceLM) -> DABSNBackbone:
-    if not isinstance(model.backbone, DABSNBackbone):
-        raise NotImplementedError(
-            "carried .dmem state currently requires the legacy DABSN backbone; "
-            "a first-class graph must declare its own streaming-state contract"
-        )
-    return model.backbone
+    if model.layer_spec.read_geometry != "seq":
+        raise NotImplementedError("incremental query-bank decoding requires seq read geometry")
 
 
 def _chunks(total: int, size: int | None) -> Iterator[tuple[int, int]]:
@@ -568,7 +531,7 @@ def _run_prepared(
 ) -> tuple[Tensor, PreparedDABSNMemory]:
     _require_seq_geometry(model)
     _check_prepared_memory(memory, model)
-    backbone = _legacy_backbone(model)
+    backbone = model.backbone
     if ids.dim() != 2:
         raise ValueError(f"ids must be [B, T]; got {tuple(ids.shape)}")
     if memory.batch_size != int(ids.shape[0]):
@@ -576,24 +539,18 @@ def _run_prepared(
             f"memory holds batch {memory.batch_size} but ids are batch {int(ids.shape[0])}; "
             "a bank is per-lane and cannot be rebatched"
         )
-    blocks = cast(list[DABSNBlock], list(backbone.blocks))
-    state = list(memory.layers)
+    layer = memory.layers[0]
     position = memory.position
     outputs: list[Tensor] = []
     with torch.no_grad():
         for start, stop in _chunks(int(ids.shape[1]), chunk_size):
             hidden = model.embed(ids[:, start:stop])
-            for index, block in enumerate(blocks):
-                hidden, state[index] = _ingest_prepared_block(
-                    block, hidden, state[index], position
-                )
-                if index == backbone.mlp_depth_index:
-                    for mlp in cast(list[nn.Module], list(backbone.middle_mlps)):
-                        hidden = mlp(hidden)
+            hidden, layer = _ingest_prepared_block(backbone.layer, hidden, layer, position)
+            hidden = backbone._downstream(hidden, with_terms=False)
             outputs.append(hidden)
             position += stop - start
     result = PreparedDABSNMemory(
-        layers=tuple(state),
+        layers=(layer,),
         position=position,
         batch_size=memory.batch_size,
         fingerprint=dict(memory.fingerprint),
@@ -615,10 +572,9 @@ def _run(
     if isinstance(memory, PreparedDABSNMemory):
         return _run_prepared(model, ids, memory, chunk_size=chunk_size, extend=extend)
     _require_seq_geometry(model)
-    backbone = _legacy_backbone(model)
+    backbone = model.backbone
     if ids.dim() != 2:
         raise ValueError(f"ids must be [B, T]; got {tuple(ids.shape)}")
-    blocks = cast(list[DABSNBlock], list(backbone.blocks))
 
     if memory is None:
         memory = DABSNMemory(
@@ -627,7 +583,7 @@ def _run(
             batch_size=int(ids.shape[0]),
             fingerprint=fingerprint_of(model),
         )
-        state: list[LayerMemory | None] = [None] * len(blocks)
+        layer: LayerMemory | None = None
     else:
         _check_fingerprint(memory, model)
         if memory.batch_size != int(ids.shape[0]):
@@ -635,32 +591,24 @@ def _run(
                 f"memory holds batch {memory.batch_size} but ids are batch "
                 f"{int(ids.shape[0])}; a bank is per-lane and cannot be rebatched"
             )
-        state = list(memory.layers)
+        layer = memory.layers[0]
 
     position = memory.position
     outputs: list[Tensor] = []
     chunks = list(_chunks(int(ids.shape[1]), chunk_size))
-    # Several chunks: allocate each block's bank once at its final size.
-    stores: list[_BankStore | None] = [
-        _BankStore((0 if layer is None else layer.entries) + int(ids.shape[1]))
-        if len(chunks) > 1 else None
-        for layer in state
-    ]
+    store = None
+    if len(chunks) > 1:
+        store = _BankStore((0 if layer is None else layer.entries) + int(ids.shape[1]))
     with torch.no_grad():
         for start, stop in chunks:
             hidden = model.embed(ids[:, start:stop])
-            for index, block in enumerate(blocks):
-                hidden, state[index] = _ingest_block(
-                    block, hidden, state[index], position, stores[index], extend
-                )
-                if index == backbone.mlp_depth_index:
-                    for mlp in cast(list[nn.Module], list(backbone.middle_mlps)):
-                        hidden = mlp(hidden)
+            hidden, layer = _ingest_block(backbone.layer, hidden, layer, position, store, extend)
+            hidden = backbone._downstream(hidden, with_terms=False)
             outputs.append(hidden)
             position += stop - start
 
     result = DABSNMemory(
-        layers=[s for s in state if s is not None],
+        layers=[] if layer is None else [layer],
         position=position,
         batch_size=int(ids.shape[0]),
         fingerprint=fingerprint_of(model),
@@ -739,9 +687,8 @@ class GraphedDecoder:
         _check_fingerprint(memory, model)
         if not memory.layers:
             raise ValueError("graphed decode needs a non-empty memory (ingest a prompt first)")
-        backbone = _legacy_backbone(model)
+        backbone = model.backbone
         self.model = model
-        self.blocks = cast(list[DABSNBlock], list(backbone.blocks))
         self.backbone = backbone
         entries = memory.entries
         if any(layer.entries != entries for layer in memory.layers) or entries != memory.position:
@@ -842,26 +789,23 @@ class GraphedDecoder:
         valid = (self.slots <= slot).unsqueeze(0).expand(self.batch, -1)
         query_start = slot.expand(self.batch)
         hidden = model.embed(self.ids)
-        for index, block in enumerate(self.blocks):
-            bufs = self.banks[index]
+        bufs = self.banks[0]
 
-            def append(chunk: dict[str, Tensor], bufs=bufs) -> dict[str, Tensor]:
-                for key in BANK_FIELDS:
-                    bufs[key].index_copy_(1, slot, chunk[key].to(bufs[key].dtype))
-                return bufs
+        def append(chunk: dict[str, Tensor], bufs=bufs) -> dict[str, Tensor]:
+            for key in BANK_FIELDS:
+                bufs[key].index_copy_(1, slot, chunk[key].to(bufs[key].dtype))
+            return bufs
 
-            hidden, _, core, long, cap = _block_step(
-                block, hidden, self.core[index], self.long[index], self.caps[index], append,
-                query_start=query_start, bank_valid_mask=valid, static_width=True)
-            for static, value in zip(self.core[index], core):
-                static.copy_(value)
-            for static, value in zip(self.long[index], long):
-                static.copy_(value)
-            if cap is not None:
-                cast(Tensor, self.caps[index]).copy_(cap)
-            if index == backbone.mlp_depth_index:
-                for mlp in cast(list[nn.Module], list(backbone.middle_mlps)):
-                    hidden = mlp(hidden)
+        hidden, _, core, long, cap = _block_step(
+            backbone.layer, hidden, self.core[0], self.long[0], self.caps[0], append,
+            query_start=query_start, bank_valid_mask=valid, static_width=True)
+        for static, value in zip(self.core[0], core):
+            static.copy_(value)
+        for static, value in zip(self.long[0], long):
+            static.copy_(value)
+        if cap is not None:
+            cast(Tensor, self.caps[0]).copy_(cap)
+        hidden = backbone._downstream(hidden, with_terms=False)
         logits = model.project_sequence(hidden)
         self.filled.add_(1)
         return logits
@@ -1068,27 +1012,20 @@ def prepare_for_inference(
     *,
     page_size: int = 256,
 ) -> PreparedDABSNMemory:
-    """Prepare a legacy bank once without modifying or overwriting it."""
+    """Prepare a raw bank once without modifying or overwriting it."""
     _require_seq_geometry(model)
     _check_fingerprint(memory, model)
     if memory.batch_size <= 0 or not memory.layers:
         raise ValueError("cannot prepare an empty DABSN memory")
-    blocks = cast(list[DABSNBlock], list(_legacy_backbone(model).blocks))
-    if len(memory.layers) != len(blocks):
-        raise ValueError(
-            f"memory has {len(memory.layers)} layers but model has {len(blocks)}"
-        )
-    layers = tuple(
-        PreparedLayerMemory(
-            bank=prepare_admitted_bank(block.read, layer.bank, page_size=page_size),
-            core=tuple(tensor.clone() for tensor in layer.core),
-            long=tuple(tensor.clone() for tensor in layer.long),
-            capacity=None if layer.capacity is None else layer.capacity.clone(),
-        )
-        for block, layer in zip(blocks, memory.layers)
+    layer = memory.layers[0]
+    prepared = PreparedLayerMemory(
+        bank=prepare_admitted_bank(model.backbone.layer.read, layer.bank, page_size=page_size),
+        core=tuple(tensor.clone() for tensor in layer.core),
+        long=tuple(tensor.clone() for tensor in layer.long),
+        capacity=None if layer.capacity is None else layer.capacity.clone(),
     )
     return PreparedDABSNMemory(
-        layers=layers,
+        layers=(prepared,),
         position=memory.position,
         batch_size=memory.batch_size,
         fingerprint=dict(memory.fingerprint),
@@ -1167,7 +1104,7 @@ def memory_cost(
     One vector of ``state_dim`` per layer for the write tape, plus one scalar
     per layer for each of the four reduced fields.
     """
-    per_token = sum(int(spec.resolved_state_dim) + len(MEAN_FIELDS) for spec in model.layers)
+    per_token = model.layer_spec.resolved_state_dim + len(MEAN_FIELDS)
     total = per_token * tokens * batch_size * bytes_per_element
     return {
         "bytes_per_token": per_token * bytes_per_element * batch_size,
