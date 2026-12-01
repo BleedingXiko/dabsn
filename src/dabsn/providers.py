@@ -247,9 +247,9 @@ class DABSNBlockProvider:
             for name in sharded
         }
         if module.capacity_module is not None and module.capacity_module.mode == "sparse":
-            from .capacity_distributed import shard_capacity_rows, ROW_NAMES
+            from .capacity_distributed import shard_capacity_rows, capacity_row_names
             shard_capacity_rows(module.capacity_module, context.group(axis), axis=axis)
-            sharded.update(f"capacity_module.{name}" for name in ROW_NAMES)
+            sharded.update(f"capacity_module.{name}" for name in capacity_row_names(module.capacity_module))
         placements = {
             name: ((axis,) if name in sharded else ())
             for name, _parameter in module.named_parameters()
@@ -301,8 +301,8 @@ class DABSNBlockProvider:
         capacity = module.capacity_module
         partition = getattr(capacity, "_row_partition", None)
         if partition is not None:
-            from .capacity_distributed import gather_capacity_rows, ROW_NAMES
-            for row_name in ROW_NAMES:
+            from .capacity_distributed import gather_capacity_rows, capacity_row_names
+            for row_name in capacity_row_names(capacity):
                 name = f"capacity_module.{row_name}"
                 result[name] = gather_capacity_rows(local_state[name].to(context.device), partition).cpu()
         for name in sorted(sharded_names):
@@ -498,6 +498,11 @@ class SparseMoEProvider:
         if expert_specs is None:
             if _int(config["inner_dim"]) <= 0:
                 raise ValueError("inner_dim must be positive")
+            backend = str(config.get("backend", "auto"))
+            if backend not in {"auto", "grouped", "bmm", "reference"}:
+                raise ValueError(
+                    "backend must be auto, grouped, bmm, or reference"
+                )
         else:
             if "inner_dim" in config:
                 raise ValueError("inner_dim and expert_specs are mutually exclusive")
@@ -624,6 +629,7 @@ class SparseMoEProvider:
                 group.inner_dim,
                 accumulation_dtype=group.accumulation_dtype,
                 backend=group.backend,
+                max_pad_ratio=group.max_pad_ratio,
             ).to(device=group.w1.device, dtype=group.w1.dtype)
             local.w1 = torch.nn.Parameter(group.w1.detach()[start:stop].clone())
             local.w2 = torch.nn.Parameter(group.w2.detach()[start:stop].clone())

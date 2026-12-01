@@ -28,20 +28,40 @@ also requires `active_units`. The same settings apply in the LM constructor,
 pretraining config, and JSON configs. Capacity runs with seq, field, and
 hybrid Read. For BPTT without Capacity, omit the `capacity` argument.
 
-Output weights start at zero. The input keys retain the supplied initialization.
-Dense mode updates every feature. Sparse mode uses fixed geometric addressing,
-with reproducible `address_seed`, flat or product addressing, and exactly
-`active_units` selected rows per experience. Unselected recurrent features and
-eligibility rows retain their state. There is no learned router.
+### Expansion ratio and gated activations
+
+- `capacity_ratio` (default `None`): optional MLP-style internal expansion
+  ratio per Capacity unit relative to the Core width (`state_dim`). For
+  example, with `state_dim=768`, `capacity_ratio=4.0` gives each unit an
+  internal transformation of `768 -> 3072 -> 768` (`5.0` gives
+  `768 -> 3840 -> 768`) without changing `size`, `active_units`, or sparse
+  bucket addressing. Omitting `capacity_ratio` preserves existing scalar-unit
+  parameter and state shapes for full checkpoint and `.dmem` compatibility.
+- `activation` (default `"tanh"`): chooses the unit input nonlinearity:
+  - `"tanh"`: standard `tanh(key(x) + bias)` activation.
+  - `"swiglu"`: parameter-free RMSNorm on the input followed by
+    `silu(gate(x_norm)) * (key(x_norm) + bias)`, preserving exact row-local
+    online temporal credit.
+  - `"bounded_gate"`: `sigmoid(gate(x)) * tanh(key(x) + bias)`, adding a
+    multiplicative write gate while keeping activations and carried states
+    strictly bounded in `(-1, 1)`.
+
+Output weights start at zero. The input keys (and `gate` weights when gated)
+retain the supplied initialization. Dense mode updates every unit. Sparse mode
+uses fixed geometric addressing, with reproducible `address_seed`, flat or
+product addressing, and exactly `active_units` selected units per experience.
+Unselected recurrent features and eligibility entries retain their state. There
+is no learned router.
 
 ## Training and state
 
 Use `dabsn.runtime.build_training_optimizer(model, ...)` with normal AdamW
-options. With sparse Capacity, it owns SparseAdam for Capacity's key, bias,
-retention, and output rows, and AdamW for other parameters, including the gain.
-Sparse rows have zero weight decay. Without sparse Capacity it returns ordinary
-AdamW. The combined optimizer exposes parameter groups, scheduler access,
-zeroing, stepping, and state serialization.
+options. With sparse Capacity, it owns SparseAdam for Capacity's unit-indexed
+row parameters (`key`, optional `gate`, `bias`, `retention_logit`, and `value`)
+and AdamW for other parameters, including the gain. Sparse rows have zero
+weight decay. Without sparse Capacity it returns ordinary AdamW. The combined
+optimizer exposes parameter groups, scheduler access, zeroing, stepping, and
+state serialization.
 
 Ordinary backpropagation keeps ordinary gradient behavior. The optimizer's
 `prepare_gradients()` converts Capacity rows to coalesced COO at the explicit
@@ -96,3 +116,30 @@ performance require execution on the corresponding hardware. A reduced active
 row count describes computation, not a measured speedup. Compare warmed
 execution separately from compilation, and report optimizer cost and memory
 alongside kernel timing.
+
+## Empirical pilot reference (non-default)
+
+To provide concrete context for `activation` and `capacity_ratio` relative to
+built-in sparse MoE, the table below summarizes a matched 200-step
+early-training pilot (13.1M tokens per arm) on one NVIDIA A40 (48 GB, `sm_86`,
+PyTorch 2.8, BF16 autocast). This is a short pilot measuring throughput, peak
+VRAM, and validation cross-entropy only—not a full-horizon generation
+evaluation—and does not change any framework default (`activation="tanh"`,
+`capacity_ratio=None`).
+
+- **Base model:** single-layer `DABSNSequenceLM(vocab=8192, hidden_dim=768, state_dim=768, read_geometry="seq", residual=True)`
+- **Matched budget & objective:** `batch=16`, `accum=2`, `context=2048` (65,536 tokens/update), 200 optimizer steps, `lr=3e-4` (50-step linear warmup, cosine decay to `0.1x`), `weight_decay=0.1` on dense body matrices, `clip=1.0`, seed `42`, joint text/dialogue corpus with 80/20 text/assistant loss weighting, ~167.3M–167.9M total parameters, and exact 1/6 sparsity (`active_units / size = 1/6` across all arms).
+
+| Arm | Configuration | Params / Active | Backend | Throughput | Peak VRAM | Val Text CE (200) | Val Chat CE (200) |
+|---|---|---|---|---|---|---|---|
+| `cap_swiglu` | `size=65280`, `active_units=10880`, `activation="swiglu"` | 167.3M / 41.8M | `cuda_triton` | 71,923 tok/s | 18.46 GB | **5.364** | **5.170** |
+| `moe_auto_bmm` | `experts=30`, `top_k=5`, `inner_dim=3280`, `aux_loss_free`, `rmsnorm`, `backend="auto"` | 167.9M / 41.9M | `bmm` | **75,401 tok/s** | **13.16 GB** | 5.438 | 5.242 |
+| `cap_tanh` | `size=98304`, `active_units=16384`, `activation="tanh"` | 167.9M / 41.9M | `cuda_triton` | 63,751 tok/s | 22.06 GB | 6.207 | 6.007 |
+| `cap_ratio_4p25_tanh` | `size=30`, `active_units=5`, `capacity_ratio=4.25`, `activation="tanh"` | 167.3M / 41.8M | `cuda_triton` | 75,122 tok/s | 16.53 GB | 6.208 | 6.029 |
+| `cap_bounded_gate` | `size=65280`, `active_units=10880`, `activation="bounded_gate"` | 167.3M / 41.8M | `cuda_triton` | 72,502 tok/s | 18.37 GB | 6.419 | 6.248 |
+
+Observed takeaways at this 200-step horizon:
+
+- **`activation="swiglu"`** achieved the lowest validation text and chat CE at matched parameter count and 1/6 sparsity (−0.84 nats vs. `tanh`, −0.07 nats vs. `moe_auto_bmm`) while running 12.8% faster and using 3.6 GB less VRAM than `cap_tanh`.
+- **`capacity_ratio=4.25`** with `tanh` matched `cap_tanh`'s validation CE while increasing throughput by 17.8% (matching `moe_auto_bmm` at 75.1k tok/s) and reducing peak VRAM by 5.5 GB.
+- **`activation="bounded_gate"`** trailed both `swiglu` and `tanh` on validation CE at 200 steps.

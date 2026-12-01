@@ -9,6 +9,12 @@ from contextlib import contextmanager
 ROW_NAMES = ("key", "bias", "retention_logit", "value")
 
 
+def capacity_row_names(module) -> tuple[str, ...]:
+    if getattr(module, "gate", None) is not None:
+        return ("key", "gate", "bias", "retention_logit", "value")
+    return ROW_NAMES
+
+
 def capacity_modules(model, *, sparse_only=True):
     from .capacity import DABSNCapacitySubsystem
     return [module for module in model.modules()
@@ -19,7 +25,8 @@ def capacity_modules(model, *, sparse_only=True):
 def exclude_capacity_parameters(model):
     saved = []
     for module in capacity_modules(model, sparse_only=False):
-        for name in ((*ROW_NAMES, "gain") if module.mode == "sparse" else ("gain",)):
+        names = (*capacity_row_names(module), "gain") if module.mode == "sparse" else ("gain",)
+        for name in names:
             saved.append((module, name, module._parameters.pop(name)))
     try:
         yield
@@ -50,14 +57,15 @@ def _union_rows(rows, group):
     count = torch.tensor([rows.numel()], device=rows.device, dtype=torch.long)
     counts = [torch.empty_like(count) for _ in range(world)]
     torch.distributed.all_gather(counts, count, group=group)
-    width = max(int(c.item()) for c in counts)
+    count_values = [int(v) for v in torch.stack(counts).reshape(-1).tolist()]
+    width = max(count_values)
     if not width:
         return rows
     padded = torch.zeros(width, device=rows.device, dtype=torch.long)
     padded[:rows.numel()] = rows
     gathered = [torch.empty_like(padded) for _ in range(world)]
     torch.distributed.all_gather(gathered, padded, group=group)
-    return torch.cat([r[:int(c.item())] for r, c in zip(gathered, counts)]).unique(sorted=True)
+    return torch.cat([r[:c] for r, c in zip(gathered, count_values)]).unique(sorted=True)
 
 
 class _FetchRows(torch.autograd.Function):
@@ -105,18 +113,27 @@ class CapacityRowPartition:
         routes = module.route(x)
         rows = _union_rows(routes.unique(sorted=True), self.group)
         local = torch.searchsorted(rows, routes)
-        parameters = [_FetchRows.apply(getattr(module, name), rows, self, online) for name in ROW_NAMES]
+        parameters = [_FetchRows.apply(getattr(module, name), rows, self, online) for name in capacity_row_names(module)]
         return rows, local, parameters
 
     def forward_sequence(self, module, x, initial_features=None, return_state=False):
+        from .capacity import _gated_activation, _rms_norm
         from .kernels.capacity import capacity_backend, capacity_scan
         rows, local, parameters = self._prepare(module, x, False)
         state_dtype = torch.promote_types(x.dtype, torch.float32)
-        features = (torch.zeros((x.shape[0], module.size), device=x.device, dtype=state_dtype)
+        expected_features = module.feature_shape(x.shape[0])
+        features = (torch.zeros(expected_features, device=x.device, dtype=state_dtype)
                     if initial_features is None else initial_features.to(state_dtype))
+        if features.shape != expected_features:
+            raise ValueError(f"capacity initial_features must be {list(expected_features)}")
         selected = features.index_select(1, rows)
-        key, bias, logit, value = parameters
-        backend = capacity_backend(x)
+        gated = getattr(module, "gate", None) is not None
+        if gated:
+            key, gate, bias, logit, value = parameters
+        else:
+            key, bias, logit, value = parameters
+            gate = None
+        backend = "reference" if gated else capacity_backend(x)
         module._last_capacity_backend = backend
         module._record_precision(x)
         if backend != "reference":
@@ -125,16 +142,40 @@ class CapacityRowPartition:
         else:
             with torch.autocast(x.device.type, enabled=False):
                 calc_x = x.to(state_dtype)
+                if getattr(module, "activation", "tanh") == "swiglu":
+                    calc_x = _rms_norm(calc_x)
                 outputs = []
+                expanded = key.ndim == 3
+                batch_ix = torch.arange(x.shape[0], device=x.device)[:, None]
                 for t in range(x.shape[1]):
                     ids = local[:, t]
-                    old = selected.gather(1, ids)
                     rho = logit[ids].to(state_dtype).sigmoid()
-                    act = (torch.einsum("bd,bad->ba", calc_x[:, t], key[ids].to(state_dtype))
-                           + bias[ids].to(state_dtype)).tanh()
-                    new = rho * old + (1 - rho) * act
-                    selected = selected.scatter(1, ids, new)
-                    outputs.append(module.gain * torch.einsum("ba,bas->bs", new, value[ids].to(state_dtype)))
+                    if expanded:
+                        old = selected[batch_ix, ids]
+                        u = torch.einsum("bd,bakd->bak", calc_x[:, t], key[ids].to(state_dtype)) + bias[ids].to(state_dtype)
+                        if gate is not None:
+                            g = torch.einsum("bd,bakd->bak", calc_x[:, t], gate[ids].to(state_dtype))
+                            act, _, _ = _gated_activation(u, g, module.activation)
+                        else:
+                            act = u.tanh()
+                        new = rho * old + (1 - rho) * act
+                        selected = selected.scatter(
+                            1, ids.unsqueeze(-1).expand(-1, -1, key.shape[1]), new
+                        )
+                        outputs.append(
+                            module.gain * torch.einsum("bak,baks->bs", new, value[ids].to(state_dtype))
+                        )
+                    else:
+                        old = selected.gather(1, ids)
+                        u = torch.einsum("bd,bad->ba", calc_x[:, t], key[ids].to(state_dtype)) + bias[ids].to(state_dtype)
+                        if gate is not None:
+                            g = torch.einsum("bd,bad->ba", calc_x[:, t], gate[ids].to(state_dtype))
+                            act, _, _ = _gated_activation(u, g, module.activation)
+                        else:
+                            act = u.tanh()
+                        new = rho * old + (1 - rho) * act
+                        selected = selected.scatter(1, ids, new)
+                        outputs.append(module.gain * torch.einsum("ba,bas->bs", new, value[ids].to(state_dtype)))
                 output = (torch.stack(outputs, dim=1) if outputs else
                           calc_x.new_empty((x.shape[0], 0, module.state_dim))).to(x.dtype)
             final = selected
@@ -142,13 +183,19 @@ class CapacityRowPartition:
         return (output, final) if return_state else output
 
     def forward_online(self, module, x, recurrent, eligibility):
-        from .capacity import _SparseOnlineCapacity
+        from .capacity import _SparseGatedOnlineCapacity, _SparseOnlineCapacity, _rms_norm
         from .kernels.capacity import capacity_backend, capacity_scan
         rows, local, parameters = self._prepare(module, x, True)
         features = recurrent["features"].index_select(1, rows)
-        traces = [eligibility[name].index_select(1, rows) for name in ("key", "bias", "retention")]
-        key, bias, logit, value = parameters
-        backend = capacity_backend(x)
+        gated = getattr(module, "gate", None) is not None
+        trace_names = ("key", "gate", "bias", "retention") if gated else ("key", "bias", "retention")
+        traces = [eligibility[name].index_select(1, rows) for name in trace_names]
+        if gated:
+            key, gate, bias, logit, value = parameters
+        else:
+            key, bias, logit, value = parameters
+            gate = None
+        backend = "reference" if gated else capacity_backend(x)
         module._last_capacity_backend = backend
         module._record_precision(x)
         if backend != "reference":
@@ -157,14 +204,21 @@ class CapacityRowPartition:
         else:
             with torch.autocast(x.device.type, enabled=False):
                 calc_x = x.to(torch.promote_types(x.dtype, torch.float32))
-                output, final = _SparseOnlineCapacity.apply(calc_x, key, bias, logit, value,
-                                                           module.gain, features, *traces, local)
+                if gated:
+                    x_in = _rms_norm(calc_x) if module.activation == "swiglu" else calc_x
+                    output, final = _SparseGatedOnlineCapacity.apply(
+                        x_in, key, gate, bias, logit, value, module.gain,
+                        features, *traces, local, module.activation
+                    )
+                else:
+                    output, final = _SparseOnlineCapacity.apply(calc_x, key, bias, logit, value,
+                                                               module.gain, features, *traces, local)
                 output = output.to(x.dtype)
         recurrent["features"].index_copy_(1, rows, final)
         # This hook runs after the scan's analytic replay has updated its traces.
         if key.requires_grad:
             def carry_traces(gradient):
-                for name, trace in zip(("key", "bias", "retention"), traces):
+                for name, trace in zip(trace_names, traces):
                     eligibility[name].index_copy_(1, rows, trace)
                 return gradient
             key.register_hook(carry_traces)
@@ -178,7 +232,7 @@ def shard_capacity_rows(module, group, *, axis="data"):
         raise ValueError("Capacity rows are already partitioned")
     partition = CapacityRowPartition(module.size, group, axis)
     module._touched_rows = module._touched_rows[partition.start:partition.stop].clone()
-    for name in ROW_NAMES:
+    for name in capacity_row_names(module):
         parameter = getattr(module, name)
         setattr(module, name, nn.Parameter(parameter.detach()[partition.start:partition.stop].clone(),
                                           requires_grad=parameter.requires_grad))
@@ -215,7 +269,7 @@ def checkpoint_capacity_state(model, model_state, optimizer_state=None, *, full=
         partition = getattr(module, "_row_partition", None)
         if partition is None:
             continue
-        for name in ROW_NAMES:
+        for name in capacity_row_names(module):
             entries[_normalize_distributed_state_key(f"{prefix}.{name}".lstrip("."))] = (module, partition)
 
     def convert(name, value):
@@ -290,7 +344,7 @@ def reshardable_checkpoint_providers(model):
         described = set(getattr(binding.module, "_dabsn_checkpoint_shards", {}))
         for prefix, module in binding.module.named_modules():
             if getattr(module, "_row_partition", None) is not None:
-                described.update(f"{prefix}.{name}".lstrip(".") for name in ROW_NAMES)
+                described.update(f"{prefix}.{name}".lstrip(".") for name in capacity_row_names(module))
         sharded = {name for name, axes in receipt.parameter_sharding.items() if axes}
         if not sharded.issubset(described):
             return []
@@ -334,7 +388,8 @@ def synchronize_capacity_gradients(model):
             count = torch.tensor([gradient._nnz()], dtype=torch.long, device=parameter.device)
             counts = [torch.empty_like(count) for _ in range(world)]
             torch.distributed.all_gather(counts, count, group=group)
-            width = max(int(c.item()) for c in counts)
+            count_values = [int(v) for v in torch.stack(counts).reshape(-1).tolist()]
+            width = max(count_values)
             if width:
                 index = torch.zeros(width, dtype=torch.long, device=parameter.device)
                 values = parameter.new_zeros((width, *parameter.shape[1:]))
@@ -345,8 +400,8 @@ def synchronize_capacity_gradients(model):
                 torch.distributed.all_gather(all_indices, index, group=group)
                 torch.distributed.all_gather(all_values, values, group=group)
                 gradient = torch.sparse_coo_tensor(
-                    torch.cat([v[:int(n.item())] for v, n in zip(all_indices, counts)]).unsqueeze(0),
-                    torch.cat([v[:int(n.item())] for v, n in zip(all_values, counts)]) / world,
+                    torch.cat([v[:n] for v, n in zip(all_indices, count_values)]).unsqueeze(0),
+                    torch.cat([v[:n] for v, n in zip(all_values, count_values)]) / world,
                     parameter.shape,
                 ).coalesce()
             parameter.grad = gradient

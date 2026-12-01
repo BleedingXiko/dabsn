@@ -12,7 +12,9 @@ cross-core and historical upstream write credit is not claimed exact.
 Online temporal credit trains the DABSN layer with or without native Capacity.
 Downstream MLP and MoE require BPTT. Input and output adapters keep their
 existing autograd behavior. To add Capacity, choose its mode and size in
-`CapacityConfig`; sparse mode also requires the number of active rows.
+`CapacityConfig`; sparse mode also requires `active_units`, and optional
+`capacity_ratio` and `activation` (`"tanh"`, `"swiglu"`, or `"bounded_gate"`)
+preserve row-local online eligibility traces.
 
 ```python
 import torch

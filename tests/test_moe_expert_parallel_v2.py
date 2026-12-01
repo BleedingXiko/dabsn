@@ -22,12 +22,12 @@ def _expert_weights(global_expert: int) -> tuple[torch.Tensor, torch.Tensor]:
     )
 
 
-def _configured_group(experts: int, *, first_global_expert: int = 0):
+def _configured_group(experts: int, *, first_global_expert: int = 0, backend: str = "reference"):
     group = ReLU2MLPExpertGroup(
         experts,
         _EP_HIDDEN,
         _EP_INNER,
-        backend="reference",
+        backend=backend,
     )
     with torch.no_grad():
         for local_expert in range(experts):
@@ -97,6 +97,10 @@ def test_expert_parallel_wrapper_refuses_uninitialized_multirank_use():
 
 
 def test_single_rank_expert_parallel_sorts_for_grouped_backend():
+    from dabsn.moe import _has_grouped_mm
+
+    if not _has_grouped_mm("cpu", None, torch.float32):
+        pytest.skip("PyTorch build has no CPU torch._grouped_mm kernel")
     torch.manual_seed(94)
     local = ReLU2MLPExpertGroup(2, 16, 8, backend="grouped")
     wrapped = ExpertParallelExpertGroup(local, world_size=1, rank=0)
@@ -114,7 +118,7 @@ def test_single_rank_expert_parallel_sorts_for_grouped_backend():
     torch.testing.assert_close(actual, expected)
 
 
-def _expert_parallel_rank_main(rank: int, world: int, output_path: str) -> int:
+def _expert_parallel_rank_main(rank: int, world: int, output_path: str, backend: str = "reference") -> int:
     import torch.distributed as dist
 
     dist.init_process_group("gloo", rank=rank, world_size=world)
@@ -122,11 +126,13 @@ def _expert_parallel_rank_main(rank: int, world: int, output_path: str) -> int:
         local = _configured_group(
             _EP_LOCAL_EXPERTS,
             first_global_expert=rank * _EP_LOCAL_EXPERTS,
+            backend=backend,
         )
         wrapped = ExpertParallelExpertGroup(local)
         inputs, expert_ids = _rank_inputs(rank)
         inputs = inputs.requires_grad_(True)
         output = wrapped.forward_dispatched(inputs, expert_ids)
+        assert wrapped.last_backend == backend
         output.square().sum().backward()
         assert inputs.grad is not None
         assert local.w1.grad is not None and local.w2.grad is not None
@@ -145,7 +151,7 @@ def _expert_parallel_rank_main(rank: int, world: int, output_path: str) -> int:
         dist.destroy_process_group()
 
 
-def _run_expert_parallel_world() -> dict[int, dict[str, torch.Tensor]]:
+def _run_expert_parallel_world(backend: str = "reference") -> dict[int, dict[str, torch.Tensor]]:
     import socket
 
     with socket.socket() as listener:
@@ -172,7 +178,7 @@ def _run_expert_parallel_world() -> dict[int, dict[str, torch.Tensor]]:
         )
         processes.append(
             subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__), str(rank), output_path],
+                [sys.executable, os.path.abspath(__file__), str(rank), output_path, backend],
                 env=environment,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -194,11 +200,12 @@ def _run_expert_parallel_world() -> dict[int, dict[str, torch.Tensor]]:
     return {rank: torch.load(path, weights_only=True) for rank, path in enumerate(paths)}
 
 
-def test_two_rank_expert_parallel_matches_centralized_outputs_and_gradients():
+@pytest.mark.parametrize("backend", ["reference", "bmm"])
+def test_two_rank_expert_parallel_matches_centralized_outputs_and_gradients(backend):
     if not torch.distributed.is_available():
         pytest.skip("torch.distributed unavailable")
     expected_outputs, expected_input_grads, expected_w1, expected_w2 = _centralized_reference()
-    results = _run_expert_parallel_world()
+    results = _run_expert_parallel_world(backend=backend)
     for rank in range(_EP_WORLD):
         torch.testing.assert_close(results[rank]["output"], expected_outputs[rank])
         torch.testing.assert_close(results[rank]["input_grad"], expected_input_grads[rank])
@@ -209,4 +216,5 @@ def test_two_rank_expert_parallel_matches_centralized_outputs_and_gradients():
 
 
 if __name__ == "__main__":
-    raise SystemExit(_expert_parallel_rank_main(int(sys.argv[1]), _EP_WORLD, sys.argv[2]))
+    backend_arg = sys.argv[3] if len(sys.argv) > 3 else "reference"
+    raise SystemExit(_expert_parallel_rank_main(int(sys.argv[1]), _EP_WORLD, sys.argv[2], backend_arg))

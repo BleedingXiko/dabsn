@@ -7,10 +7,23 @@ weighted, and scattered back to their original items. There is no implicit
 capacity factor or token-dropping fallback.
 
 The built-in fast expert group stores weights as `[expert,input,output]` and
-uses grouped matrix multiplication for both ReLU² projections. The reference
-backend is deterministic and is the correctness oracle. Forcing the grouped
-backend on an unsupported dtype or stride raises an error instead of silently
-selecting the reference path.
+supports four execution backends:
+
+- `auto` (default): probes the installed PyTorch runtime, device capability,
+  dtype, and tensor alignment to select native `torch._grouped_mm` (`grouped`)
+  when supported, otherwise bounded-padding bucketed `torch.bmm` (`bmm`) when
+  expert offsets are provided, and `reference` as fallback.
+- `grouped`: native `torch._grouped_mm`, casting operands at the GEMM boundary
+  under autocast while preserving master parameter precision. Fails loudly
+  before training if the runtime, device, dtype, or alignment cannot run it.
+- `bmm`: bucketed `torch.bmm` batching active experts with similar token counts
+  and bounded padding waste across FP32, FP16, BF16, and FP64 on all GPU
+  architectures and CPU.
+- `reference`: deterministic per-expert loop (correctness oracle).
+
+Call `validate_backend(device=..., dtype=...)` before training to resolve or
+reject the configured backend early, and inspect `last_backend` after a forward
+pass to verify which backend actually executed.
 
 Every architecture choice is explicit in the provider config:
 

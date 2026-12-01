@@ -1924,6 +1924,9 @@ def load_online_temporal_state(
     for index, (block, raw_layer) in enumerate(zip(blocks, raw_layers)):
         layer_data = _checkpoint_mapping(raw_layer, f"layer {index}")
         capacity_contract = dict(_checkpoint_mapping(layer_data.get("capacity_contract", {}), "Capacity contract"))
+        if capacity_contract:
+            capacity_contract.setdefault("capacity_ratio", None)
+            capacity_contract.setdefault("activation", "tanh")
         expected_capacity_contract = asdict(block.capacity_module.config) if block.capacity_module is not None else {}
         if capacity_contract != expected_capacity_contract:
             raise ValueError(f"online Capacity contract does not match layer {index}")
@@ -2025,15 +2028,21 @@ def load_online_temporal_state(
                 raise ValueError(f"online temporal state has Capacity data for disabled layer {index}")
         else:
             expected_recurrent = {"features"}
-            expected_eligibility = {"key", "bias", "retention"}
+            expected_eligibility = (
+                {"key", "gate", "bias", "retention"}
+                if capacity_module.gate is not None
+                else {"key", "bias", "retention"}
+            )
             if set(layer.capacity_recurrent) != expected_recurrent or set(layer.capacity_eligibility) != expected_eligibility:
                 raise ValueError(f"online temporal state Capacity schema does not match layer {index}")
-            if tuple(layer.capacity_recurrent["features"].shape[1:]) != (capacity_module.size,):
+            if tuple(layer.capacity_recurrent["features"].shape[1:]) != capacity_module.feature_tail_shape:
                 raise ValueError(f"online Capacity recurrent size does not match layer {index}")
-            if tuple(layer.capacity_eligibility["key"].shape[1:]) != (capacity_module.size, capacity_module.input_dim):
+            if tuple(layer.capacity_eligibility["key"].shape[1:]) != capacity_module.key_shape:
                 raise ValueError(f"online Capacity key eligibility does not match layer {index}")
+            if capacity_module.gate is not None and tuple(layer.capacity_eligibility["gate"].shape[1:]) != capacity_module.key_shape:
+                raise ValueError(f"online Capacity gate eligibility does not match layer {index}")
             for name in ("bias", "retention"):
-                if tuple(layer.capacity_eligibility[name].shape[1:]) != (capacity_module.size,):
+                if tuple(layer.capacity_eligibility[name].shape[1:]) != capacity_module.feature_tail_shape:
                     raise ValueError(f"online Capacity {name} eligibility does not match layer {index}")
         layers.append(layer)
 

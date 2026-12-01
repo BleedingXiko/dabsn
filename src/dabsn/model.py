@@ -448,6 +448,8 @@ class DABSNBlock(nn.Module):
             "capacity_mode": None if self.capacity_module is None else self.capacity_module.mode,
             "capacity_size": 0 if self.capacity_module is None else self.capacity_module.size,
             "capacity_active_units": 0 if self.capacity_module is None else self.capacity_module.active_units,
+            "capacity_ratio": None if self.capacity_module is None else self.capacity_module.capacity_ratio,
+            "capacity_activation": None if self.capacity_module is None else self.capacity_module.activation,
         }
         return output
 

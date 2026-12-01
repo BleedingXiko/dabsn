@@ -18,6 +18,10 @@ def _dispatch(hidden=8, experts=4, items=13, top_k=2):
 
 
 def test_grouped_relu2_matches_reference_forward_and_backward():
+    from dabsn.moe import _has_grouped_mm
+
+    if not _has_grouped_mm("cpu", None, torch.float32):
+        pytest.skip("PyTorch build has no CPU torch._grouped_mm kernel")
     torch.manual_seed(31)
     reference = ReLU2MLPExpertGroup(4, 8, 16, backend="reference")
     grouped = ReLU2MLPExpertGroup(4, 8, 16, backend="grouped")

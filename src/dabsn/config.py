@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
 from typing import Literal, Mapping, TypeAlias
 
@@ -12,6 +13,7 @@ EligibilityBatchMode: TypeAlias = Literal["vectorized", "lane_grouped"]
 
 CapacityMode: TypeAlias = Literal["dense", "sparse"]
 CapacityAddressMode: TypeAlias = Literal["auto", "flat", "product"]
+CapacityActivation: TypeAlias = Literal["tanh", "swiglu", "bounded_gate"]
 
 
 def _is_exact_power(n: int, base: int) -> bool:
@@ -33,6 +35,8 @@ class CapacityConfig:
     mode: CapacityMode
     size: int
     active_units: int | None = None
+    capacity_ratio: float | None = None
+    activation: CapacityActivation = "tanh"
     enabled: bool = True
     address_mode: CapacityAddressMode = "auto"
     address_branching: int = 4
@@ -57,8 +61,16 @@ class CapacityConfig:
     def validate(self) -> "CapacityConfig":
         if self.mode not in {"dense", "sparse"}:
             raise ValueError("capacity.mode must be dense or sparse")
+        if self.activation not in {"tanh", "swiglu", "bounded_gate"}:
+            raise ValueError("capacity.activation must be tanh, swiglu, or bounded_gate")
         if type(self.size) is not int or self.size <= 0:
             raise ValueError("capacity.size must be a positive integer")
+        if self.capacity_ratio is not None:
+            if isinstance(self.capacity_ratio, bool) or not isinstance(self.capacity_ratio, (int, float)):
+                raise ValueError("capacity.capacity_ratio must be a finite positive number or None")
+            ratio = float(self.capacity_ratio)
+            if not math.isfinite(ratio) or ratio <= 0.0:
+                raise ValueError("capacity.capacity_ratio must be a finite positive number or None")
         if not 0.0 < float(self.initial_retention) < 1.0:
             raise ValueError("capacity.initial_retention must be between zero and one")
         if self.mode == "sparse" and self.enabled:
@@ -74,6 +86,19 @@ class CapacityConfig:
             if int(self.address_branching) < 2:
                 raise ValueError("capacity.address_branching must be >= 2")
         return self
+
+    def resolve_unit_width(self, state_dim: int) -> int:
+        self.validate()
+        if int(state_dim) <= 0:
+            raise ValueError("state_dim must be positive")
+        if self.capacity_ratio is None:
+            return 1
+        width = int(round(float(self.capacity_ratio) * int(state_dim)))
+        if width <= 0:
+            raise ValueError(
+                "capacity.capacity_ratio is too small to produce a non-empty Capacity unit"
+            )
+        return width
 
     def resolve_product_branching(self, num_buckets: int) -> int | None:
         self.validate()

@@ -167,14 +167,19 @@ features update from the current input and contribute to the layer output.
 
 | Mode | Configuration | Execution |
 | --- | --- | --- |
-| Dense | `CapacityConfig(mode="dense", size=4096)` | Updates and reads every row |
-| Sparse | `CapacityConfig(mode="sparse", size=4096, active_units=64)` | Updates and reads exactly 64 geometrically selected rows per input |
+| Dense | `CapacityConfig(mode="dense", size=4096)` | Updates and reads every unit |
+| Sparse | `CapacityConfig(mode="sparse", size=4096, active_units=64)` | Updates and reads exactly 64 geometrically selected units per input |
+| Expanded / gated | `CapacityConfig(mode="sparse", size=32, active_units=4, capacity_ratio=4.0, activation="swiglu")` | Expands each unit relative to Core width and optionally uses `"swiglu"` or `"bounded_gate"` |
 
-Sparse rows are chosen by fixed geometric addressing, not a learned router.
-Parameter and state storage grow with `size`; sparse compute uses only the
-selected rows. Capacity is optional, works with all three geometries, and
-supports BPTT and online credit on the reference, C++ CPU, and Triton CUDA
-paths. Use `build_training_optimizer`, which gives sparse rows SparseAdam and
+Sparse units are chosen by fixed geometric addressing, not a learned router.
+`capacity_ratio` (optional, default `None`) scales each unit's internal width
+relative to the Core width without changing `size` or `active_units`;
+`activation` selects `"tanh"` (default), `"swiglu"` (parameter-free RMSNorm +
+SwiGLU), or `"bounded_gate"`. Parameter and state storage grow with `size`
+(and `capacity_ratio` when set); sparse compute uses only the selected units.
+Capacity is optional, works with all three geometries, and supports BPTT and
+online credit on the reference, C++ CPU, and Triton CUDA paths. Use
+`build_training_optimizer`, which gives sparse unit parameters SparseAdam and
 everything else AdamW. See the [Capacity API and state contract](docs/capacity.md)
 for addressing, custom AMP and clipping loops, and checkpoint contents.
 

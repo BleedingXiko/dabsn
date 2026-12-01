@@ -16,32 +16,65 @@ from .components import ComponentOutput
 from .ops import stable_expert_permutation, weighted_scatter_add
 
 
-@functools.lru_cache(maxsize=None)
-def _has_grouped_mm(device_type: str) -> bool:
-    """Whether this PyTorch build can run eager ``torch._grouped_mm`` on the device.
+VALID_EXPERT_BACKENDS = ("auto", "grouped", "bmm", "reference")
 
-    CPU support varies by release (torch 2.8 has no CPU kernel; later releases
-    serve CPU through a composite kernel), so CPU is probed once with a tiny
-    call. CUDA asks the dispatcher.
+
+@functools.lru_cache(maxsize=None)
+def _probe_grouped_mm(
+    device_type: str,
+    device_index: int | None,
+    dtype: torch.dtype,
+) -> tuple[bool, str | None]:
+    """Probe whether this PyTorch runtime executes ``torch._grouped_mm`` on ``(device, dtype)``.
+
+    Checking only dispatch-key registration is insufficient: for example, PyTorch 2.8
+    registers a CUDA kernel that raises at runtime on compute capability < 9.0 (such as
+    Ampere A40 sm_86). Running a tiny eager probe once per ``(device, dtype)`` catches
+    architecture, runtime, and dtype rejections cleanly before training.
     """
     if not hasattr(torch, "_grouped_mm"):
-        return False
-    if device_type == "cpu":
-        try:
-            torch._grouped_mm(
-                torch.zeros(2, 16),
-                torch.zeros(1, 16, 16),
-                offs=torch.tensor([2], dtype=torch.int32),
-            )
-            return True
-        except Exception:
-            return False
+        return False, "torch._grouped_mm is not available in this PyTorch build"
+    if device_type == "meta":
+        if dtype == torch.bfloat16:
+            return True, None
+        return False, f"meta torch._grouped_mm requires bfloat16, got {dtype}"
+    if device_type not in {"cpu", "cuda"}:
+        return False, f"torch._grouped_mm is unsupported on device type {device_type!r}"
     if device_type == "cuda":
-        try:
-            return bool(torch._C._dispatch_has_kernel_for_dispatch_key("aten::_grouped_mm", "CUDA"))
-        except Exception:
-            return False
-    return False
+        if not torch.cuda.is_available():
+            return False, "CUDA is not available"
+        device = torch.device("cuda", 0 if device_index is None else int(device_index))
+    else:
+        device = torch.device("cpu")
+    try:
+        with torch.no_grad():
+            a = torch.zeros((2, 16), device=device, dtype=dtype)
+            b = torch.zeros((1, 16, 16), device=device, dtype=dtype)
+            offs = torch.tensor([2], device=device, dtype=torch.int32)
+            torch._grouped_mm(a, b, offs=offs, out_dtype=dtype)
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _has_grouped_mm(
+    device_type: str,
+    device_index: int | None = None,
+    dtype: torch.dtype = torch.bfloat16,
+) -> bool:
+    """Backward-compatible boolean wrapper over ``_probe_grouped_mm``."""
+    return _probe_grouped_mm(device_type, device_index, dtype)[0]
+
+
+def _is_fake_or_meta(tensor: Tensor) -> bool:
+    if tensor.is_meta:
+        return True
+    try:
+        from torch._subclasses.fake_tensor import is_fake
+
+        return bool(is_fake(tensor))
+    except Exception:
+        return False
 
 class RouterOutput(NamedTuple):
     expert_indices: Tensor
@@ -203,10 +236,42 @@ class GenericExpertGroup(nn.Module):
         if not experts:
             raise ValueError("GenericExpertGroup requires at least one expert")
         self.experts = nn.ModuleList(experts)
+        self._last_expert_backend: str | None = None
+
+    @property
+    def last_backend(self) -> str | None:
+        return self._last_expert_backend
 
     def forward_dispatched(
         self, inputs: Tensor, expert_ids: Tensor, offsets: Tensor | None = None
     ) -> Tensor:
+        if offsets is not None:
+            bounds = [int(v) for v in offsets.tolist()]
+            if (
+                len(bounds) == len(self.experts) + 1
+                and bounds[0] == 0
+                and bounds[-1] == inputs.shape[0]
+            ):
+                chunks: list[Tensor] = []
+                for expert_index, expert in enumerate(self.experts):
+                    start, stop = bounds[expert_index], bounds[expert_index + 1]
+                    if stop <= start:
+                        continue
+                    routed = inputs[start:stop]
+                    values = expert(routed)
+                    if values.shape != routed.shape:
+                        raise ValueError(
+                            f"expert {expert_index} changed routed item shape from "
+                            f"{tuple(routed.shape)} to {tuple(values.shape)}"
+                        )
+                    chunks.append(values.to(inputs.dtype))
+                self._last_expert_backend = "generic_contiguous"
+                if not chunks:
+                    return inputs.new_empty(inputs.shape)
+                if len(chunks) == 1:
+                    return chunks[0]
+                return torch.cat(chunks, dim=0)
+
         output = torch.zeros_like(inputs)
         for expert_index, expert in enumerate(self.experts):
             positions = torch.nonzero(expert_ids == expert_index, as_tuple=False).flatten()
@@ -225,6 +290,7 @@ class GenericExpertGroup(nn.Module):
             # not the expert -- owns that conversion. This is the same contract
             # the grouped MLP path keeps with its own `.to(inputs.dtype)`.
             output.index_copy_(0, positions, values.to(output.dtype))
+        self._last_expert_backend = "generic_indexed"
         return output
 
     def __len__(self) -> int:
@@ -232,7 +298,21 @@ class GenericExpertGroup(nn.Module):
 
 
 class ReLU2MLPExpertGroup(nn.Module):
-    """Grouped ReLU-squared MLP experts with deterministic reference execution."""
+    """Grouped ReLU-squared MLP experts with runtime-aware backend dispatch.
+
+    Supported backends:
+    - ``"auto"``: selects native ``torch._grouped_mm`` when supported by the
+      installed runtime, device, dtype, and tensor layout; otherwise uses
+      bucketed ``torch.bmm`` when expert offsets are available; falls back to
+      the deterministic ``"reference"`` path otherwise.
+    - ``"grouped"``: native ``torch._grouped_mm`` (casts operands at the GEMM
+      boundary when required while preserving master parameter precision).
+      Fails loudly if unsupported.
+    - ``"bmm"``: bucketed ``torch.bmm`` batching active experts with similar
+      token counts and bounded padding waste. Works in FP32, FP16, BF16, and
+      FP64 across all GPU architectures and CPU.
+    - ``"reference"``: deterministic per-expert loop (correctness oracle).
+    """
 
     def __init__(
         self,
@@ -243,6 +323,7 @@ class ReLU2MLPExpertGroup(nn.Module):
         zero_output: bool = False,
         accumulation_dtype: torch.dtype = torch.float32,
         backend: str = "auto",
+        max_pad_ratio: float = 1.5,
     ) -> None:
         super().__init__()
         if min(int(experts), int(hidden_dim), int(inner_dim)) <= 0:
@@ -251,9 +332,17 @@ class ReLU2MLPExpertGroup(nn.Module):
         self.hidden_dim = int(hidden_dim)
         self.inner_dim = int(inner_dim)
         self.accumulation_dtype = accumulation_dtype
-        if backend not in {"auto", "reference", "grouped"}:
-            raise ValueError("expert backend must be auto, reference, or grouped")
+        if backend not in VALID_EXPERT_BACKENDS:
+            raise ValueError(
+                f"expert backend must be one of {VALID_EXPERT_BACKENDS}, got {backend!r}"
+            )
+        if float(max_pad_ratio) < 1.0:
+            raise ValueError("max_pad_ratio must be >= 1.0")
         self.backend = backend
+        self.max_pad_ratio = float(max_pad_ratio)
+        self._last_expert_backend: str | None = None
+        self._last_bmm_buckets: int = 0
+        self._last_bmm_pad_ratio: float = 1.0
         # Native grouped-MM layout is [expert, input, output].
         self.w1 = nn.Parameter(torch.empty(self.experts, self.hidden_dim, self.inner_dim))
         self.w2 = nn.Parameter(torch.empty(self.experts, self.inner_dim, self.hidden_dim))
@@ -263,6 +352,137 @@ class ReLU2MLPExpertGroup(nn.Module):
         else:
             nn.init.normal_(self.w2, mean=0.0, std=0.02)
 
+    @property
+    def last_backend(self) -> str | None:
+        return self._last_expert_backend
+
+    def _resolve_compute_dtype(
+        self,
+        device_type: str,
+        input_dtype: torch.dtype,
+    ) -> torch.dtype:
+        if device_type == "cuda" and torch.is_autocast_enabled("cuda"):
+            return torch.get_autocast_dtype("cuda")
+        if device_type == "cpu" and torch.is_autocast_enabled("cpu"):
+            return torch.get_autocast_dtype("cpu")
+        return input_dtype
+
+    def _grouped_check(
+        self,
+        device: torch.device,
+        compute_dtype: torch.dtype,
+        *,
+        is_fake_or_meta: bool = False,
+        inputs: Tensor | None = None,
+        offsets: Tensor | None = None,
+        require_offsets: bool = True,
+        strict_auto: bool = False,
+    ) -> tuple[bool, str | None]:
+        if require_offsets and offsets is None:
+            return False, "grouped expert execution requires expert offsets"
+        if compute_dtype not in {torch.float32, torch.float16, torch.bfloat16}:
+            return False, f"grouped expert execution does not support dtype {compute_dtype}"
+        if strict_auto and compute_dtype != torch.bfloat16:
+            return False, f"auto grouped selection requires bfloat16, got {compute_dtype}"
+        if device.type == "cuda" and compute_dtype != torch.bfloat16:
+            return False, f"CUDA grouped_mm requires bfloat16, got {compute_dtype}"
+        elem_size = torch.tensor([], dtype=compute_dtype).element_size()
+        if (self.hidden_dim * elem_size) % 16 != 0 or (self.inner_dim * elem_size) % 16 != 0:
+            return (
+                False,
+                "grouped expert execution requires 16-byte aligned hidden_dim and inner_dim "
+                f"(hidden_dim={self.hidden_dim}, inner_dim={self.inner_dim}, dtype={compute_dtype})",
+            )
+        if inputs is not None and inputs.dtype == compute_dtype:
+            if (inputs.stride(-2) * elem_size) % 16 != 0:
+                return False, "grouped expert execution requires 16-byte aligned input row stride"
+        if self.w1.dtype == compute_dtype:
+            if (self.w1.stride(-2) * elem_size) % 16 != 0:
+                return False, "grouped expert execution requires 16-byte aligned w1 stride"
+        if self.w2.dtype == compute_dtype:
+            if (self.w2.stride(-2) * elem_size) % 16 != 0:
+                return False, "grouped expert execution requires 16-byte aligned w2 stride"
+        if is_fake_or_meta:
+            if compute_dtype != torch.bfloat16:
+                return False, f"meta/fake grouped_mm requires bfloat16, got {compute_dtype}"
+            return True, None
+        return _probe_grouped_mm(device.type, device.index, compute_dtype)
+
+    def _grouped_runnable(self, inputs: Tensor, offsets: Tensor | None) -> bool:
+        """Whether native ``torch._grouped_mm`` can run for ``inputs`` and ``offsets``."""
+        compute_dtype = self._resolve_compute_dtype(inputs.device.type, inputs.dtype)
+        ok, _ = self._grouped_check(
+            inputs.device,
+            compute_dtype,
+            is_fake_or_meta=_is_fake_or_meta(inputs),
+            inputs=inputs,
+            offsets=offsets,
+            require_offsets=True,
+            strict_auto=False,
+        )
+        return ok
+
+    def _grouped_supported(self, inputs: Tensor, offsets: Tensor | None) -> bool:
+        """Whether ``backend='auto'`` may select native ``torch._grouped_mm``."""
+        compute_dtype = self._resolve_compute_dtype(inputs.device.type, inputs.dtype)
+        ok, _ = self._grouped_check(
+            inputs.device,
+            compute_dtype,
+            is_fake_or_meta=_is_fake_or_meta(inputs),
+            inputs=inputs,
+            offsets=offsets,
+            require_offsets=True,
+            strict_auto=True,
+        )
+        return ok
+
+    def validate_backend(
+        self,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> str:
+        """Validate the configured backend before training and return the resolved backend."""
+        resolved_device = self.w1.device if device is None else torch.device(device)
+        base_dtype = self.w1.dtype if dtype is None else dtype
+        compute_dtype = self._resolve_compute_dtype(resolved_device.type, base_dtype)
+        is_meta = resolved_device.type == "meta"
+        if self.backend == "grouped":
+            ok, reason = self._grouped_check(
+                resolved_device,
+                compute_dtype,
+                is_fake_or_meta=is_meta,
+                require_offsets=False,
+                strict_auto=False,
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"grouped expert execution is unsupported ({reason}); "
+                    "select backend='reference', backend='bmm', or backend='auto'"
+                )
+            return "grouped"
+        if self.backend == "bmm":
+            if compute_dtype not in {torch.float32, torch.float16, torch.bfloat16, torch.float64}:
+                raise RuntimeError(
+                    f"bmm expert execution does not support dtype {compute_dtype}; "
+                    "select backend='reference'"
+                )
+            return "bmm"
+        if self.backend == "reference":
+            return "reference"
+        ok, _ = self._grouped_check(
+            resolved_device,
+            compute_dtype,
+            is_fake_or_meta=is_meta,
+            require_offsets=False,
+            strict_auto=True,
+        )
+        if ok:
+            return "grouped"
+        if compute_dtype in {torch.float32, torch.float16, torch.bfloat16, torch.float64}:
+            return "bmm"
+        return "reference"
+
     def forward_expert(self, expert: int, inputs: Tensor) -> Tensor:
         compute = inputs.to(self.accumulation_dtype)
         hidden = compute @ self.w1[expert].to(self.accumulation_dtype)
@@ -270,88 +490,194 @@ class ReLU2MLPExpertGroup(nn.Module):
         output = hidden @ self.w2[expert].to(self.accumulation_dtype)
         return output.to(inputs.dtype)
 
-    def _grouped_runnable(self, inputs: Tensor, offsets: Tensor | None) -> bool:
-        """What the eager ``torch._grouped_mm`` kernel actually accepts."""
-        return (
-            offsets is not None
-            and inputs.dtype in {torch.float32, torch.float16, torch.bfloat16}
-            and (not inputs.is_cuda or inputs.dtype == torch.bfloat16)
-            and inputs.stride(-2) * inputs.element_size() % 16 == 0
-            and self.w1.stride(-2) * self.w1.element_size() % 16 == 0
-            and self.w2.stride(-2) * self.w2.element_size() % 16 == 0
-        )
-
-    def _grouped_supported(self, inputs: Tensor, offsets: Tensor | None) -> bool:
-        """What ``auto`` is allowed to choose on its own -- a stricter question.
-
-        ``torch._grouped_mm`` has two contracts that disagree: the eager kernel
-        takes FP32 on CPU, while its meta/fake kernel refuses anything but BF16
-        ("Expected inputs of BF16 type"). So an FP32 MoE that ``auto`` sent down
-        the grouped path runs fine right up until something propagates fake
-        tensors through it -- conformance checks, meta-device construction,
-        full-graph compilation -- and then dies. A silent default has to be
-        right in every mode the component will be evaluated in, not just the one
-        it was tried in, so ``auto`` agrees with the narrower contract.
-
-        This gives up nothing where it counts: BF16 is the training dtype on the
-        accelerators that have a grouped kernel worth using, so the fused path
-        still fires there. An explicit ``backend="grouped"`` is a different
-        statement -- the caller has taken responsibility for the mode they run
-        in -- and is still held only to what the eager kernel accepts.
-        """
-        return self._grouped_runnable(inputs, offsets) and inputs.dtype == torch.bfloat16
-
     def forward_grouped(self, inputs: Tensor, offsets: Tensor) -> Tensor:
+        compute_dtype = self._resolve_compute_dtype(inputs.device.type, inputs.dtype)
+        a = inputs.to(compute_dtype)
+        if not a.is_contiguous():
+            a = a.contiguous()
+        w1 = self.w1.to(compute_dtype)
+        if not w1.is_contiguous():
+            w1 = w1.contiguous()
+        w2 = self.w2.to(compute_dtype)
+        if not w2.is_contiguous():
+            w2 = w2.contiguous()
         ends = offsets[1:].to(dtype=torch.int32)
         # CUDA grouped GEMM requires its output to match the activation dtype
         # on supported low-precision kernels; keep both GEMMs on that contract.
-        output_dtype = inputs.dtype if inputs.is_cuda else self.accumulation_dtype
-        if not _has_grouped_mm(inputs.device.type):
-            # This PyTorch build has no grouped-MM kernel for the device (torch
-            # 2.8 has none on CPU): the same per-expert products, one GEMM each.
-            return self._forward_grouped_loop(inputs, offsets, output_dtype)
+        output_dtype = compute_dtype if inputs.is_cuda else self.accumulation_dtype
         first = torch._grouped_mm(
-            inputs,
-            self.w1,
+            a,
+            w1,
             offs=ends,
             out_dtype=output_dtype,
         )
-        hidden = F.relu(first).square().to(output_dtype)
+        hidden = F.relu(first).square().to(compute_dtype)
         output = torch._grouped_mm(
             hidden,
-            self.w2,
+            w2,
             offs=ends,
             out_dtype=output_dtype,
         )
+        self._last_expert_backend = "grouped"
         return output.to(inputs.dtype)
 
-    def _forward_grouped_loop(self, inputs: Tensor, offsets: Tensor, output_dtype) -> Tensor:
+    def _plan_bmm_buckets(
+        self, offsets: Tensor
+    ) -> list[list[tuple[int, int, int]]]:
+        """Group active experts with similar token counts into padded BMM buckets.
+
+        Each bucket is a list of ``(expert_index, start_row, token_count)`` sorted
+        by ``expert_index``, with ``max_count <= ceil(min_count * max_pad_ratio)``
+        so padding overhead is strictly bounded even under skewed routing.
+        """
         bounds = [int(v) for v in offsets.tolist()]
-        output = inputs.new_empty((inputs.shape[0], self.hidden_dim), dtype=output_dtype)
+        active: list[tuple[int, int, int]] = []
         for expert in range(self.experts):
             start, stop = bounds[expert], bounds[expert + 1]
-            if stop <= start:
-                continue
-            rows = inputs[start:stop].to(output_dtype)
-            hidden = F.relu(rows @ self.w1[expert].to(output_dtype)).square()
-            output[start:stop] = hidden @ self.w2[expert].to(output_dtype)
-        return output.to(inputs.dtype)
+            count = stop - start
+            if count > 0:
+                active.append((expert, start, count))
+        if not active:
+            return []
+        active.sort(key=lambda item: item[2])
+        buckets: list[list[tuple[int, int, int]]] = []
+        current: list[tuple[int, int, int]] = [active[0]]
+        min_count = active[0][2]
+        limit = max(min_count, math.ceil(min_count * self.max_pad_ratio))
+        for item in active[1:]:
+            if item[2] <= limit:
+                current.append(item)
+            else:
+                current.sort(key=lambda entry: entry[0])
+                buckets.append(current)
+                current = [item]
+                min_count = item[2]
+                limit = max(min_count, math.ceil(min_count * self.max_pad_ratio))
+        current.sort(key=lambda entry: entry[0])
+        buckets.append(current)
+        return buckets
 
-    def forward_dispatched(
-        self, inputs: Tensor, expert_ids: Tensor, offsets: Tensor | None = None
-    ) -> Tensor:
-        grouped = self.backend == "grouped" or (
-            self.backend == "auto" and self._grouped_supported(inputs, offsets)
-        )
-        if grouped:
-            if offsets is None:
-                raise ValueError("grouped expert execution requires expert offsets")
-            if not self._grouped_runnable(inputs, offsets):
-                raise RuntimeError(
-                    "grouped expert execution is unsupported for this dtype/stride; "
-                    "select backend='reference' explicitly"
+    def forward_bmm(self, inputs: Tensor, offsets: Tensor) -> Tensor:
+        """Execute active experts in bounded-padding ``torch.bmm`` buckets."""
+        if inputs.shape[0] == 0:
+            self._last_expert_backend = "bmm"
+            self._last_bmm_buckets = 0
+            self._last_bmm_pad_ratio = 1.0
+            return inputs.new_empty((0, self.hidden_dim))
+
+        compute_dtype = self._resolve_compute_dtype(inputs.device.type, inputs.dtype)
+        buckets = self._plan_bmm_buckets(offsets)
+        if not buckets:
+            self._last_expert_backend = "bmm"
+            self._last_bmm_buckets = 0
+            self._last_bmm_pad_ratio = 1.0
+            return torch.zeros_like(inputs)
+
+        device = inputs.device
+        total_active = 0
+        total_padded = 0
+        output = inputs.new_zeros((inputs.shape[0], self.hidden_dim), dtype=inputs.dtype)
+        single_bucket = len(buckets) == 1
+
+        for bucket in buckets:
+            k = len(bucket)
+            if k == 1:
+                expert, start, count = bucket[0]
+                stop = start + count
+                total_active += count
+                total_padded += count
+                rows = inputs[start:stop].to(compute_dtype)
+                hidden = F.relu(rows @ self.w1[expert].to(compute_dtype)).square()
+                vals = (hidden @ self.w2[expert].to(compute_dtype)).to(inputs.dtype)
+                if single_bucket and start == 0 and stop == inputs.shape[0]:
+                    self._last_expert_backend = "bmm"
+                    self._last_bmm_buckets = 1
+                    self._last_bmm_pad_ratio = 1.0
+                    return vals
+                idx = torch.arange(start, stop, device=device, dtype=torch.long)
+                output = output.index_copy(0, idx, vals)
+                continue
+
+            pad_len = max(count for _, _, count in bucket)
+            bucket_tokens = sum(count for _, _, count in bucket)
+            total_active += bucket_tokens
+            total_padded += k * pad_len
+
+            all_in_order = k == self.experts and all(
+                bucket[i][0] == i for i in range(k)
+            )
+            if all_in_order:
+                w1_b = self.w1.to(compute_dtype)
+                w2_b = self.w2.to(compute_dtype)
+            else:
+                expert_ids_t = torch.tensor(
+                    [expert for expert, _, _ in bucket],
+                    device=device,
+                    dtype=torch.long,
                 )
-            return self.forward_grouped(inputs, offsets)
+                w1_b = self.w1.index_select(0, expert_ids_t).to(compute_dtype)
+                w2_b = self.w2.index_select(0, expert_ids_t).to(compute_dtype)
+
+            uniform = all(count == pad_len for _, _, count in bucket)
+            contiguous = uniform and all(
+                bucket[i][1] + pad_len == bucket[i + 1][1] for i in range(k - 1)
+            )
+            if contiguous:
+                first_start = bucket[0][1]
+                last_stop = first_start + k * pad_len
+                padded = (
+                    inputs[first_start:last_stop]
+                    .to(compute_dtype)
+                    .reshape(k, pad_len, self.hidden_dim)
+                )
+                hidden = F.relu(torch.bmm(padded, w1_b)).square()
+                out_vals = torch.bmm(hidden, w2_b).reshape(k * pad_len, self.hidden_dim).to(inputs.dtype)
+                if single_bucket and first_start == 0 and last_stop == inputs.shape[0]:
+                    self._last_expert_backend = "bmm"
+                    self._last_bmm_buckets = 1
+                    self._last_bmm_pad_ratio = 1.0
+                    return out_vals
+                idx = torch.arange(first_start, last_stop, device=device, dtype=torch.long)
+                output = output.index_copy(0, idx, out_vals)
+                continue
+
+            lengths = torch.tensor(
+                [count for _, _, count in bucket], device=device, dtype=torch.long
+            )
+            starts_t = torch.tensor(
+                [start for _, start, _ in bucket], device=device, dtype=torch.long
+            )
+            slot_ids = torch.repeat_interleave(
+                torch.arange(k, device=device, dtype=torch.long), lengths
+            )
+            bucket_offs = torch.cumsum(lengths, 0) - lengths
+            intra = torch.arange(bucket_tokens, device=device, dtype=torch.long) - torch.repeat_interleave(
+                bucket_offs, lengths
+            )
+            src_indices = torch.repeat_interleave(starts_t, lengths) + intra
+            dst_indices = slot_ids * pad_len + intra
+
+            gathered = inputs.index_select(0, src_indices).to(compute_dtype)
+            padded = (
+                inputs.new_zeros((k * pad_len, self.hidden_dim), dtype=compute_dtype)
+                .index_copy(0, dst_indices, gathered)
+                .view(k, pad_len, self.hidden_dim)
+            )
+            hidden = F.relu(torch.bmm(padded, w1_b)).square()
+            out_padded = torch.bmm(hidden, w2_b)
+            unpacked = (
+                out_padded.view(k * pad_len, self.hidden_dim)
+                .index_select(0, dst_indices)
+                .to(inputs.dtype)
+            )
+            output = output.index_copy(0, src_indices, unpacked)
+
+        self._last_expert_backend = "bmm"
+        self._last_bmm_buckets = len(buckets)
+        self._last_bmm_pad_ratio = total_padded / max(1, total_active)
+        return output
+
+    def forward_reference(self, inputs: Tensor, expert_ids: Tensor) -> Tensor:
         output = torch.zeros_like(inputs)
         for expert in range(self.experts):
             positions = torch.nonzero(expert_ids == expert, as_tuple=False).flatten()
@@ -359,7 +685,63 @@ class ReLU2MLPExpertGroup(nn.Module):
                 continue
             values = self.forward_expert(expert, inputs.index_select(0, positions))
             output.index_copy_(0, positions, values)
+        self._last_expert_backend = "reference"
         return output
+
+    def forward_dispatched(
+        self, inputs: Tensor, expert_ids: Tensor, offsets: Tensor | None = None
+    ) -> Tensor:
+        compute_dtype = self._resolve_compute_dtype(inputs.device.type, inputs.dtype)
+        is_fake = _is_fake_or_meta(inputs)
+
+        if self.backend == "grouped":
+            if offsets is None:
+                raise ValueError("grouped expert execution requires expert offsets")
+            ok, reason = self._grouped_check(
+                inputs.device,
+                compute_dtype,
+                is_fake_or_meta=is_fake,
+                inputs=inputs,
+                offsets=offsets,
+                require_offsets=True,
+                strict_auto=False,
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"grouped expert execution is unsupported ({reason}); "
+                    "select backend='reference' or backend='bmm' explicitly"
+                )
+            return self.forward_grouped(inputs, offsets)
+
+        if self.backend == "bmm":
+            if offsets is None:
+                raise ValueError("bmm expert execution requires expert offsets")
+            if compute_dtype not in {torch.float32, torch.float16, torch.bfloat16, torch.float64}:
+                raise RuntimeError(
+                    f"bmm expert execution does not support dtype {compute_dtype}; "
+                    "select backend='reference' explicitly"
+                )
+            return self.forward_bmm(inputs, offsets)
+
+        if self.backend == "reference":
+            return self.forward_reference(inputs, expert_ids)
+
+        # backend == "auto": grouped -> bmm -> reference
+        if offsets is not None:
+            ok, _ = self._grouped_check(
+                inputs.device,
+                compute_dtype,
+                is_fake_or_meta=is_fake,
+                inputs=inputs,
+                offsets=offsets,
+                require_offsets=True,
+                strict_auto=True,
+            )
+            if ok:
+                return self.forward_grouped(inputs, offsets)
+            if compute_dtype in {torch.float32, torch.float16, torch.bfloat16, torch.float64}:
+                return self.forward_bmm(inputs, offsets)
+        return self.forward_reference(inputs, expert_ids)
 
     def __len__(self) -> int:
         return self.experts
@@ -406,6 +788,21 @@ class ExpertParallelExpertGroup(nn.Module):
 
     def __len__(self) -> int:
         return self.experts
+
+    @property
+    def last_backend(self) -> str | None:
+        return getattr(self.local_group, "last_backend", None)
+
+    def validate_backend(
+        self,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> str | None:
+        validator = getattr(self.local_group, "validate_backend", None)
+        if validator is None:
+            return None
+        return validator(device=device, dtype=dtype)
 
     def forward_dispatched(
         self,
@@ -551,7 +948,7 @@ class SparseMoEComponent(nn.Module):
         if getattr(router, "experts", None) != self.experts:
             raise ValueError("router and expert group disagree on expert count")
 
-    def _compute(self, value: Tensor) -> ComponentOutput:
+    def _compute(self, value: Tensor, *, compute_reports: bool = True) -> ComponentOutput:
         if value.shape[-1] != self.hidden_dim:
             raise ValueError(
                 f"SparseMoEComponent expected H={self.hidden_dim}, received {value.shape[-1]}"
@@ -578,36 +975,47 @@ class SparseMoEComponent(nn.Module):
         if self.residual:
             combined = residual_items + combined
 
-        counts = dispatch.counts
-        shares = counts.float() / counts.sum().clamp_min(1)
-        nonzero = shares.clamp_min(torch.finfo(shares.dtype).tiny)
-        entropy = (
-            shares.new_ones(())
-            if self.experts == 1
-            else -(shares * nonzero.log()).sum() / math.log(self.experts)
-        )
-        cold = (counts == 0).sum()
-        selected_confidence = torch.gather(routed.probabilities, 1, routed.expert_indices).mean()
-        norms = expert_values.float().norm(dim=-1)
-        norm_sums = torch.zeros(self.experts, device=value.device).index_add_(
-            0, dispatch.sorted_experts, norms
-        )
-        norm_means = norm_sums / counts.clamp_min(1)
-        differentiation = norm_means.std(unbiased=False) / norm_means.mean().clamp_min(
-            torch.finfo(norm_means.dtype).tiny
-        )
-        reports = (
-            counts,
-            shares,
-            entropy,
-            cold,
-            shares.max(),
-            shares.min(),
-            selected_confidence,
-            differentiation,
-            counts.sum(),
-            counts.new_zeros(()),
-        )
+        if not compute_reports:
+            return ComponentOutput(
+                combined.reshape(original_shape),
+                (routed.balance_loss,),
+                (),
+                (),
+            )
+
+        with torch.no_grad():
+            counts = dispatch.counts
+            shares = counts.float() / counts.sum().clamp_min(1)
+            nonzero = shares.clamp_min(torch.finfo(shares.dtype).tiny)
+            entropy = (
+                shares.new_ones(())
+                if self.experts == 1
+                else -(shares * nonzero.log()).sum() / math.log(self.experts)
+            )
+            cold = (counts == 0).sum()
+            selected_confidence = torch.gather(
+                routed.probabilities, 1, routed.expert_indices
+            ).mean()
+            norms = expert_values.detach().float().norm(dim=-1)
+            norm_sums = torch.zeros(self.experts, device=value.device).index_add_(
+                0, dispatch.sorted_experts, norms
+            )
+            norm_means = norm_sums / counts.clamp_min(1)
+            differentiation = norm_means.std(unbiased=False) / norm_means.mean().clamp_min(
+                torch.finfo(norm_means.dtype).tiny
+            )
+            reports = (
+                counts,
+                shares,
+                entropy,
+                cold,
+                shares.max(),
+                shares.min(),
+                selected_confidence,
+                differentiation,
+                counts.sum(),
+                counts.new_zeros(()),
+            )
         return ComponentOutput(
             combined.reshape(original_shape),
             (routed.balance_loss,),
@@ -616,7 +1024,7 @@ class SparseMoEComponent(nn.Module):
         )
 
     def forward(self, value: Tensor, *, with_terms: bool = False):
-        result = self._compute(value)
+        result = self._compute(value, compute_reports=with_terms)
         return result if with_terms else cast(Tensor, result.value)
 
     def forward_with_terms(self, value: Tensor) -> ComponentOutput:
@@ -626,6 +1034,21 @@ class SparseMoEComponent(nn.Module):
         action = getattr(self.router, "post_optimizer_step", None)
         if action is not None:
             action()
+
+    @property
+    def last_backend(self) -> str | None:
+        return getattr(self.expert_group, "last_backend", None)
+
+    def validate_backend(
+        self,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> str | None:
+        validator = getattr(self.expert_group, "validate_backend", None)
+        if validator is None:
+            return None
+        return validator(device=device, dtype=dtype)
 
 
 __all__ = [

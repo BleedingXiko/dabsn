@@ -207,12 +207,20 @@ def _check_fingerprint(memory: DABSNMemory, model: DABSNSequenceLM) -> None:
         raise ValueError("Capacity memory exists but the model has Capacity disabled")
     if capacity is not None and (
         not isinstance(features, Tensor) or not features.is_floating_point()
-        or features.shape != (memory.batch_size, capacity.size)
+        or features.shape != capacity.feature_shape(memory.batch_size)
     ):
         raise ValueError("Capacity memory features do not match the model")
     if not memory.fingerprint:
         return
     observed = dict(memory.fingerprint)
+    observed_layer = observed.get("layer")
+    if isinstance(observed_layer, dict) and isinstance(observed_layer.get("capacity"), dict):
+        layer_copy = dict(observed_layer)
+        cap_copy = dict(observed_layer["capacity"])
+        cap_copy.setdefault("capacity_ratio", None)
+        cap_copy.setdefault("activation", "tanh")
+        layer_copy["capacity"] = cap_copy
+        observed["layer"] = layer_copy
     if observed != expected:
         mismatched = [
             f"{key}: memory={observed.get(key)!r} model={value!r}"
