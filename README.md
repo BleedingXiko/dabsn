@@ -17,8 +17,8 @@ The layer trains with ordinary backpropagation through time (BPTT) or with
 online temporal credit, which carries learning state beyond the retained
 computation graph. Optional **Capacity** adds a bank of learned recurrent
 features, dense or sparse. Native CPU and CUDA kernels cover forward and
-backward. Models are ordinary `torch.nn.Module` objects; applications own their
-training loops, data, optimizers, and schedules.
+backward. Models are ordinary `torch.nn.Module` objects. Applications run the
+training loop and choose the data, optimizer settings, and schedule.
 
 ## Install
 
@@ -35,6 +35,9 @@ runs in place of the persistent one. The pins and sm_75 kernel compilation were
 tested; physical T4 execution was not.
 
 ## Quick start
+
+For training, see the [training guide](docs/training.md) for optimizer setup,
+memory-efficient cross-entropy, online credit, AMP, and distributed checkpoints.
 
 ### Memory for an existing transformer
 
@@ -78,8 +81,7 @@ optimizer.step()
 ```
 
 The same constructor takes `temporal_credit="online"`, `capacity=...`,
-`tie_embeddings=True`, and a downstream `mlp_ratio` or `moe`. The `pretrain`
-CLI command trains this model on a memory-mapped token corpus with exact resume.
+`tie_embeddings=True`, and a downstream `mlp_ratio` or `moe`.
 
 ### A block with sparse Capacity
 
@@ -198,8 +200,34 @@ queries and extensions over exact admitted-event pages, with no fixed top-k,
 eviction, or lossy compression. This `.dmem` path currently supports
 incremental queries with seq Read.
 
-See [online training, exact resume, and prepared memory](docs/online-temporal-credit-and-prepared-memory.md)
+See [online training and inference state](docs/online-temporal-credit-and-prepared-memory.md)
 for executable examples and state ownership.
+
+### Command-line inference
+
+`dabsn infer --checkpoint model.safetensors --data inputs.pt --output outputs.pt`
+runs a forward pass on the `inputs` tensor in a PyTorch data file. The output
+is a tensor. A sequence input can also supply a `positions` tensor shaped
+`[positions]` or `[batch, positions]` to project selected positions.
+
+For a language model with `seq` Read, pass a nonempty `[batch, tokens]`
+integer `inputs` tensor and request generation on one device:
+
+```bash
+dabsn infer --checkpoint lm.safetensors --data prompts.pt --output completions.pt \
+  --max-new-tokens 64
+```
+
+The CLI ingests the prompt once, then advances the inference state with one
+token at a time. That state includes the recurrent state, any Capacity state,
+and the prepared admitted memory bank. The output contains only new token IDs.
+Decoding is greedy by default. Use `--temperature` and `--seed` for sampling. Repeat
+`--eos-token-id` for each stop token. Finished rows repeat their own stop
+token as padding until the batch stops. Use the tokenizer
+associated with the checkpoint to encode prompts and decode the result.
+
+For Python applications decoding prompts of different lengths together, see
+[variable-length CUDA decoding](docs/online-temporal-credit-and-prepared-memory.md#variable-length-cuda-decoding).
 
 ## Native execution and speed
 
@@ -258,7 +286,7 @@ Atomic SafeTensors checkpoints preserve the layer configuration and weights.
 Registered external experts require explicit trust when loading. Optimizer and
 carried training state are stored separately.
 
-Distributed support includes DDP, FSDP wrapped at the DABSN block, tensor
+Distributed support includes DDP, FSDP and FSDP2 sharding at the DABSN block, tensor
 parallelism over recurrent state units, and expert parallelism. Pipeline and
 context parallelism do not ship. `setup_distributed` runs one tiny all-reduce
 across the workers before training. If they cannot reach each other, it raises
@@ -266,12 +294,9 @@ across the workers before training. If they cannot reach each other, it raises
 On cloud PCIe GPUs the fix it names is usually `NCCL_P2P_DISABLE=1`; leave
 peer-to-peer on for NVLink nodes.
 
-The library also supplies sharded training checkpoints, export, gradient
-verification, and distributed gradient clipping. The `train`, `pretrain`, and
-`finetune` CLI commands are convenience examples. See the
-[runtime and persistence contracts](ARCHITECTURE.md#runtime-contract),
-[distributed execution](ARCHITECTURE.md#distributed-execution), and
-`dabsn --help`.
+Use the Python APIs in the [training guide](docs/training.md) for training and
+the [persistence contract](ARCHITECTURE.md#persistence-contract) for checkpoint
+formats. The CLI supports inference, evaluation, export, and diagnostics.
 
 ## Papers
 

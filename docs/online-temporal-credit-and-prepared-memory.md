@@ -19,22 +19,21 @@ preserve row-local online eligibility traces.
 ```python
 import torch
 from dabsn import CapacityConfig, DABSNSequenceLM, initial_online_temporal_state
-from dabsn.runtime import train_step
+from dabsn.runtime import build_training_optimizer, train_step
 
 model = DABSNSequenceLM(
     vocab=257, hidden_dim=64, state_dim=48,
     temporal_credit="online",
     capacity=CapacityConfig(mode="sparse", size=64, active_units=8),
 )
-optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+optimizer = build_training_optimizer(model, lr=1e-4)
 state = initial_online_temporal_state(
     model, 2, device="cpu", dtype=torch.float32,
     stream_policy="reset_each_batch", stream_ids=(0, 1),
     temporal_chunk_size=16,
 )
-ids = torch.randint(0, 257, (2, 64))
-targets = torch.randint(0, 257, (2, 64))
-loss, state = train_step(model, ids, targets, optimizer,
+ids = torch.randint(0, model.vocab, (2, 65))
+loss, state = train_step(model, ids[:, :-1], ids[:, 1:], optimizer,
                          temporal_state=state, temporal_chunk_size=16)
 state.assert_checkpointable()
 ```
@@ -42,8 +41,8 @@ state.assert_checkpointable()
 Field and hybrid online training use one chunk per completed field. Read uses
 all positions in the field for admission.
 
-The example optimizer is a synthetic API demonstration, not a research training
-recommendation. No clipping is implicitly added by selecting online credit.
+The example uses synthetic token IDs. See the [training guide](training.md)
+for optimizer groups, accumulation, and optional gradient clipping.
 
 `reset_each_batch` is for independent shuffled windows. `carry_lanes` requires
 stable stream IDs and explicit resets when a lane changes stream. Eligibility
@@ -79,17 +78,21 @@ the structured credit rule.
 ## Prepared carried-memory inference
 
 ```python
-from dabsn.memory import (ingest, prepare_for_inference, forward_with_memory,
-                   save_prepared, load_prepared)
+import torch
 
-model.eval()
-raw_memory = ingest(model, ids)
-prepared = prepare_for_inference(model, raw_memory, page_size=256)
-logits, unchanged = forward_with_memory(model, ids[:, :1], prepared)
-assert unchanged is prepared  # default extend=False
-logits, extended = forward_with_memory(model, ids[:, :1], prepared, extend=True)
-save_prepared(extended, "new-memory-v2.dmem")
-restored = load_prepared("new-memory-v2.dmem", model=model)
+from dabsn import DABSNSequenceLM
+from dabsn.memory import forward_with_memory, ingest, load_prepared, prepare_for_inference, save_prepared
+
+model = DABSNSequenceLM(vocab=257, hidden_dim=64, state_dim=48).eval()
+ids = torch.randint(0, model.vocab, (2, 16))
+with torch.no_grad():
+    raw_memory = ingest(model, ids[:, :-1])
+    prepared = prepare_for_inference(model, raw_memory, page_size=256)
+    logits, unchanged = forward_with_memory(model, ids[:, -1:], prepared)
+    assert unchanged is prepared  # default extend=False
+    logits, extended = forward_with_memory(model, ids[:, -1:], prepared, extend=True)
+save_prepared(extended, "prepared.dmem")
+restored = load_prepared("prepared.dmem", model=model)
 ```
 
 Prepared carried memory uses seq Read for incremental queries.
@@ -103,15 +106,17 @@ only touched pages; non-extending queries preserve the input memory.
 Each page computes the query/content score once and reuses it for the short,
 permanent, and induction reads. Stable softmax merging and query tiling bound
 score workspace. The registered inference operator is
-`dabsn::prepared_admitted_page`; it has a FakeTensor implementation and no
-training backward. The existing training read is unchanged and remains
-quadratic. No ANN, fixed top-k, eviction, or lossy compression was added.
+`dabsn::prepared_admitted_page`; it has a FakeTensor implementation and is
+inference-only. A read over `T` query positions and `N` admitted entries has
+work proportional to `T × N`. The bank retains all admitted entries exactly.
 
 Prepared memory is detached inference state. Its baked admission/read-parameter
 identity must match the model. Normal parameter updates invalidate that identity;
 do not mutate parameters through `.data`, which bypasses PyTorch version tracking.
-Legacy v1 files load as before. v2 files use `load_prepared`. Preparation never
-overwrites v1. `save_prepared` atomically refuses an existing destination unless
+Use `dabsn.memory.load` for raw `dabsn_memory_v1` and `dabsn_memory_v2` state.
+Use `load_prepared` for `dabsn_prepared_memory_v2` and
+`dabsn_prepared_memory_v3`. The newer version in each pair carries Capacity
+features. `save_prepared` atomically refuses an existing destination unless
 `overwrite=True` is explicitly passed.
 
 Capacity is real, not a kernel setting: at width 4096, 1,048,576 committed events
@@ -119,3 +124,46 @@ require over 16 GiB for two FP16 value vectors per event plus metadata, before
 preparation/query workspace. That all-admitted case cannot fit a 16-GiB T4.
 Sparse admission can fit a million-event history with fewer committed events;
 that is a different capacity measurement, not evidence for the dense worst case.
+
+## Variable-length CUDA decoding
+
+Use `make_batched_graphed_decoder` for a fixed batch of sequence-language-model
+prompts with different lengths. Process each `[1, tokens]` prompt independently
+and keep its raw `DABSNMemory`. The decoder copies each bank into fixed-width
+storage, tracks a write position per lane, and masks unused slots. `step`
+advances all lanes with one CUDA graph replay. The recurrent state, long-read
+state, and optional Capacity features all stay per lane.
+
+```python
+import torch
+
+from dabsn.memory import forward_with_memory, make_batched_graphed_decoder
+
+
+@torch.no_grad()
+def generate_batch(model, prompts, max_new_tokens):
+    # Use a seq language model in eval mode and nonempty int64 prompts on its CUDA device.
+    if max_new_tokens < 1:
+        raise ValueError("max_new_tokens must be positive")
+    prefill = [forward_with_memory(model, ids, extend=True, return_hidden=True) for ids in prompts]
+    first_scores = torch.cat([model.project_sequence(hidden[:, -1:]) for hidden, _ in prefill])
+    token = first_scores[:, 0].argmax(dim=-1, keepdim=True)
+    decoder = make_batched_graphed_decoder(
+        model, [memory for _, memory in prefill],
+        capacity=max(ids.shape[1] for ids in prompts) + max_new_tokens,
+    )
+    generated = [token]
+    for _ in range(max_new_tokens - 1):
+        token = decoder.step(token)[:, 0].argmax(dim=-1, keepdim=True)
+        generated.append(token)
+    return torch.cat(generated, dim=1)
+```
+
+The graph takes `[batch, 1]` int64 token IDs on the model's CUDA device.
+The bank capacity is the maximum slots per lane, including the prompt and
+every token fed into `step`. The longest lane determines the available number
+of steps. The output is reused by the next replay. Clone it to retain logits.
+`memories()` returns independent, unpadded batch-1 snapshots for the tokens
+already fed into the decoder. Use `make_graphed_decoder` for an existing
+equal-length batched memory. The application controls lane membership,
+sampling, and stopping. [Architecture contract](../ARCHITECTURE.md#carried-state)

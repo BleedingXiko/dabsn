@@ -276,6 +276,6 @@ __all__ = [
     "verify_gradients",
 ]
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 register_builtin_components()

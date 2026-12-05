@@ -15,17 +15,18 @@ supports four execution backends:
   expert offsets are provided, and `reference` as fallback.
 - `grouped`: native `torch._grouped_mm`, casting operands at the GEMM boundary
   under autocast while preserving master parameter precision. Fails loudly
-  before training if the runtime, device, dtype, or alignment cannot run it.
+  at backend validation or dispatch if the runtime, device, dtype, or alignment
+  cannot run it.
 - `bmm`: bucketed `torch.bmm` batching active experts with similar token counts
-  and bounded padding waste across FP32, FP16, BF16, and FP64 on all GPU
-  architectures and CPU.
-- `reference`: deterministic per-expert loop (correctness oracle).
+  and bounded padding waste. The implementation accepts FP32, FP16, BF16, and
+  FP64. Execution uses the installed PyTorch device's `torch.bmm` support.
+- `reference`: per-expert loop for comparison with the grouped implementations.
 
 Call `validate_backend(device=..., dtype=...)` before training to resolve or
 reject the configured backend early, and inspect `last_backend` after a forward
 pass to verify which backend actually executed.
 
-Every architecture choice is explicit in the provider config:
+The provider config controls:
 
 - router policy (`switch` or `aux_loss_free`);
 - top-k and expert count;
@@ -38,6 +39,9 @@ Every architecture choice is explicit in the provider config:
 Registered expert specs make attention, a whole H-native transformer, CNN,
 SSM/RWKV, another MoE, or future modules portable without DABSN source edits.
 Nested configs are bounded before provider code executes.
+
+Use BPTT for downstream MoE. For examples of including declared routing losses
+and applying post-update router hooks, see the [training guide](../training.md).
 
 `ExpertParallelExpertGroup` shards any ordinary expert group evenly across a
 process group. Its differentiable all-to-all exchange preserves every

@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import pytest
@@ -17,7 +16,6 @@ from dabsn import (
     save_sharded_training_checkpoint,
     setup_distributed,
 )
-from dabsn.cli import main as cli_main
 from dabsn.distributed import (
     DABSNSequenceModule,
     DistributedState,
@@ -227,75 +225,15 @@ def test_fsdp_requires_torchrun(monkeypatch):
         setup_distributed("fsdp", "cuda")
 
 
-def test_cli_resume_rejects_missing_model(tmp_path):
-    config = tmp_path / "model.json"
-    config.write_text(
-        json.dumps(
-            {
-                "input_dim": 4,
-                "out_dim": 3,
-                "layers": [{"hidden_dim": 7, "state_dim": 6, "read_geometry": "seq"}],
-            }
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(FileNotFoundError, match="existing checkpoint"):
-        cli_main(
-            [
-                "train",
-                "--config",
-                str(config),
-                "--data",
-                str(tmp_path / "unused.pt"),
-                "--output",
-                str(tmp_path / "missing.pt"),
-                "--backend",
-                "reference",
-                "--resume",
-            ]
-        )
-
-
-def test_cli_resume_rejects_missing_optimizer_sidecar(tmp_path):
-    config = tmp_path / "model.json"
-    config.write_text(
-        json.dumps(
-            {
-                "input_dim": 4,
-                "out_dim": 3,
-                "layers": [{"hidden_dim": 7, "state_dim": 6, "read_geometry": "seq"}],
-            }
-        ),
-        encoding="utf-8",
-    )
-    data = tmp_path / "data.pt"
-    torch.save(
-        {
-            "inputs": torch.randn(2, 5, 4),
-            "targets": torch.randint(0, 3, (2, 5)),
-        },
-        data,
-    )
+def test_weights_only_checkpoint_has_no_optimizer_to_restore(tmp_path):
+    state = setup_distributed("none", "cpu")
+    model = DABSNModel(4, 3, DABSNLayerSpec(7, 6, "seq"), output_adapter="token")
     checkpoint = tmp_path / "model.safetensors"
-    save_dabsn(
-        DABSNModel(4, 3, DABSNLayerSpec(7, 6, "seq"), output_adapter="token"),
-        checkpoint,
-    )
-    with pytest.raises(FileNotFoundError, match="optimizer sidecar"):
-        cli_main(
-            [
-                "train",
-                "--config",
-                str(config),
-                "--data",
-                str(data),
-                "--output",
-                str(checkpoint),
-                "--backend",
-                "reference",
-                "--resume",
-            ]
-        )
+    save_dabsn(model, checkpoint)
+    wrapped = prepare_distributed_model(load_dabsn(checkpoint), state)
+    optimizer = torch.optim.AdamW(wrapped.parameters(), lr=1e-3)
+    assert load_distributed_optimizer(optimizer, wrapped, checkpoint, state) is None
+    assert not optimizer.state_dict()["state"]
 
 
 def test_fsdp_wrapper_contract(monkeypatch):

@@ -84,6 +84,8 @@ __all__ = [
     "extract_from_checkpoint",
     "GraphedDecoder",
     "make_graphed_decoder",
+    "BatchedGraphedDecoder",
+    "make_batched_graphed_decoder",
 ]
 
 FORMAT = "dabsn_memory_v1"
@@ -853,6 +855,188 @@ def make_graphed_decoder(
     """Capture one-token decode against ``memory`` (bank room for ``capacity``
     entries in all: carried plus generated). See :class:`GraphedDecoder`."""
     return GraphedDecoder(model, memory, capacity)
+
+
+class _BatchedDecodeState:
+    """Fixed-width bank storage and one-token advance with per-lane positions."""
+
+    @torch.no_grad()
+    def __init__(self, model: DABSNSequenceLM, memories: Sequence[DABSNMemory], capacity: int):
+        _require_seq_geometry(model)
+        if not memories:
+            raise ValueError("batched decode needs at least one prompt memory")
+        self.model = model
+        self.device = model.embed.weight.device
+        if any(not isinstance(memory, DABSNMemory) for memory in memories):
+            raise TypeError("batched decode needs raw batch-1 DABSNMemory objects")
+        self.lengths = tuple(memory.position for memory in memories)
+        self.fingerprint = fingerprint_of(model)
+        layers = []
+        for memory in memories:
+            if memory.batch_size != 1 or memory.position < 1:
+                raise ValueError("each prompt memory must contain one nonempty sequence")
+            _check_fingerprint(memory, model)
+            if memory.entries != memory.position:
+                raise ValueError("batched decode expects one bank entry per ingested token")
+            layers.append(memory.layers[0])
+        if capacity <= max(self.lengths):
+            raise ValueError("capacity must exceed the longest prompt")
+
+        def check_lane(value: Tensor, first: Tensor, shape: tuple[int, ...]) -> None:
+            if value.device != self.device or value.dtype != first.dtype or value.shape != shape:
+                raise ValueError("prompt memories must share device, per-field dtype, and model widths")
+
+        self.bank = {}
+        for key in BANK_FIELDS:
+            first = layers[0].bank[key]
+            tail = (model.layer_spec.resolved_state_dim,) if key == "write" else ()
+            storage = first.new_zeros((len(layers), capacity, *tail))
+            for lane, (layer, length) in enumerate(zip(layers, self.lengths)):
+                value = layer.bank[key]
+                check_lane(value, first, (1, length, *tail))
+                storage[lane:lane + 1, :length].copy_(value)
+            self.bank[key] = storage
+
+        def stack_field(values: Sequence[Tensor]) -> Tensor:
+            first = values[0]
+            for value in values:
+                check_lane(value, first, (1, *first.shape[1:]))
+            return torch.cat(tuple(values), dim=0)
+
+        self.core = cast(tuple[Tensor, Tensor, Tensor], tuple(
+            stack_field(parts) for parts in zip(*(layer.core for layer in layers))
+        ))
+        self.long = cast(tuple[Tensor, Tensor, Tensor], tuple(
+            stack_field(parts) for parts in zip(*(layer.long for layer in layers))
+        ))
+        self.features = (
+            None if layers[0].capacity is None else
+            stack_field([cast(Tensor, layer.capacity) for layer in layers])
+        )
+        self.filled = torch.tensor(self.lengths, device=self.device, dtype=torch.int64)
+        self.slots = torch.arange(capacity, device=self.device)
+
+    def tensors(self) -> tuple[Tensor, ...]:
+        """State to restore after graph warmup and capture."""
+        tensors = (self.filled, *self.core, *self.long)
+        return tensors if self.features is None else (*tensors, self.features)
+
+    def advance(self, ids: Tensor) -> Tensor:
+        position = self.filled[:, None]
+        valid = self.slots[None, :] <= position
+        backbone = self.model.backbone
+
+        def append(chunk: dict[str, Tensor]) -> dict[str, Tensor]:
+            for key, buffer in self.bank.items():
+                entry = chunk[key].to(buffer.dtype)
+                index = position[..., None].expand_as(entry) if entry.ndim == 3 else position
+                buffer.scatter_(1, index, entry)
+            return self.bank
+
+        hidden, _, core, long, features = _block_step(
+            backbone.layer, self.model.embed(ids), self.core, self.long, self.features, append,
+            query_start=self.filled, bank_valid_mask=valid, static_width=True,
+        )
+        for destination, value in zip((*self.core, *self.long), (*core, *long)):
+            destination.copy_(value)
+        if self.features is not None:
+            self.features.copy_(features)
+        self.filled.add_(1)
+        return self.model.project_sequence(backbone._downstream(hidden, with_terms=False))
+
+    def unpack(self, steps: int) -> list[DABSNMemory]:
+        memories = []
+        for lane, prompt_length in enumerate(self.lengths):
+            lane_slice = slice(lane, lane + 1)
+            length = prompt_length + steps
+            layer = LayerMemory(
+                bank={key: value[lane_slice, :length].clone() for key, value in self.bank.items()},
+                core=cast(tuple[Tensor, Tensor, Tensor], tuple(t[lane_slice].clone() for t in self.core)),
+                long=cast(tuple[Tensor, Tensor, Tensor], tuple(t[lane_slice].clone() for t in self.long)),
+                capacity=None if self.features is None else self.features[lane_slice].clone(),
+            )
+            memories.append(DABSNMemory([layer], length, 1, dict(self.fingerprint)))
+        return memories
+
+
+class BatchedGraphedDecoder:
+    """One CUDA replay for prompts with independent lengths and carried states.
+
+    Each call advances every lane by one token. Batch membership, model, and
+    bank capacity are fixed when the graph is captured.
+    """
+
+    @torch.inference_mode(False)
+    def __init__(self, model: DABSNSequenceLM, memories: Sequence[DABSNMemory], capacity: int):
+        from .kernels.core_persistent import cached_recurrent_operands, recurrent_cache
+        from .runtime.graph import _pin_capture_safe_recompute, _suspend_nested_scan_graphs
+
+        device = model.embed.weight.device
+        if device.type != "cuda":
+            raise ValueError("batched graphed decode requires a CUDA model and prompt memories")
+        self._state = _BatchedDecodeState(model, memories, capacity)
+        self.batch = len(self._state.lengths)
+        self.filled = self._state.filled
+        self.ids = torch.zeros((self.batch, 1), device=device, dtype=torch.int64)
+        self._steps = 0
+        self._max_steps = capacity - max(self._state.lengths)
+        snapshot = self._state.tensors()
+        saved = tuple(t.clone() for t in snapshot)
+
+        def restore() -> None:
+            for destination, initial in zip(snapshot, saved):
+                destination.copy_(initial)
+            # Each warmup writes one slot that was invalid at capture entry.
+            # The next step overwrites that same slot before reading it.
+
+        restore_scan = _suspend_nested_scan_graphs()
+        restore_recompute = _pin_capture_safe_recompute(model)
+        try:
+            with torch.cuda.device(device), torch.no_grad(), recurrent_cache():
+                current = torch.cuda.current_stream(device)
+                side = torch.cuda.Stream(device=device)
+                side.wait_stream(current)
+                with torch.cuda.stream(side):
+                    self._precast = _autocast_only_parameters(model, self._body, restore)
+                    for _ in range(2):
+                        self._body()
+                        restore()
+                current.wait_stream(side)
+                self.graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.graph):
+                    self.logits = self._body()
+                restore()
+                self._keep = cached_recurrent_operands()
+        finally:
+            for parameter, original, _ in getattr(self, "_precast_originals", []):
+                parameter.data = original
+            restore_recompute()
+            restore_scan()
+
+    def _body(self) -> Tensor:
+        return self._state.advance(self.ids)
+
+    def step(self, ids: Tensor) -> Tensor:
+        """Advance all lanes. Clone the static logits to keep them across steps."""
+        if ids.shape != self.ids.shape or ids.device != self.ids.device or ids.dtype != torch.int64:
+            raise ValueError(f"ids must be int64 {list(self.ids.shape)} on {self.ids.device}")
+        if self._steps >= self._max_steps:
+            raise RuntimeError("batched graphed decode bank capacity exhausted")
+        self.ids.copy_(ids)
+        self.graph.replay()
+        self._steps += 1
+        return self.logits
+
+    def memories(self) -> list[DABSNMemory]:
+        """Return independent, unpadded snapshots using the existing memory format."""
+        return self._state.unpack(self._steps)
+
+
+def make_batched_graphed_decoder(
+    model: DABSNSequenceLM, memories: Sequence[DABSNMemory], *, capacity: int,
+) -> BatchedGraphedDecoder:
+    """Capture one-token decode over independently ingested batch-1 memories."""
+    return BatchedGraphedDecoder(model, memories, capacity)
 
 
 def ingest(

@@ -25,10 +25,11 @@ Modules own their internal reshaping, masks, state, causality, and kernels.
 DABSN neither creates a universal attention mask nor converts layouts at a
 component boundary.
 
-Training uses `forward_with_terms()` and a fixed `ComponentOutput`. Providers
+Models with auxiliary terms expose `forward_with_terms()` and a fixed `ComponentOutput`. Providers
 statically declare auxiliary loss and report names/reductions. Lifecycle hooks
 run only after a real optimizer step, excluding accumulation microbatches and
-AMP-skipped updates.
+AMP-skipped updates when the caller uses `dabsn.runtime.apply_optimizer_step`
+or `train_step`. See the [training guide](../training.md).
 
 Use:
 

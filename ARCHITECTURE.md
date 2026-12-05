@@ -39,11 +39,10 @@ out = h + fc2(relu(fc1(mlp_rmsnorm(h))) ** 2)
 ```
 
 `skip` is identity at equal widths and a bias-free learned projection when a
-block changes width. `mlp_rmsnorm` belongs only to the MLP branch: the DABSN
-input, recurrence, read, output, and residual trunk are never normalized.
-`fc2` is zero-initialized, so the MLP branch is exactly an identity update at
-initialization. With `mlp_ratio=None`, no MLP or normalization parameters exist;
-with `residual=True` that leaves the pure `skip(x) + dabsn(x)` block.
+block changes width. `mlp_rmsnorm` normalizes only the MLP input. `fc2` is
+zero-initialized, so the MLP contributes zero at initialization.
+`mlp_ratio=None` omits the MLP and its normalization parameters. With
+`residual=True`, the block returns `skip(x) + dabsn(x)` before any downstream MoE.
 
 Each model owns one DABSN layer. In BPTT, `mlp_ratio` selects a dense MLP or
 `moe` selects sparse experts. Both use the layer's output. Online temporal
@@ -62,18 +61,18 @@ long memory are shared across all three geometries.
 
 ## Carried state
 
-`DABSNCore.forward_from_state` accepts and returns the core recurrence's budget,
-energy, and saturation tensors. This is a core-only carry boundary used by the
-reference, native CPU, and native CUDA implementations; it is not a complete
-streamed-block API. The public backbone does not currently carry the read's admitted writes,
-permanent memory, predictive expectation, retention, and long-memory state
-between separate calls. Those read states persist only within one full forward
-pass.
-
-The C++/OpenMP and Triton scans accept an external core state, return the final
-core state, and propagate gradients through that boundary. The release gate
-compares one full scan with two state-connected scans for outputs, final state,
-input gradients, initial-state gradients, and parameter gradients.
+- `DABSNCore.forward_from_state` accepts and returns budget, energy, and
+  saturation. The reference, native CPU, and native CUDA core scans propagate
+  gradients through that boundary.
+- For sequence language-model inference, `dabsn.memory.forward_with_memory`
+  accepts explicit carried state. The state includes write history or the
+  prepared admitted bank, core and long-read recurrence, and optional Capacity
+  features. Ordinary model forwards start with fresh state. The
+  [inference state guide](docs/online-temporal-credit-and-prepared-memory.md#prepared-carried-memory-inference)
+  covers serialization, independent queries, incremental decode, and CUDA
+  batches with distinct prompt lengths.
+- Online training uses explicit `OnlineTemporalState` for recurrent state,
+  eligibility, and stream identity. See the [training guide](docs/training.md).
 
 ## Provider contracts
 
@@ -85,12 +84,12 @@ A registered provider declares:
 - `ComponentCapabilities` — `eager`, `compile_fullgraph`, `dynamic_shapes`,
   `export`, `cuda_graph`, `activation_checkpoint`, `amp_fp32`, `amp_bf16`,
   `amp_fp16`, `distributed`, `streaming_state`, `world_builder`,
-  `dabsn_memory_owner`, `deterministic`, `parallel_plan`. A capability is a
-  claim the conformance kit tests, not documentation.
+  `dabsn_memory_owner`, `deterministic`, `parallel_plan`. The conformance kit
+  checks the applicable declarations for the selected device and execution mode.
 - explicit training results — loss terms, reports, and carried state are
-  returned through `ComponentOutput` and declared by arity. A component that
-  declares a loss term and returns none fails loudly; this is what keeps an
-  auxiliary loss from being silently dropped on its way to `backward()`.
+  returned through `ComponentOutput` and declared by arity. The conformance
+  check fails if the returned loss, report, or state counts differ from the
+  declarations. `train_step` adds the returned auxiliary losses to the objective.
 
 Components are produced by registered providers. A provider owns config
 validation, the contract it implies, construction, and config-schema migration.
@@ -107,11 +106,9 @@ A provider's declared capabilities are verified by a fixed matrix rather than
 trusted: `config-schema-and-build`, `dynamic-axis-contract`, `compile-fullgraph`,
 `torch-export`, `amp-bf16`, `amp-fp16`, `streaming-state-carry`,
 `determinism-declaration`, `fsdp-wrapping`, and the fake-tensor and CUDA-graph
-checks. A capability a provider does not declare is reported as a skip, never as
-a pass. Data-dependent dispatch — sparse MoE routing, where per-expert counts are
-known only at runtime — legitimately fails whole-graph tracing; that is a
-declared limitation of the component, not a framework defect, and the honest
-declaration is what keeps the matrix meaningful.
+checks. Hardware-dependent checks report a skip when the required execution
+environment is unavailable. Sparse MoE routing uses expert counts known at
+runtime and declares whole-graph tracing unsupported.
 
 ## Runtime contract
 
@@ -136,6 +133,9 @@ reductions without data atomics and support CUDA-graph capture. BPTT core GEMMs,
 fused reads, and grouped Capacity GEMMs use 16-bit operands under FP16/BF16
 autocast with FP32 accumulation. The online core retains FP32 operands and
 tapes. FP32 GEMMs follow `torch.get_float32_matmul_precision()`.
+
+See the [training guide](docs/training.md) for sparse-aware optimizer setup,
+both cross-entropy paths, precision, gradient accumulation, and update order.
 
 ### Route selection and overrides
 
@@ -202,8 +202,8 @@ registration.
   intervals, and operator traces.
 - `dabsn.checkpoint`: self-describing SafeTensors save, load, and migration.
 - `dabsn.kernels`: runtime selection, native primitives, and status reporting.
-- `dabsn.runtime`: training, evaluation, inference, export, CUDA-graph capture,
-  and gradient checks.
+- `dabsn.runtime`: training steps, optimizer and cross-entropy APIs, gradient
+  accumulation and checks, evaluation, inference, export, and CUDA-graph capture.
 - `dabsn.distributed`: DDP/FSDP setup, DABSN-block sharding, tensor and expert
   parallelism, mixed precision, gradient accumulation, portable SafeTensors
   export, and reshardable distributed training checkpoints.
@@ -217,7 +217,8 @@ Four parallelism kinds ship, and they answer different questions.
 **FSDP** runs under `torchrun` with `FULL_SHARD`, `use_orig_params=True`, and an
 auto-wrap policy over `DABSNBlock`. It shards parameters, gradients, and
 optimizer state while distributing independent batch examples across workers.
-One sequence and each wrapped block remain executable on one worker. **DDP**
+**FSDP2** uses composable `fully_shard` on the component boundaries and root
+module. **DDP**
 replicates the model and reduces gradients across batch shards.
 
 `setup_distributed` ends with a preflight: a one-element all-reduce under a

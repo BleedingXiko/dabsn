@@ -1,4 +1,4 @@
-import json
+import math
 
 import numpy as np
 import pytest
@@ -8,128 +8,37 @@ from safetensors.torch import load_file
 from dabsn import (
     DABSNLayerSpec,
     DABSNModel,
+    build_dabsn_from_config,
     inspect_dabsn,
     load_dabsn,
+    load_distributed_optimizer,
     save_dabsn,
+    save_distributed_dabsn,
+    setup_distributed,
 )
-from dabsn.cli import main as cli_main
-from dabsn.config import DABSNPretrainConfig
-from dabsn.distributed import inspect_sharded_training_checkpoint
+from dabsn.config import DABSNConfig, DABSNPretrainConfig
 from dabsn.pretrain import pretrain_next_token
-
-
-def _model_config(path):
-    path.write_text(
-        json.dumps(
-            {
-                "input_dim": 4,
-                "out_dim": 3,
-                "hidden_dim": 7, "state_dim": 6, "geometry": "seq",
-                "output_adapter": "token",
-            }
-        ),
-        encoding="utf-8",
-    )
-
-
-def _downstream_mlp_config(path):
-    path.write_text(
-        json.dumps({
-            "input_dim": 4, "hidden_dim": 4, "state_dim": 6, "out_dim": 4,
-            "geometry": "seq", "residual": True, "mlp_ratio": 2.0,
-        }),
-        encoding="utf-8",
-    )
+from dabsn.runtime import build_training_optimizer, train_step
 
 
 @pytest.mark.parametrize("capacity_mode", [None, "dense", "sparse"])
-def test_cli_trains_and_reloads_model_from_json(tmp_path, capacity_mode):
-    config = tmp_path / "model.json"
-    data = tmp_path / "model-data.pt"
+def test_python_trains_and_reloads_model_from_config(tmp_path, capacity_mode):
+    config = DABSNConfig(
+        input_dim=4, hidden_dim=4, state_dim=6, out_dim=4, geometry="seq",
+        residual=True, mlp_ratio=2.0,
+        capacity={"mode": capacity_mode, "size": 16, "active_units": 4} if capacity_mode else None,
+    )
+    model = build_dabsn_from_config(config)
+    optimizer = build_training_optimizer(model, lr=1e-3)
+    inputs = torch.randn(2, 5, 4)
+    loss = train_step(model, inputs, torch.randn_like(inputs), optimizer)
+    assert math.isfinite(loss)
     output = tmp_path / "model.safetensors"
-    _downstream_mlp_config(config)
-    if capacity_mode:
-        payload = json.loads(config.read_text())
-        payload["capacity"] = {
-            "mode": capacity_mode, "size": 16, "active_units": 4}
-        config.write_text(json.dumps(payload))
-    torch.save(
-        {
-            "inputs": torch.randn(2, 5, 4),
-            "targets": torch.randn(2, 5, 4),
-        },
-        data,
-    )
-    assert (
-        cli_main(
-            [
-                "train",
-                "--config",
-                str(config),
-                "--data",
-                str(data),
-                "--output",
-                str(output),
-                "--backend",
-                "reference",
-                "--steps",
-                "1",
-            ]
-        )
-        == 0
-    )
+    state = setup_distributed("none", "cpu")
+    save_distributed_dabsn(model, output, state, optimizer=optimizer, step=1)
     assert inspect_dabsn(output)["config"]["model_kind"] == "model"
-    restored = load_dabsn(output)
-    assert restored.forward_sequence(torch.randn(2, 3, 4)).shape == (2, 3, 4)
+    torch.testing.assert_close(load_dabsn(output).forward_sequence(inputs), model.forward_sequence(inputs))
     assert (tmp_path / "model.safetensors.optimizer.pt").is_file()
-
-
-def test_cli_sharded_model_resume_and_portable_final_export(tmp_path):
-    config = tmp_path / "model.json"
-    data = tmp_path / "model-data.pt"
-    checkpoint = tmp_path / "model-training"
-    final = tmp_path / "model-final.safetensors"
-    _downstream_mlp_config(config)
-    torch.save(
-        {
-            "inputs": torch.randn(2, 5, 4),
-            "targets": torch.randn(2, 5, 4),
-        },
-        data,
-    )
-    base = [
-        "train",
-        "--config",
-        str(config),
-        "--data",
-        str(data),
-        "--output",
-        str(checkpoint),
-        "--backend",
-        "reference",
-        "--checkpoint-mode",
-        "sharded",
-    ]
-    assert cli_main([*base, "--steps", "1"]) == 0
-    manifest = inspect_sharded_training_checkpoint(checkpoint)
-    assert manifest["config"]["model_kind"] == "model"
-    assert manifest["providers"] == []
-    assert (
-        cli_main(
-            [
-                *base,
-                "--steps",
-                "2",
-                "--resume",
-                "--final-export",
-                str(final),
-            ]
-        )
-        == 0
-    )
-    assert inspect_sharded_training_checkpoint(checkpoint)["step"] == 2
-    restored = load_dabsn(final)
-    assert restored.forward_sequence(torch.randn(2, 3, 4)).shape == (2, 3, 4)
 
 
 def test_checkpoint_is_atomic_self_describing_safetensors(tmp_path):
@@ -154,48 +63,24 @@ def test_checkpoint_is_atomic_self_describing_safetensors(tmp_path):
 
 
 def test_finetune_means_weights_in_new_optimizer_run(tmp_path):
-    data = tmp_path / "data.pt"
     source = tmp_path / "source.safetensors"
     output = tmp_path / "finetuned.safetensors"
-    torch.save(
-        {
-            "inputs": torch.randn(2, 5, 4),
-            "targets": torch.randint(0, 3, (2, 5)),
-        },
-        data,
-    )
-    model = DABSNModel(
-        4,
-        3,
-        DABSNLayerSpec(7, 6, "seq"),
-        output_adapter="token",
-    )
+    model = DABSNModel(4, 3, DABSNLayerSpec(7, 6, "seq"), output_adapter="token")
     save_dabsn(model, source)
     source_before = source.read_bytes()
-    assert (
-        cli_main(
-            [
-                "finetune",
-                "--checkpoint",
-                str(source),
-                "--data",
-                str(data),
-                "--output",
-                str(output),
-                "--backend",
-                "reference",
-                "--steps",
-                "1",
-            ]
-        )
-        == 0
-    )
+
+    finetuned = load_dabsn(source)
+    optimizer = build_training_optimizer(finetuned, lr=1e-3)
+    assert not optimizer.state_dict()["state"]
+    loss = train_step(finetuned, torch.randn(2, 5, 4), torch.randint(0, 3, (2, 5)), optimizer)
+    assert math.isfinite(loss)
+    state = setup_distributed("none", "cpu")
+    save_distributed_dabsn(finetuned, output, state, optimizer=optimizer, step=1)
     assert source.read_bytes() == source_before
-    metadata = inspect_dabsn(output)["extra"]
-    assert metadata["step"] == 1
-    assert metadata["training_kind"] == "finetune"
-    assert metadata["training_transaction"]
-    assert (tmp_path / "finetuned.safetensors.optimizer.pt").is_file()
+    restored = load_dabsn(output)
+    restored_optimizer = build_training_optimizer(restored, lr=1e-3)
+    assert load_distributed_optimizer(restored_optimizer, restored, output, state) == 1
+    assert restored_optimizer.state_dict()["state"]
 
 
 def test_pretrain_cuda_graph_flag_falls_back_cleanly_on_cpu(tmp_path):

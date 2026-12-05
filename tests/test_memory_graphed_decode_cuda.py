@@ -9,6 +9,8 @@ comparison.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
 
@@ -126,3 +128,68 @@ def test_graphed_decode_bf16_autocast_matches_eager(capacity):
     assert decoder._precast, "expected parameters pre-cast under autocast"
     assert all(p.dtype == torch.float32 for p in model.parameters())
     torch.testing.assert_close(out.float(), eager.float(), atol=3e-2, rtol=3e-2)
+
+
+SWIGLU_CAPACITY = {
+    "mode": "sparse", "size": 32, "active_units": 4, "capacity_ratio": 2.0, "activation": "swiglu",
+}
+
+
+@pytest.mark.parametrize("capacity_config", [None, SWIGLU_CAPACITY])
+@torch.no_grad()
+def test_batched_graphed_decode_matches_single_lane_with_dirty_tail(capacity_config):
+    model = _model("seq:96:64", capacity_config)
+    if capacity_config is not None:
+        model.backbone.layer.capacity_module.value.normal_(std=0.025)
+    lengths = (1, 60, 61, 300)
+    prompts = [torch.randint(0, VOCAB, (1, length), device="cuda") for length in lengths]
+    prefill = [mem.forward_with_memory(model, prompt, extend=True) for prompt in prompts]
+    memories = [memory for _, memory in prefill]
+    initial = torch.cat([logits[:, -1].argmax(-1, keepdim=True) for logits, _ in prefill])
+    capacity = max(lengths) + 8
+    singles = [mem.make_graphed_decoder(model, memory, capacity=capacity) for memory in memories]
+    batched = mem.make_batched_graphed_decoder(model, memories, capacity=capacity)
+    dirty = mem.make_batched_graphed_decoder(model, memories, capacity=capacity)
+    invalid = dirty._state.slots[None, :] >= dirty.filled[:, None]
+    for index, values in enumerate(dirty._state.bank.values()):
+        values[invalid] = (-1 if index % 2 else 1) * 1e12
+
+    tokens = initial
+    for _ in range(8):
+        expected = torch.cat([decoder.step(ids) for decoder, ids in zip(singles, tokens.split(1))])
+        actual = batched.step(tokens)
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(dirty.step(tokens), actual, atol=0, rtol=0)
+        tokens = actual[:, 0].argmax(-1, keepdim=True)
+        assert torch.equal(tokens, expected[:, 0].argmax(-1, keepdim=True))
+
+    expected_positions = [length + 8 for length in lengths]
+    assert batched.filled.tolist() == expected_positions
+    assert [memory.position for memory in batched.memories()] == expected_positions
+    with pytest.raises(RuntimeError, match="capacity exhausted"):
+        batched.step(tokens)
+
+
+@pytest.mark.skipif(os.environ.get("DABSN_TIME_BATCHED_DECODE") != "1", reason="opt-in CUDA timing")
+@pytest.mark.parametrize("batch_size", [1, 8, 32])
+@torch.no_grad()
+def test_batched_decode_cuda_timing(batch_size):
+    model = _model("seq:96:64", SWIGLU_CAPACITY)
+    lengths = [300] + [1 + i * 9 for i in range(batch_size - 1)]
+    prompts = [torch.randint(0, VOCAB, (1, length), device="cuda") for length in lengths]
+    decoder = mem.make_batched_graphed_decoder(
+        model, [mem.ingest(model, prompt) for prompt in prompts], capacity=364,
+    )
+    tokens = torch.zeros((batch_size, 1), device="cuda", dtype=torch.int64)
+    for _ in range(8):
+        tokens = decoder.step(tokens)[:, 0].argmax(-1, keepdim=True)
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    steps = 48
+    for _ in range(steps):
+        tokens = decoder.step(tokens)[:, 0].argmax(-1, keepdim=True)
+    end.record()
+    end.synchronize()
+    elapsed = start.elapsed_time(end)
+    print(f"{torch.cuda.get_device_name()} FP32 B={batch_size} "
+          f"{elapsed / steps:.4f} ms/step, {elapsed / (steps * batch_size):.4f} ms/generated token")

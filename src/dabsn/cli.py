@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import replace
+import math
 from pathlib import Path
 from typing import Any, Mapping, cast
 
@@ -17,32 +17,25 @@ from .checkpoint import (
     build_dabsn_from_checkpoint_config,
     load_dabsn,
 )
-from .config import DABSNConfig, DABSNPretrainConfig
+from .config import DABSNConfig
 from .conformance import check_component
-from .distributed import inspect_sharded_training_checkpoint, optimizer_checkpoint_path
+from .distributed import inspect_sharded_training_checkpoint
 from .kernels import enable as enable_kernels
 from .kernels import status as kernel_status
-from .model import build_dabsn_from_config, dabsn_adamw_param_groups
-from .pretrain import pretrain_next_token
+from .memory import DABSNMemory, forward_with_memory, prepare_for_inference
+from .model import DABSNSequenceLM, build_dabsn_from_config
 from .runtime import (
-    apply_optimizer_step,
     autocast_context,
     cleanup_distributed,
-    clip_grad_norm,
     export_dabsn,
-    load_distributed_optimizer,
+    infer,
     load_sharded_model_checkpoint,
-    load_sharded_training_checkpoint,
-    make_grad_scaler,
-    no_sync_context,
     parse_parallel_topology,
     prepare_distributed_model,
     resolve_precision,
     save_distributed_dabsn,
-    save_sharded_training_checkpoint,
     setup_distributed,
     shard_batch,
-    unwrap_dabsn_artifact,
     verify_gradients,
 )
 
@@ -67,29 +60,14 @@ def _checkpoint_config(manifest: Mapping[str, object]) -> Mapping[str, object]:
     return cast(Mapping[str, object], config)
 
 
-def _checkpoint_step(manifest: Mapping[str, object]) -> int:
-    step = manifest.get("step")
-    if not isinstance(step, int) or isinstance(step, bool) or step < 0:
-        raise ValueError("distributed checkpoint manifest has an invalid step")
-    return step
-
-
-def _checkpoint_extra(manifest: Mapping[str, object]) -> Mapping[str, object]:
-    extra = manifest.get("extra", {})
-    if not isinstance(extra, Mapping):
-        raise ValueError("distributed checkpoint manifest has a non-object extra field")
-    return cast(Mapping[str, object], extra)
-
-
 def _load_config(path: str | Path) -> DABSNConfig:
     return DABSNConfig(**cast(Any, _read_json(path)))
 
 
-def _build_training_artifact(
+def _build_execution_artifact(
     config: Mapping[str, object],
     *,
     device: torch.device,
-    grad_checkpoint: bool,
     trusted_providers: tuple[str, ...],
 ):
     if trusted_providers:
@@ -99,10 +77,7 @@ def _build_training_artifact(
             component_registry.authorize(key)
     if "model_kind" in config:
         return build_dabsn_from_checkpoint_config(config).to(device)
-    return build_dabsn_from_config(
-        DABSNConfig(**cast(Any, dict(config))),
-        grad_checkpoint=grad_checkpoint,
-    ).to(device)
+    return build_dabsn_from_config(DABSNConfig(**cast(Any, dict(config)))).to(device)
 
 
 def _load_portable_artifact(
@@ -116,18 +91,6 @@ def _load_portable_artifact(
         map_location=device,
         trusted_providers=trusted_providers,
     )
-
-
-def _set_grad_checkpoint(artifact, enabled: bool | None) -> None:
-    if enabled is None:
-        return
-    backbone = getattr(artifact, "backbone", None)
-    if backbone is not None and hasattr(backbone, "grad_checkpoint"):
-        backbone.grad_checkpoint = bool(enabled)
-
-
-def _prepare_training_artifact(artifact, state, precision: str):
-    return prepare_distributed_model(artifact, state, precision=precision)
 
 
 def _load_data(path: str | Path):
@@ -182,297 +145,6 @@ def _doctor(args) -> int:
     return 0
 
 
-def _save_training_state(
-    args,
-    model,
-    optimizer,
-    state,
-    *,
-    step: int,
-    extra: dict[str, object],
-) -> None:
-    extra = dict(extra)
-    scaler = getattr(args, "_scaler", None)
-    if scaler is not None:
-        extra["amp_scaler"] = scaler.state_dict()
-    if args.checkpoint_mode == "portable":
-        save_distributed_dabsn(
-            model,
-            args.output,
-            state,
-            optimizer=optimizer,
-            step=step,
-            extra=extra,
-            scaler=scaler,
-        )
-    else:
-        save_sharded_training_checkpoint(
-            model,
-            optimizer,
-            args.output,
-            state,
-            step=step,
-            extra=extra,
-            scaler=scaler,
-        )
-
-
-def _supervised_train(args, *, initial_checkpoint: str | None = None) -> int:
-    """Run framework-level supervised training or weight-only fine-tuning."""
-
-    state = setup_distributed(
-        args.distributed,
-        args.device,
-        topology=parse_parallel_topology(args.parallel_axis),
-    )
-    try:
-        config = _read_json(args.config) if args.config else None
-        trusted_providers = tuple(args.trust_provider)
-        output = Path(args.output)
-        if (
-            initial_checkpoint is not None
-            and Path(initial_checkpoint).resolve() == output.resolve()
-        ):
-            raise ValueError("fine-tune output must differ from its input checkpoint")
-
-        if args.resume:
-            exists = output.is_file() if args.checkpoint_mode == "portable" else output.is_dir()
-            if not exists:
-                raise FileNotFoundError(f"--resume requires an existing checkpoint: {output}")
-            if (
-                args.checkpoint_mode == "portable"
-                and not optimizer_checkpoint_path(output).is_file()
-            ):
-                raise FileNotFoundError(
-                    "--resume requires the optimizer sidecar written beside the "
-                    f"SafeTensors model: {optimizer_checkpoint_path(output)}"
-                )
-
-        precision = resolve_precision(args.precision, state.device)
-        backend = _activate_backend(args.backend, state.device)
-        if state.device.type == "cuda":
-            torch.set_float32_matmul_precision("high")
-        torch.manual_seed(args.seed)
-
-        if initial_checkpoint is not None:
-            model = _load_portable_artifact(
-                initial_checkpoint,
-                device=state.device,
-                trusted_providers=trusted_providers,
-            )
-            _set_grad_checkpoint(model, args.grad_checkpoint)
-        elif args.resume and args.checkpoint_mode == "portable":
-            model = _load_portable_artifact(
-                output,
-                device=state.device,
-                trusted_providers=trusted_providers,
-            )
-            _set_grad_checkpoint(model, args.grad_checkpoint)
-        elif args.resume:
-            manifest = inspect_sharded_training_checkpoint(output)
-            checkpoint_config = _checkpoint_config(manifest)
-            model = _build_training_artifact(
-                checkpoint_config,
-                device=state.device,
-                grad_checkpoint=bool(args.grad_checkpoint),
-                trusted_providers=trusted_providers,
-            )
-            _set_grad_checkpoint(model, args.grad_checkpoint)
-        else:
-            if config is None:
-                raise ValueError("new training requires --config")
-            model = _build_training_artifact(
-                config,
-                device=state.device,
-                grad_checkpoint=bool(args.grad_checkpoint),
-                trusted_providers=trusted_providers,
-            )
-
-        payload = _load_data(args.data)
-        targets = payload.get("targets")
-        if targets is None:
-            raise ValueError("training data requires targets")
-        inputs = shard_batch(payload["inputs"], state)
-        targets = shard_batch(targets, state)
-        if args.verify_gradients:
-            verify_gradients(
-                model,
-                inputs[: min(2, inputs.shape[0])],
-                compile_forward=not args.no_compile,
-            )
-            model.zero_grad(set_to_none=True)
-
-        train_model = _prepare_training_artifact(model, state, precision)
-        parameter_groups = dabsn_adamw_param_groups(train_model, args.weight_decay)
-        from .runtime import build_training_optimizer
-        optimizer = build_training_optimizer(train_model, params=parameter_groups, lr=args.learning_rate)
-        scaler = make_grad_scaler(state, precision)
-        args._scaler = scaler
-        start_step = 0
-        if args.resume:
-            if args.checkpoint_mode == "portable":
-                restored_step = load_distributed_optimizer(
-                    optimizer,
-                    train_model,
-                    output,
-                    state,
-                    scaler=scaler,
-                )
-                if restored_step is None:
-                    raise FileNotFoundError(
-                        "--resume requires the optimizer sidecar written beside the "
-                        f"SafeTensors model: {output}.optimizer.pt"
-                    )
-                start_step = restored_step
-            else:
-                manifest = load_sharded_training_checkpoint(
-                    train_model,
-                    optimizer,
-                    output,
-                    state,
-                    scaler=scaler,
-                )
-                start_step = _checkpoint_step(manifest)
-                scaler_state = _checkpoint_extra(manifest).get("amp_scaler")
-                if scaler is not None and scaler_state is not None:
-                    if not isinstance(scaler_state, dict):
-                        raise ValueError("checkpoint amp_scaler state must be an object")
-                    scaler.load_state_dict(cast(dict[str, Any], scaler_state))
-            if args.steps < start_step:
-                raise ValueError(
-                    f"--steps ({args.steps}) cannot be less than resumed step ({start_step})"
-                )
-
-        accumulation = max(1, int(args.grad_accum_steps))
-        if inputs.shape[0] < accumulation:
-            raise ValueError(
-                f"per-rank batch {inputs.shape[0]} is smaller than grad accumulation {accumulation}"
-            )
-        input_chunks = inputs.chunk(accumulation, dim=0)
-        target_chunks = targets.chunk(accumulation, dim=0)
-        losses: list[float] = []
-        train_model.train()
-        for step in range(start_step + 1, args.steps + 1):
-            optimizer.zero_grad(set_to_none=True)
-            local_loss = torch.zeros((), device=state.device)
-            for index, (micro_inputs, micro_targets) in enumerate(zip(input_chunks, target_chunks)):
-                synchronize = index == len(input_chunks) - 1
-                with no_sync_context(train_model, synchronize=synchronize):
-                    with autocast_context(state.device, precision):
-                        raw_model = unwrap_dabsn_artifact(train_model)
-                        if raw_model.backbone.loss_declarations:
-                            component_result = train_model(micro_inputs, with_terms=True)
-                            loss = _loss(component_result.value, micro_targets)
-                            loss = loss + sum(component_result.loss_terms)
-                        else:
-                            loss = _loss(train_model(micro_inputs), micro_targets)
-                    local_loss += loss.detach() / len(input_chunks)
-                    scaled_loss = loss / len(input_chunks)
-                    if scaler is None:
-                        scaled_loss.backward()
-                    else:
-                        scaler.scale(scaled_loss).backward()
-            prepare_gradients = getattr(optimizer, "prepare_gradients", None)
-            if callable(prepare_gradients):
-                prepare_gradients()
-            if scaler is not None:
-                from .runtime.optimizer import unscale_training_gradients
-                unscale_training_gradients(optimizer, scaler)
-            if args.clip_grad_norm is not None:
-                clip_grad_norm(train_model, args.clip_grad_norm)
-            apply_optimizer_step(
-                unwrap_dabsn_artifact(train_model),
-                optimizer,
-                scaler=scaler,
-            )
-            if state.batch_parallel:
-                torch_dist.all_reduce(
-                    local_loss,
-                    op=torch_dist.ReduceOp.SUM,
-                    group=state.data_group,
-                )
-                local_loss /= state.data_world_size
-            losses.append(float(local_loss.cpu()))
-            if args.checkpoint_every and step % args.checkpoint_every == 0 and step < args.steps:
-                _save_training_state(
-                    args,
-                    train_model,
-                    optimizer,
-                    state,
-                    step=step,
-                    extra={"training_kind": args.training_kind, "step": step},
-                )
-
-        final_step = max(start_step, args.steps)
-        _save_training_state(
-            args,
-            train_model,
-            optimizer,
-            state,
-            step=final_step,
-            extra={"training_kind": args.training_kind, "step": final_step},
-        )
-        if args.checkpoint_mode == "sharded" and args.final_export:
-            save_distributed_dabsn(
-                train_model,
-                args.final_export,
-                state,
-                extra={"training_kind": args.training_kind, "step": final_step},
-            )
-        if state.is_main:
-            _json(
-                {
-                    "backend": backend["active_backend"],
-                    "checkpoint": str(output),
-                    "checkpoint_mode": args.checkpoint_mode,
-                    "distributed": state.report(),
-                    "final_export": args.final_export,
-                    "grad_checkpoint": bool(
-                        getattr(getattr(model, "backbone", None), "grad_checkpoint", False)
-                    ),
-                    "losses": losses,
-                    "precision": precision,
-                    "steps": final_step,
-                    "training_kind": args.training_kind,
-                }
-            )
-        return 0
-    finally:
-        cleanup_distributed(state)
-
-
-def _train(args) -> int:
-    return _supervised_train(args)
-
-
-def _finetune(args) -> int:
-    return _supervised_train(args, initial_checkpoint=args.checkpoint)
-
-
-def _pretrain(args) -> int:
-    config = DABSNPretrainConfig(**cast(Any, _read_json(args.config)))
-    if args.distributed is not None:
-        config = replace(config, distributed=args.distributed)
-    if args.precision is not None:
-        config = replace(config, precision=args.precision)
-    if args.parallel_axis:
-        config = replace(config, parallel_axes=tuple(args.parallel_axis))
-    result = pretrain_next_token(
-        config,
-        args.output,
-        device=args.device,
-        backend=args.backend,
-        resume=args.resume,
-        verify=args.verify_gradients,
-        compile_verification=not args.no_compile,
-        checkpoint_mode=args.checkpoint_mode,
-        final_export=args.final_export,
-    )
-    if result is not None:
-        _json(result)
-    return 0
-
-
 def _load_execution_model(args, state, precision: str):
     if args.checkpoint_mode == "portable":
         raw = _load_portable_artifact(
@@ -480,16 +152,15 @@ def _load_execution_model(args, state, precision: str):
             device=state.device,
             trusted_providers=tuple(args.trust_provider),
         )
-        wrapped = _prepare_training_artifact(raw, state, precision)
+        wrapped = prepare_distributed_model(raw, state, precision=precision)
         return raw, wrapped
     manifest = inspect_sharded_training_checkpoint(args.checkpoint)
-    raw = _build_training_artifact(
+    raw = _build_execution_artifact(
         _checkpoint_config(manifest),
         device=state.device,
-        grad_checkpoint=False,
         trusted_providers=tuple(args.trust_provider),
     )
-    wrapped = _prepare_training_artifact(raw, state, precision)
+    wrapped = prepare_distributed_model(raw, state, precision=precision)
     load_sharded_model_checkpoint(wrapped, args.checkpoint, state)
     return raw, wrapped
 
@@ -530,7 +201,69 @@ def _evaluate(args) -> int:
         cleanup_distributed(state)
 
 
+def _generate_tokens(
+    model: DABSNSequenceLM,
+    prompt: torch.Tensor,
+    *,
+    max_new_tokens: int,
+    eos_token_ids: tuple[int, ...],
+    temperature: float,
+    seed: int,
+) -> torch.Tensor:
+    if model.layer_spec.read_geometry != "seq":
+        raise ValueError("incremental generation requires a language model with seq read geometry")
+    if prompt.ndim != 2 or prompt.numel() == 0 or prompt.dtype not in {torch.int32, torch.int64}:
+        raise ValueError("generation inputs must be a nonempty [batch, tokens] integer tensor")
+    if ((prompt < 0) | (prompt >= model.vocab)).any():
+        raise ValueError(f"prompt token IDs must be in [0, {model.vocab})")
+    if any(not 0 <= token < model.vocab for token in eos_token_ids):
+        raise ValueError(f"--eos-token-id must be in [0, {model.vocab})")
+
+    hidden, raw_memory = forward_with_memory(
+        model, prompt, chunk_size=512, extend=True, return_hidden=True,
+    )
+    scores = model.project_sequence(hidden[:, -1:])[:, -1]
+    del hidden
+
+    generator = torch.Generator(device=prompt.device).manual_seed(seed) if temperature else None
+    stop_ids = prompt.new_tensor(eos_token_ids, dtype=torch.long) if eos_token_ids else None
+    stop_tokens = torch.full_like(scores[:, :1], -1, dtype=torch.long)
+    tokens: list[torch.Tensor] = []
+    memory = None
+    for step in range(max_new_tokens):
+        if generator is None:
+            token = scores.argmax(dim=-1, keepdim=True)
+        else:
+            float_scores = scores.float()
+            centered = float_scores - float_scores.amax(dim=-1, keepdim=True)
+            token = torch.multinomial((centered / temperature).softmax(dim=-1), 1, generator=generator)
+        if stop_ids is not None:
+            token = torch.where(stop_tokens >= 0, stop_tokens, token)
+            stop_tokens = torch.where(torch.isin(token, stop_ids), token, stop_tokens)
+        tokens.append(token)
+        if step + 1 == max_new_tokens or (stop_ids is not None and (stop_tokens >= 0).all()):
+            break
+        if memory is None:
+            if not isinstance(raw_memory, DABSNMemory):
+                raise TypeError("prompt ingestion did not return raw DABSN memory")
+            memory = prepare_for_inference(model, raw_memory)
+            del raw_memory
+        logits, memory = forward_with_memory(model, token, memory, extend=True)
+        scores = logits[:, -1]
+    return torch.cat(tokens, dim=1)
+
+
 def _infer(args) -> int:
+    generate = args.max_new_tokens is not None
+    if generate:
+        if args.max_new_tokens < 1:
+            raise ValueError("--max-new-tokens must be positive")
+        if args.distributed != "none":
+            raise ValueError("incremental generation requires --distributed none")
+    elif args.eos_token_id or args.temperature != 0.0 or args.seed != 0:
+        raise ValueError("--eos-token-id, --temperature and --seed require --max-new-tokens")
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        raise ValueError("--temperature must be finite and nonnegative")
     state = setup_distributed(
         args.distributed,
         args.device,
@@ -539,7 +272,7 @@ def _infer(args) -> int:
     try:
         precision = resolve_precision(args.precision, state.device)
         backend = _activate_backend(args.backend, state.device)
-        _, model = _load_execution_model(args, state, precision)
+        raw_model, model = _load_execution_model(args, state, precision)
         payload = _load_data(args.data)
         inputs = shard_batch(payload["inputs"], state)
         positions = payload.get("positions")
@@ -550,7 +283,21 @@ def _infer(args) -> int:
                 positions = positions.to(state.device)
         model.eval()
         with torch.no_grad(), autocast_context(state.device, precision):
-            local_output = model(inputs, positions).detach()
+            if generate:
+                if positions is not None:
+                    raise ValueError("positions are incompatible with --max-new-tokens")
+                if not isinstance(raw_model, DABSNSequenceLM):
+                    raise ValueError("--max-new-tokens requires a DABSN language-model checkpoint")
+                local_output = _generate_tokens(
+                    raw_model,
+                    inputs,
+                    max_new_tokens=args.max_new_tokens,
+                    eos_token_ids=tuple(args.eos_token_id),
+                    temperature=args.temperature,
+                    seed=args.seed,
+                )
+            else:
+                local_output = cast(torch.Tensor, infer(model, inputs, positions=positions)).detach()
         if state.batch_parallel:
             gathered = [torch.empty_like(local_output) for _ in range(state.data_world_size)]
             torch_dist.all_gather(gathered, local_output, group=state.data_group)
@@ -650,33 +397,6 @@ def _add_execution_arguments(command: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_training_arguments(
-    command: argparse.ArgumentParser,
-    *,
-    config_required: bool,
-) -> None:
-    command.add_argument("--config", required=config_required)
-    command.add_argument("--data", required=True)
-    command.add_argument("--output", required=True)
-    command.add_argument("--steps", type=int, default=1)
-    command.add_argument("--learning-rate", type=float, default=1e-3)
-    command.add_argument("--weight-decay", type=float, default=0.01)
-    _add_execution_arguments(command)
-    command.add_argument(
-        "--grad-checkpoint",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-    )
-    command.add_argument("--grad-accum-steps", type=int, default=1)
-    command.add_argument("--clip-grad-norm", type=float, default=1.0)
-    command.add_argument("--verify-gradients", action="store_true")
-    command.add_argument("--no-compile", action="store_true")
-    command.add_argument("--checkpoint-every", type=int, default=0)
-    command.add_argument("--checkpoint-mode", choices=("portable", "sharded"), default="portable")
-    command.add_argument("--final-export")
-    command.add_argument("--seed", type=int, default=0)
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dabsn", description="DABSN recurrent modeling framework")
     parser.add_argument("--version", action="version", version=f"dabsn {__version__}")
@@ -727,44 +447,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     component_check.set_defaults(handler=_component_check)
 
-    train_command = commands.add_parser(
-        "train", help="train a new model from config and prepared data"
-    )
-    _add_training_arguments(train_command, config_required=False)
-    train_command.add_argument(
-        "--resume", action="store_true", help="continue the same model, optimizer, and step"
-    )
-    train_command.set_defaults(handler=_train, training_kind="train")
-
-    finetune_command = commands.add_parser(
-        "finetune", help="start a new optimizer from existing model weights"
-    )
-    _add_training_arguments(finetune_command, config_required=False)
-    finetune_command.add_argument(
-        "--checkpoint", required=True, help="portable SafeTensors model to initialize from"
-    )
-    finetune_command.set_defaults(handler=_finetune, resume=False, training_kind="finetune")
-
-    pretrain_command = commands.add_parser(
-        "pretrain", help="next-token pretraining from an mmap token corpus"
-    )
-    pretrain_command.add_argument("--config", required=True)
-    pretrain_command.add_argument("--output", required=True)
-    pretrain_command.add_argument("--device", default="auto")
-    pretrain_command.add_argument(
-        "--backend", choices=("auto", "reference", "cpu", "cuda"), default="auto"
-    )
-    pretrain_command.add_argument("--distributed", choices=("none", "ddp", "fsdp", "fsdp2"))
-    pretrain_command.add_argument("--precision", choices=("auto", "fp32", "fp16", "bf16"))
-    pretrain_command.add_argument(
-        "--checkpoint-mode", choices=("portable", "sharded"), default="portable"
-    )
-    pretrain_command.add_argument("--final-export")
-    pretrain_command.add_argument("--resume", action="store_true")
-    pretrain_command.add_argument("--verify-gradients", action="store_true")
-    pretrain_command.add_argument("--no-compile", action="store_true")
-    pretrain_command.set_defaults(handler=_pretrain)
-
     evaluate_command = commands.add_parser(
         "evaluate", help="evaluate a portable or sharded checkpoint"
     )
@@ -785,6 +467,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     infer_command.add_argument("--data", required=True)
     infer_command.add_argument("--output", required=True)
+    infer_command.add_argument(
+        "--max-new-tokens", type=int,
+        help="generate this many new token IDs at most from an LM prompt using carried memory",
+    )
+    infer_command.add_argument(
+        "--eos-token-id", type=int, action="append", default=[],
+        help="stop each row at this token ID (repeatable)",
+    )
+    infer_command.add_argument(
+        "--temperature", type=float, default=0.0, help="decoding temperature (0: greedy)",
+    )
+    infer_command.add_argument("--seed", type=int, default=0, help="generation sampling seed")
     _add_execution_arguments(infer_command)
     infer_command.set_defaults(handler=_infer)
 

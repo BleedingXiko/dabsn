@@ -1,4 +1,3 @@
-import json
 import subprocess
 import sys
 
@@ -7,10 +6,20 @@ import torch
 import torch.nn as nn
 from safetensors import safe_open
 
-from dabsn import DABSNLayerSpec, DABSNModel, DABSNTaskModel
+from dabsn import (
+    DABSNLayerSpec,
+    DABSNModel,
+    DABSNSequenceLM,
+    DABSNTaskModel,
+    prepare_distributed_model,
+    save_sharded_training_checkpoint,
+    setup_distributed,
+)
 from dabsn.adapters import register_input_adapter, register_output_head
 from dabsn.checkpoint import dabsn_config_dict, load_dabsn, save_dabsn
-from dabsn.runtime import verify_gradients
+from dabsn.cli import main as cli_main
+from dabsn.memory import PreparedDABSNMemory, forward_with_memory
+from dabsn.runtime import build_training_optimizer, verify_gradients
 
 
 @pytest.mark.parametrize("geometry", ["seq", "field", "hybrid"])
@@ -100,66 +109,123 @@ def test_cli_help():
     result = subprocess.run(
         [sys.executable, "-m", "dabsn.cli", "--help"], text=True, capture_output=True
     )
-    assert result.returncode == 0 and "doctor" in result.stdout
+    assert result.returncode == 0
+    choices = "{kernels,doctor,component,evaluate,infer,export}"
+    assert choices in result.stdout
 
 
-def test_cli_train_evaluate_infer_export_lifecycle(tmp_path):
-    config = {
-        "input_dim": 4,
-        "out_dim": 3,
-        "hidden_dim": 6,
-        "geometry": "seq",
-        "output_adapter": "token",
-    }
-    config_path = tmp_path / "config.json"
+@pytest.mark.parametrize("command", ["train", "finetune", "pretrain"])
+def test_cli_rejects_removed_training_commands(command, capsys):
+    with pytest.raises(SystemExit) as error:
+        cli_main([command])
+    assert error.value.code == 2
+    assert f"invalid choice: '{command}'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind", ["model", "task", "sequence_lm"])
+@pytest.mark.parametrize("geometry", ["seq", "field", "hybrid"])
+def test_cli_infer_full_sequence_and_selected_positions(tmp_path, kind, geometry):
+    inputs = torch.randn(2, 5, 4)
+    if kind == "model":
+        model = DABSNModel(4, 3, hidden_dim=7, state_dim=5, read_geometry=geometry, output_adapter="token")
+    elif kind == "task":
+        model = DABSNTaskModel(
+            4, 6, 3, hidden_dim=7, state_dim=5, read_geometry=geometry,
+            input_adapter="linear", output_adapter="token",
+        )
+    else:
+        model = DABSNSequenceLM(vocab=19, hidden_dim=7, state_dim=5, read_geometry=geometry)
+        inputs = torch.randint(0, model.vocab, (2, 5))
+    checkpoint = tmp_path / "model.safetensors"
+    data = tmp_path / "inputs.pt"
+    output = tmp_path / "outputs.pt"
+    save_dabsn(model.eval(), checkpoint)
+    command = [
+        "infer", "--checkpoint", str(checkpoint), "--data", str(data),
+        "--output", str(output), "--device", "cpu", "--backend", "reference",
+    ]
+    with torch.no_grad():
+        expected = model.forward_sequence(inputs)
+    positions_by_batch = torch.tensor([[0, 3], [2, 4]])
+    for positions, reference in (
+        (None, expected),
+        (torch.tensor([1, 4]), expected[:, [1, 4]]),
+        (positions_by_batch, expected[torch.arange(2)[:, None], positions_by_batch]),
+    ):
+        torch.save({"inputs": inputs, "positions": positions}, data)
+        assert cli_main(command) == 0
+        torch.testing.assert_close(torch.load(output, weights_only=True), reference)
+
+    if kind != "sequence_lm" or geometry != "seq":
+        torch.save({"inputs": inputs}, data)
+        with pytest.raises(ValueError, match="language.model"):
+            cli_main([*command, "--max-new-tokens", "2"])
+
+
+@pytest.mark.parametrize("capacity", [None, {"mode": "sparse", "size": 16, "active_units": 4}])
+def test_cli_infer_generates_with_prepared_memory(tmp_path, monkeypatch, capacity):
+    torch.manual_seed(33)
+    model = DABSNSequenceLM(vocab=19, hidden_dim=8, state_dim=6, capacity=capacity).eval()
+    prompt = torch.randint(0, model.vocab, (2, 7))
+    checkpoint = tmp_path / "lm.safetensors"
+    data = tmp_path / "prompt.pt"
+    output = tmp_path / "completion.pt"
+    save_dabsn(model, checkpoint)
+    torch.save({"inputs": prompt}, data)
+    calls = []
+
+    def record_memory_step(model, inputs, memory=None, **kwargs):
+        calls.append((inputs.shape[1], isinstance(memory, PreparedDABSNMemory), kwargs["extend"]))
+        return forward_with_memory(model, inputs, memory, **kwargs)
+
+    monkeypatch.setattr("dabsn.cli.forward_with_memory", record_memory_step)
+    command = [
+        "infer", "--checkpoint", str(checkpoint), "--data", str(data),
+        "--output", str(output), "--device", "cpu", "--backend", "reference",
+    ]
+    assert cli_main([*command, "--max-new-tokens", "5"]) == 0
+    assert calls == [(7, False, True)] + [(1, True, True)] * 4
+    generated = torch.load(output, weights_only=True)
+    assert generated.shape == (2, 5)
+    with torch.no_grad():
+        reference = model.forward_sequence(torch.cat((prompt, generated[:, :-1]), dim=1))
+    assert torch.equal(generated, reference[:, prompt.shape[1] - 1:].argmax(dim=-1))
+
+    # An EOS that is the first prediction for both lanes needs no decode step.
+    torch.save({"inputs": prompt[:1].repeat(2, 1)}, data)
+    calls.clear()
+    eos = int(generated[0, 0])
+    other_stop = (eos + 1) % model.vocab
+    assert cli_main([
+        *command, "--max-new-tokens", "5", "--eos-token-id", str(other_stop), "--eos-token-id", str(eos),
+    ]) == 0
+    assert calls == [(7, False, True)]
+    assert torch.equal(torch.load(output, weights_only=True), torch.full((2, 1), eos))
+
+
+@pytest.mark.parametrize("mode", ["portable", "sharded"])
+def test_cli_evaluate_infer_export_lifecycle(tmp_path, mode):
     data_path = tmp_path / "data.pt"
-    checkpoint_path = tmp_path / "model.safetensors"
     inference_path = tmp_path / "inference.pt"
     export_path = tmp_path / "export.safetensors"
-    config_path.write_text(json.dumps(config), encoding="utf-8")
-    torch.save(
-        {
-            "inputs": torch.randn(2, 5, 4),
-            "targets": torch.randint(0, 3, (2, 5)),
-        },
-        data_path,
-    )
+    inputs = torch.randn(2, 5, 4)
+    torch.save({"inputs": inputs, "targets": torch.randint(0, 3, (2, 5))}, data_path)
+    model = DABSNModel(4, 3, DABSNLayerSpec(6, read_geometry="seq"), output_adapter="token")
+    if mode == "portable":
+        checkpoint_path = tmp_path / "model.safetensors"
+        save_dabsn(model, checkpoint_path)
+    else:
+        checkpoint_path = tmp_path / "model-training"
+        state = setup_distributed("none", "cpu")
+        prepared = prepare_distributed_model(model, state)
+        optimizer = build_training_optimizer(prepared, lr=1e-3)
+        save_sharded_training_checkpoint(prepared, optimizer, checkpoint_path, state, step=0)
 
+    checkpoint = ("--checkpoint", str(checkpoint_path), "--checkpoint-mode", mode)
     commands = [
-        (
-            "train",
-            "--config",
-            str(config_path),
-            "--data",
-            str(data_path),
-            "--output",
-            str(checkpoint_path),
-            "--steps",
-            "1",
-        ),
-        (
-            "evaluate",
-            "--checkpoint",
-            str(checkpoint_path),
-            "--data",
-            str(data_path),
-        ),
-        (
-            "infer",
-            "--checkpoint",
-            str(checkpoint_path),
-            "--data",
-            str(data_path),
-            "--output",
-            str(inference_path),
-        ),
-        (
-            "export",
-            "--checkpoint",
-            str(checkpoint_path),
-            "--output",
-            str(export_path),
-        ),
+        ("evaluate", *checkpoint, "--data", str(data_path)),
+        ("infer", *checkpoint, "--data", str(data_path), "--output", str(inference_path)),
+        ("export", *checkpoint, "--output", str(export_path)),
     ]
     for command in commands:
         result = subprocess.run(
@@ -168,7 +234,9 @@ def test_cli_train_evaluate_infer_export_lifecycle(tmp_path):
             capture_output=True,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-    assert checkpoint_path.is_file()
-    assert inference_path.is_file()
+    with torch.no_grad():
+        expected = model.eval().forward_sequence(inputs)
+        torch.testing.assert_close(torch.load(inference_path, weights_only=True), expected)
+        torch.testing.assert_close(load_dabsn(export_path).eval().forward_sequence(inputs), expected)
     with safe_open(str(export_path), framework="pt") as exported:
         assert exported.metadata()["format"] == "dabsn-model"

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 
+import pytest
+
 from dabsn.runtime.dispatch import (
     log_routing_once,
     reset_routing_log,
@@ -50,6 +52,8 @@ def test_configure_cuda_allocator_appends_without_clobbering(monkeypatch):
     tool = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "scale_bench.py"
     )
+    if not os.path.isfile(tool):
+        pytest.skip("local scale benchmark harness is unavailable")
     spec = importlib.util.spec_from_file_location("scale_bench_alloc", tool)
     import sys
 

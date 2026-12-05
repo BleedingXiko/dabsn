@@ -49,3 +49,16 @@ tests/test_scale_bench.py
 !/paper2/
 /paper3/source/
 
+# Public framework documentation. Keep local plans and evidence ignored.
+!/README.md
+!/ARCHITECTURE.md
+!/docs/
+/docs/*
+!/docs/training.md
+!/docs/capacity.md
+!/docs/online-temporal-credit-and-prepared-memory.md
+!/docs/dabsn-2.0/
+/docs/dabsn-2.0/*
+!/docs/dabsn-2.0/component-abi.md
+!/docs/dabsn-2.0/native-moe.md
+
