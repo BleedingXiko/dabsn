@@ -69,15 +69,72 @@ _FORCED_TILE = None
 _DEFAULT_TILE = (64, 64, 32, 4, 3)
 _TILE_FAILED: set = set()
 
+_BMM16_TILE_CANDIDATES = (
+    ("t128x128x64_w8_s3", (128, 128, 64, 8, 3)),
+    ("t64x64x64_w4_s4", (64, 64, 64, 4, 4)),
+    ("t64x128x64_w4_s3", (64, 128, 64, 4, 3)),
+    ("t128x64x64_w4_s3", (128, 64, 64, 4, 3)),
+    ("t64x64x32_w4_s3", (64, 64, 32, 4, 3)),
+)
+_BMM16_TILE_MAP = dict(_BMM16_TILE_CANDIDATES)
+
+
+def _bmm16_bucket(n: int) -> int:
+    if n <= 64:
+        return 64
+    if n <= 256:
+        return 256
+    if n <= 1024:
+        return 1024
+    return 4096
+
 
 def _tile(batch: int, M: int, N: int, K: int):
-    """Measured (RTX 4090, chunked-read block shapes): 128x128x64 tiles run
-    1.4-1.6x the 64x64x32 default on large blocks, 64x64x64 1.8x on many small
-    ones. A tile a GPU cannot fit falls back to the default (``_TILE_FAILED``)."""
+    """Heuristic default tile when autotune is disabled or capturing."""
     if _FORCED_TILE is not None:
         return _FORCED_TILE
     tile = (128, 128, 64, 8, 3) if (M >= 128 and N >= 128 and K >= 256) else (64, 64, 64, 4, 4)
     return _DEFAULT_TILE if tile in _TILE_FAILED else tile
+
+
+def _choose_bmm16_tile(a: Tensor, b: Tensor, out: Tensor, op_dtype: torch.dtype,
+                       op, Bt: int, M: int, N: int, K: int, alpha: float, accumulate: bool):
+    """Per-GPU autotuned tile for the Triton bmm16 fallback (distributed-safe)."""
+    from . import autotune
+
+    default_tile = _tile(Bt, M, N, K)
+    if (_FORCED_TILE is not None or not autotune.enabled()
+            or torch.cuda.is_current_stream_capturing()):
+        return default_tile
+    key = ("bmm16_tile", str(op_dtype), _bmm16_bucket(M), _bmm16_bucket(N), _bmm16_bucket(K))
+    # Use a scratch output buffer during measurement so accumulate=True never mutates caller's out.
+    scratch = None
+
+    def _measure(name: str):
+        nonlocal scratch
+        tile = _BMM16_TILE_MAP[name]
+        if tile in _TILE_FAILED:
+            raise RuntimeError("tile failed")
+        if scratch is None:
+            scratch = torch.empty_like(out) if accumulate else out
+        BM, BN, BK, warps, stages = tile
+        grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN), Bt)
+        with torch.cuda.device(a.device):
+            _bmm16_kernel[grid](
+                a, b, scratch, M, N, K,
+                a.stride(0), a.stride(1), a.stride(2),
+                b.stride(0), b.stride(1), b.stride(2),
+                scratch.stride(0), scratch.stride(1), scratch.stride(2),
+                float(alpha), ACC=False, OP16=op, BM=BM, BN=BN, BK=BK,
+                GROUP=8, num_warps=warps, num_stages=stages,
+            )
+
+    chosen = autotune.choose(
+        key,
+        a.device,
+        {name: (lambda name=name: _measure(name)) for name, _ in _BMM16_TILE_CANDIDATES},
+    )
+    return _BMM16_TILE_MAP.get(chosen, default_tile)
 
 
 def _cublas_ok(a: Tensor, b: Tensor, op_dtype: torch.dtype) -> bool:
@@ -95,6 +152,10 @@ def bmm16(a: Tensor, b: Tensor, *, op_dtype: torch.dtype, out: Tensor | None = N
     ``accumulate``. Inputs may be any float dtype and any strides."""
     if a.dim() != 3 or b.dim() != 3 or a.shape[0] != b.shape[0] or a.shape[2] != b.shape[1]:
         raise ValueError("bmm16 expects [B,M,K] and [B,K,N]")
+    if a.device != b.device or (out is not None and a.device != out.device):
+        raise ValueError("bmm16 inputs and output must share a device")
+    if op_dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("bmm16 operands must be rounded to float16 or bfloat16")
     Bt, M, K = a.shape
     N = b.shape[2]
     if out is None:
@@ -103,14 +164,39 @@ def bmm16(a: Tensor, b: Tensor, *, op_dtype: torch.dtype, out: Tensor | None = N
         out = torch.empty((Bt, M, N), device=a.device, dtype=torch.float32)
     if out.dtype != torch.float32 or tuple(out.shape) != (Bt, M, N):
         raise ValueError("bmm16 out must be FP32 [B,M,N]")
-    if not accumulate and alpha == 1.0 and _cublas_ok(a, b, op_dtype):
-        try:
-            torch.bmm(a, b, out_dtype=torch.float32, out=out)
-            return out
-        except (TypeError, RuntimeError):
-            pass
+    if out.numel() == 0:
+        return out
+    if K == 0:
+        return out if accumulate else out.zero_()
+    if _cublas_ok(a, b, op_dtype):
+        from .cuda_ext import load_cuda_ext
+
+        ext = load_cuda_ext(a.device)
+        if ext is not None and hasattr(ext, "bmm16_cublas_cuda"):
+            if ext.bmm16_cublas_cuda(a, b, out, bool(accumulate), float(alpha)):
+                return out
+        if not accumulate and alpha == 1.0:
+            try:
+                torch.bmm(a, b, out_dtype=torch.float32, out=out)
+                return out
+            except (TypeError, RuntimeError):
+                pass
+        elif accumulate:
+            try:
+                torch.baddbmm(
+                    out, a, b, beta=1.0, alpha=float(alpha), out_dtype=torch.float32, out=out
+                )
+                return out
+            except (TypeError, RuntimeError):
+                if K >= 128 and Bt * M * N <= (1 << 24):
+                    try:
+                        prod = torch.bmm(a, b, out_dtype=torch.float32)
+                        out.add_(prod, alpha=float(alpha))
+                        return out
+                    except (TypeError, RuntimeError):
+                        pass
     op = tl.bfloat16 if op_dtype == torch.bfloat16 else tl.float16
-    tile = _tile(Bt, M, N, K)
+    tile = _choose_bmm16_tile(a, b, out, op_dtype, op, Bt, M, N, K, float(alpha), bool(accumulate))
     while True:
         BM, BN, BK, warps, stages = tile
         grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN), Bt)

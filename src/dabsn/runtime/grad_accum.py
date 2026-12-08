@@ -28,8 +28,8 @@ class ManualGradientAccumulator:
         self.parameters = [
             parameter for parameter in module.parameters() if parameter.requires_grad
         ]
-        from .optimizer import capacity_sparse_parameters
-        self.sparse_parameters = set(capacity_sparse_parameters(module))
+        from .optimizer import sparse_training_parameters
+        self.sparse_parameters = set(sparse_training_parameters(module))
         self.buffers = {
             parameter: torch.zeros_like(
                 parameter,

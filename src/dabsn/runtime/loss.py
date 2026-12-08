@@ -70,12 +70,25 @@ class ChunkedLinearCrossEntropy(torch.autograd.Function):
         vocab = weight.shape[0]
         acc = _accum_dtype(hidden.dtype)
         loss_sum = hidden.new_zeros((), dtype=acc)
-        valid_count = hidden.new_zeros((), dtype=acc)
+        valid_count = (targets != ignore_index).sum().to(acc)
+        lse_chunks = []
+        try_fused = hidden.is_cuda and os.environ.get("DABSN_FUSED_LINEAR_CE", "0") == "1"
+        if try_fused:
+            from ..kernels.cross_entropy import ce_rows, check_targets, fused_ce_supported
+
+            targets = targets.contiguous()
+            check_targets(targets, vocab, ignore_index)
         for start in range(0, n_rows, chunk_rows):
             stop = min(n_rows, start + chunk_rows)
             hid_c = hidden[start:stop]
             tgt_c = targets[start:stop]
-            logits_c = F.linear(hid_c, weight, bias).to(acc)
+            logits_c = F.linear(hid_c, weight, bias)
+            if try_fused and fused_ce_supported(logits_c):
+                loss_c, lse_c = ce_rows(logits_c, tgt_c, ignore_index)
+                loss_sum = loss_sum + loss_c.sum()
+                lse_chunks.append(lse_c)
+                continue
+            logits_c = logits_c.to(acc)
             valid = tgt_c != ignore_index
             # Clamp ignored targets to a valid index for the gather; their
             # contribution is masked out below.
@@ -84,25 +97,30 @@ class ChunkedLinearCrossEntropy(torch.autograd.Function):
             gathered = logits_c.gather(-1, safe_tgt.unsqueeze(-1)).squeeze(-1)
             nll = (lse - gathered) * valid.to(logits_c.dtype)
             loss_sum = loss_sum + nll.sum()
-            valid_count = valid_count + valid.sum().to(acc)
         denom = valid_count.clamp_min(1.0)
-        ctx.save_for_backward(hidden, weight, bias, targets, denom)
+        lse = torch.cat(lse_chunks) if lse_chunks else None
+        ctx.save_for_backward(hidden, weight, bias, targets, denom, lse)
         ctx.chunk_rows = int(chunk_rows)
         ctx.ignore_index = int(ignore_index)
         ctx.has_bias = bias is not None
         ctx.vocab = int(vocab)
         ctx.acc = acc
+        ctx.autocast_dtype = (
+            torch.get_autocast_dtype(hidden.device.type)
+            if torch.is_autocast_enabled(hidden.device.type) else None
+        )
         return loss_sum / denom
 
     @staticmethod
     def backward(ctx, grad_output):
-        hidden, weight, bias, targets, denom = ctx.saved_tensors
+        hidden, weight, bias, targets, denom, lse = ctx.saved_tensors
         chunk_rows = ctx.chunk_rows
         ignore_index = ctx.ignore_index
         acc = ctx.acc
         n_rows, _ = hidden.shape
         scale = (grad_output / denom).to(acc)
         weight_acc = weight.to(acc)
+        autocast_dtype = ctx.autocast_dtype
 
         grad_hidden = torch.empty_like(hidden)
         grad_weight = torch.zeros_like(weight, dtype=acc)
@@ -111,22 +129,29 @@ class ChunkedLinearCrossEntropy(torch.autograd.Function):
             stop = min(n_rows, start + chunk_rows)
             hid_c = hidden[start:stop]
             tgt_c = targets[start:stop]
-            logits_c = F.linear(hid_c, weight, bias).to(acc)
-            valid = tgt_c != ignore_index
-            safe_tgt = torch.where(valid, tgt_c, torch.zeros_like(tgt_c))
-            probs = torch.softmax(logits_c, dim=-1)
-            # d/dlogit CE = softmax - onehot(target), masked for ignore_index.
-            probs.scatter_add_(
-                -1,
-                safe_tgt.unsqueeze(-1),
-                -torch.ones_like(safe_tgt, dtype=probs.dtype).unsqueeze(-1),
-            )
-            probs = probs * valid.to(probs.dtype).unsqueeze(-1) * scale
-            # grad wrt hidden chunk: probs @ weight, cast back to hidden dtype.
-            grad_hidden[start:stop] = (probs @ weight_acc).to(hidden.dtype)
-            grad_weight += probs.transpose(0, 1) @ hid_c.to(acc)
+            # Recompute the forward logits with its autocast policy.
+            with torch.autocast(hidden.device.type, dtype=autocast_dtype,
+                                enabled=autocast_dtype is not None):
+                logits_c = F.linear(hid_c, weight, bias)
+            if lse is not None:
+                from ..kernels.cross_entropy import ce_grad
+
+                probs = ce_grad(logits_c, tgt_c, lse[start:stop], scale, ignore_index, acc)
+            else:
+                valid = tgt_c != ignore_index
+                safe_tgt = torch.where(valid, tgt_c, torch.zeros_like(tgt_c))
+                probs = torch.softmax(logits_c.to(acc), dim=-1)
+                probs.scatter_add_(
+                    -1,
+                    safe_tgt.unsqueeze(-1),
+                    -torch.ones_like(safe_tgt, dtype=probs.dtype).unsqueeze(-1),
+                )
+                probs = probs * valid.to(probs.dtype).unsqueeze(-1) * scale
             if grad_bias is not None:
                 grad_bias += probs.sum(dim=0)
+            with torch.autocast(hidden.device.type, enabled=False):
+                grad_hidden[start:stop] = (probs @ weight_acc).to(hidden.dtype)
+                grad_weight += probs.transpose(0, 1) @ hid_c.to(acc)
 
         grad_weight = grad_weight.to(weight.dtype)
         if grad_bias is not None:

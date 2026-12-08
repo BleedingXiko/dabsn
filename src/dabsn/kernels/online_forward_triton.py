@@ -21,22 +21,24 @@ def _prepare_y(
     Projected,
     Budget,
     Y,
-    B: tl.constexpr,
-    T: tl.constexpr,
-    H: tl.constexpr,
+    B,
+    H,
+    wx_st_b,
     step,
+    wx_st_t,
     BLOCK: tl.constexpr,
 ):
     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = index < B * H
     row, h = index // H, index % H
-    wx = tl.load(Projected + (row * T + step) * H + h, mask, 0).to(tl.float32)
+    wx = tl.load(Projected + row * wx_st_b + step * wx_st_t + h, mask, 0).to(tl.float32)
     budget = tl.load(Budget + index, mask, 0)
     tl.store(Y + index, _tanh(wx + budget), mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["step"])
 def _finish_step(
+    Projected,
     GateProjected,
     Y,
     Recurrent,
@@ -52,9 +54,13 @@ def _finish_step(
     EnergyTape,
     SaturationTape,
     GateTape,
-    B: tl.constexpr,
-    T: tl.constexpr,
-    H: tl.constexpr,
+    B,
+    T,
+    H,
+    wx_st_b,
+    wx_st_t,
+    wgx_st_b,
+    wgx_st_t,
     step,
     BLOCK: tl.constexpr,
 ):
@@ -68,7 +74,9 @@ def _finish_step(
     saturation = tl.load(Saturation + index, mask, 0)
     recurrence = tl.load(Recurrent + row * (2 * H) + h, mask, 0)
     expression = tl.load(Recurrent + row * (2 * H) + H + h, mask, 0)
-    gate_projection = tl.load(GateProjected + slot, mask, 0).to(tl.float32)
+    gate_projection = tl.load(
+        GateProjected + row * wgx_st_b + step * wgx_st_t + h, mask, 0
+    ).to(tl.float32)
     gate = tl.minimum(tl.maximum((gate_projection + recurrence + 3.0) / 6.0, 0.0), 1.0)
     novelty = _tanh(tl.abs(expression - budget))
     decay = tl.sigmoid(tl.load(Params + 13 * H + h, mask, 0))
@@ -121,21 +129,58 @@ def _finish_step(
     tl.store(Budget + index, next_budget, mask)
     tl.store(Energy + index, next_energy, mask)
     tl.store(Saturation + index, next_saturation, mask)
+    ahead = mask & (step + 1 < T)
+    wx_next = tl.load(
+        Projected + row * wx_st_b + (step + 1) * wx_st_t + h, ahead, 0
+    ).to(tl.float32)
+    tl.store(Y + index, _tanh(wx_next + next_budget), ahead)
 
 
 @on_tensor_device
 def scan_batched_online_cuda(projected, gate_projected, recurrent, params, state, outputs):
-    """Two pointwise launches and one batched FP32 GEMM per recurrent step."""
+    """One initial y prep, then one batched FP32 GEMM + one fused pointwise step per step."""
+    import os
+
     batch, steps, hidden = projected.shape
-    budget, energy, saturation = (value.clone().contiguous() for value in state)
+    if projected.stride(-1) != 1:
+        projected = projected.contiguous()
+    if gate_projected.stride(-1) != 1:
+        gate_projected = gate_projected.contiguous()
     packed = torch.stack(tuple(value.expand(hidden) for value in params)).contiguous()
+    if (
+        projected.is_cuda
+        and os.environ.get("DABSN_STEPWISE_CPP", "0") == "1"
+        and (batch <= 1 or projected.stride(0) == steps * projected.stride(1))
+        and (batch <= 1 or gate_projected.stride(0) == steps * gate_projected.stride(1))
+    ):
+        from .cuda_ext import load_cuda_ext
+
+        ext = load_cuda_ext(projected.device)
+        if ext is not None and hasattr(ext, "launch_core_stepwise_fwd_cuda"):
+            b0, e0, s0 = (value.contiguous() for value in state)
+            finals = [torch.empty((batch, hidden), device=projected.device, dtype=torch.float32)
+                      for _ in range(3)]
+            dummy_extra = [finals[0]] * 6
+            allow_tf32 = torch.get_float32_matmul_precision() != "highest"
+            if ext.launch_core_stepwise_fwd_cuda(
+                projected, gate_projected, int(projected.stride(1)), int(gate_projected.stride(1)),
+                recurrent.contiguous(), packed, b0, e0, s0,
+                outputs[0], list(outputs[1:]), finals, dummy_extra, False, bool(allow_tf32),
+            ):
+                return tuple(finals)
+    budget, energy, saturation = (value.clone().contiguous() for value in state)
     y = torch.empty((batch, hidden), device=projected.device, dtype=torch.float32)
     recurrence = torch.empty((batch, 2 * hidden), device=projected.device, dtype=torch.float32)
+    rt = recurrent.T.contiguous()
     grid = (triton.cdiv(batch * hidden, 256),)
+    wx_st_b, wx_st_t = projected.stride(0), projected.stride(1)
+    wgx_st_b, wgx_st_t = gate_projected.stride(0), gate_projected.stride(1)
+    if steps > 0:
+        _prepare_y[grid](projected, budget, y, batch, hidden, wx_st_b, 0, wx_st_t, 256)
     for step in range(steps):
-        _prepare_y[grid](projected, budget, y, batch, steps, hidden, step, 256)
-        torch.mm(y, recurrent.T, out=recurrence)
+        torch.mm(y, rt, out=recurrence)
         _finish_step[grid](
+            projected,
             gate_projected,
             y,
             recurrence,
@@ -147,6 +192,10 @@ def scan_batched_online_cuda(projected, gate_projected, recurrent, params, state
             batch,
             steps,
             hidden,
+            wx_st_b,
+            wx_st_t,
+            wgx_st_b,
+            wgx_st_t,
             step,
             256,
             enable_fp_fusion=False,

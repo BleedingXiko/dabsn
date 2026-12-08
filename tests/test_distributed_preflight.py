@@ -15,6 +15,7 @@ from dabsn.distributed import (
     DEFAULT_PREFLIGHT_TIMEOUT_S,
     PREFLIGHT_TIMEOUT_ENV,
     DistributedPreflightError,
+    DistributedState,
     _preflight_collective,
     _preflight_timeout,
 )
@@ -94,6 +95,42 @@ def test_launch_error_is_reported_as_the_cause():
     with pytest.raises(DistributedPreflightError, match="socket refused") as raised:
         _preflight_collective(torch.device("cpu"), 2, 5.0, "gloo", all_reduce=broken)
     assert isinstance(raised.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize("method", ["is_completed", "wait"])
+def test_blocked_work_method_is_covered_by_the_deadline(method):
+    release = threading.Event()
+    work = _Work(done=True)
+
+    def blocked():
+        return release.wait(30)
+
+    setattr(work, method, blocked)
+    try:
+        with pytest.raises(DistributedPreflightError, match="did not finish within 0.2 s"):
+            _preflight_collective(torch.device("cpu"), 2, 0.2, "nccl", all_reduce=lambda _: work)
+    finally:
+        release.set()
+
+
+def test_wrapping_an_external_group_probes_before_building_topology(monkeypatch):
+    import dabsn.distributed as distributed
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda: "nccl")
+    state = DistributedState(kind="ddp", world_size=2, device=torch.device("cuda", 0))
+
+    def probe(device, world_size, timeout, backend):
+        assert (device, world_size, timeout, backend) == (state.device, 2, None, "nccl")
+        raise DistributedPreflightError("transport timed out")
+
+    def unexpected_topology(*args, **kwargs):
+        pytest.fail("topology setup would start before the health check")
+
+    monkeypatch.setattr(distributed, "_preflight_collective", probe)
+    monkeypatch.setattr(distributed, "_build_parallel_execution_context", unexpected_topology)
+    with pytest.raises(DistributedPreflightError, match="transport timed out"):
+        distributed.wrap_distributed(torch.nn.Identity(), state)
 
 
 def test_wrong_sum_is_rejected():

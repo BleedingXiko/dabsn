@@ -36,9 +36,82 @@ except Exception:  # pragma: no cover - CPU-only installs
 
 _INVALID = 1 << 30
 _TILE = 2048  # elements per program tile (rows x columns)
+_WRITE_GRAD_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 if _HAS_TRITON:
+
+    @triton.jit
+    def _write_inverse_bank(INDICES, INVERSE, T, N, BLOCK: tl.constexpr):
+        batch = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        row = tl.load(INDICES + batch * N + cols, cols < N, 0)
+        tl.store(INVERSE + batch * T + row, cols, cols < N)
+
+    @triton.jit
+    def _merge_write_gradients(W, INVERSE, DK, DV, DVN, KS, KC, COL, SCALE, OUT,
+                               B, T, N, H, w_b, w_t, w_h,
+                               ROWS: tl.constexpr, BLOCK: tl.constexpr):
+        flat = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+        valid = flat < B * T
+        batch = flat // T
+        row = flat % T
+        h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        hm = valid[:, None] & (h[None, :] < H)
+        col = tl.load(INVERSE + flat, valid, -1)
+        before = tl.load(INVERSE + flat - 1, valid & (row > 0), -1)
+        own = hm & (col[:, None] >= 0)
+        scalar_offset = batch * N + col
+        key_offset = scalar_offset[:, None] * H + h[None, :]
+        v = tl.load(W + (batch * w_b + row * w_t)[:, None] + h[None, :] * w_h,
+                    own, 0.0).to(tl.float32)
+        correction = tl.load(KC + scalar_offset, col >= 0, 0.0)
+        correction *= tl.load(COL + scalar_offset, col >= 0, 0.0)
+        scale = tl.load(SCALE)
+        correction *= -scale
+        key_scale = tl.load(KS + scalar_offset, col >= 0, 0.0) * scale
+        key_grad = tl.load(DK + key_offset, own, 0.0) * key_scale[:, None]
+        grad = tl.where(own, tl.fma(v, correction[:, None], key_grad)
+                        + tl.load(DV + key_offset, own, 0.0), 0.0)
+        grad += tl.load(DVN + (batch * N + before)[:, None] * H + h[None, :],
+                        hm & (before[:, None] >= 0), 0.0)
+        # Clamping the successor of the last entry maps it to the last row.
+        grad += tl.load(DVN + key_offset, own & (row[:, None] == T - 1), 0.0)
+        tl.store(OUT + flat[:, None] * H + h[None, :], grad, hm)
+
+    @triton.jit
+    def _write_admitted_order(MEMBER, PREFIX, ORDER, LENGTH, BLOCK: tl.constexpr):
+        lane = tl.program_id(0).to(tl.int64)
+        row = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        base = lane * LENGTH
+        count = tl.load(PREFIX + base + LENGTH - 1)
+        member = tl.load(MEMBER + base + row, row < LENGTH, False)
+        prefix = tl.load(PREFIX + base + row, row < LENGTH, 0)
+        destination = tl.where(member, prefix - 1, count + row - prefix)
+        tl.store(ORDER + base + destination, row.to(tl.int64), row < LENGTH)
+
+    @triton.jit
+    def _gather_read_rows(W, IDX, COCK, BIAS, K, VN, KS, KC, CK, KB, S, N, H,
+                          NORMS: tl.constexpr, BLOCK: tl.constexpr):
+        entry = tl.program_id(0).to(tl.int64)
+        batch = entry // N
+        row = tl.load(IDX + entry)
+        nxt = tl.minimum(row + 1, S - 1)
+        h = tl.arange(0, BLOCK)
+        source = (batch * S + row) * H
+        values = tl.load(W + source + h, h < H, 0.0)
+        successor = tl.load(W + (batch * S + nxt) * H + h, h < H, 0.0)
+        tl.store(K + entry * H + h, values, h < H)
+        tl.store(VN + entry * H + h, successor, h < H)
+        if NORMS:
+            f = values.to(tl.float32)
+            norm = tl.sqrt(tl.sum(f * f, 0))
+            inv = tl.div_rn(1.0, tl.maximum(norm, 1e-12, propagate_nan=tl.PropagateNan.ALL))
+            tl.store(KS + entry, inv)
+            tl.store(KC + entry, tl.where(norm >= 1e-12, inv * inv, 0.0))
+        tags = tl.arange(0, 4)
+        tl.store(CK + entry * 4 + tags, tl.load(COCK + (batch * S + row) * 4 + tags))
+        tl.store(KB + entry, tl.load(BIAS + batch * S + row))
 
     @triton.jit
     def _cocktail4(CK, ck_base, cols, cm, cq0, cq1, cq2, cq3):
@@ -71,9 +144,10 @@ if _HAS_TRITON:
         return m_new, l
 
     @triton.jit
-    def _fwd_glue(RAW, KB, CQ, CK, POS, SCAL, WSP, WI, LSE, STAT, R, N, T, t0, CSPAN,
-                  s_raw_b, s_raw_r, s_kb_b, s_cq_b, s_cq_r, s_ck_b, s_pos_b,
-                  SEQ: tl.constexpr, PHASE: tl.constexpr, BR: tl.constexpr, BN: tl.constexpr):
+    def _fwd_glue(RAW, KB, CQ, CK, POS, SCAL, QS, KS, WSP, WI, LSE, STAT, R, N, T, t0, CSPAN,
+                  s_raw_b, s_raw_r, s_kb_b, s_cq_b, s_cq_r, s_ck_b, s_pos_b, s_qs_b, s_ks_b,
+                  SEQ: tl.constexpr, PHASE: tl.constexpr, RAW_ROWS: tl.constexpr,
+                  BR: tl.constexpr, BN: tl.constexpr):
         """PHASE 0: stats + weights (one column span = all of N). PHASE 1: per-span
         (max, sum) stats to STAT[b, span, 6, R]. PHASE 2: weights of one span
         from the combined LSE."""
@@ -94,6 +168,8 @@ if _HAS_TRITON:
         cq1 = tl.load(cqb + 1, rmask, 0.0)
         cq2 = tl.load(cqb + 2, rmask, 0.0)
         cq3 = tl.load(cqb + 3, rmask, 0.0)
+        if RAW_ROWS:
+            qs_r = tl.load(QS + b * s_qs_b + rows, rmask, 0.0)
         raw_base = RAW + b * s_raw_b + rows[:, None] * s_raw_r
         lb = LSE + b * 3 * R + rows
         if PHASE != 2:
@@ -107,6 +183,9 @@ if _HAS_TRITON:
                 cols = n0 + tl.arange(0, BN)
                 cm = cols < c_hi
                 raw = tl.load(raw_base + cols[None, :], rmask[:, None] & cm[None, :], 0.0)
+                if RAW_ROWS:
+                    ks_c = tl.load(KS + b * s_ks_b + cols, cm, 0.0)
+                    raw = (raw * qs_r[:, None]) * ks_c[None, :]
                 kb = tl.load(KB + b * s_kb_b + cols, cm, 0.0)
                 pos = tl.load(POS + b * s_pos_b + cols, cm, 1073741824)
                 cc, _a, _b, _c, _d = _cocktail4(CK, b * s_ck_b, cols, cm, cq0, cq1, cq2, cq3)
@@ -141,6 +220,9 @@ if _HAS_TRITON:
             cm = cols < c_hi
             om = rmask[:, None] & cm[None, :]
             raw = tl.load(raw_base + cols[None, :], om, 0.0)
+            if RAW_ROWS:
+                ks_c = tl.load(KS + b * s_ks_b + cols, cm, 0.0)
+                raw = (raw * qs_r[:, None]) * ks_c[None, :]
             kb = tl.load(KB + b * s_kb_b + cols, cm, 0.0)
             pos = tl.load(POS + b * s_pos_b + cols, cm, 1073741824)
             cc, _a, _b, _c, _d = _cocktail4(CK, b * s_ck_b, cols, cm, cq0, cq1, cq2, cq3)
@@ -155,15 +237,19 @@ if _HAS_TRITON:
             tl.store(WI + out_base + cols[None, :], (ig * w_i).to(WI.dtype.element_ty), om)
 
     @triton.jit
-    def _bwd_glue(RAW, U, UN, KB, CQ, CK, POS, SCAL, LSE, G, GP, WSP, WI, ROWS, STAT, R, N, T,
-                  t0, CSPAN, s_raw_b, s_raw_r, s_kb_b, s_cq_b, s_cq_r, s_ck_b, s_pos_b,
-                  SEQ: tl.constexpr, PHASE: tl.constexpr, BR: tl.constexpr, BN: tl.constexpr):
+    def _bwd_glue(RAW, U, UN, KB, CQ, CK, POS, SCAL, LSE, QS, KS, G, GQS, WSP, WI, ROWS, STAT,
+                  COL_PART, R, N, T, t0, CSPAN, RT,
+                  s_raw_b, s_raw_r, s_kb_b, s_cq_b, s_cq_r, s_ck_b, s_pos_b, s_qs_b, s_ks_b,
+                  SEQ: tl.constexpr, PHASE: tl.constexpr, RAW_ROWS: tl.constexpr,
+                  BR: tl.constexpr, BN: tl.constexpr):
         """PHASE 0: everything for all of N; ROWS[b, 9, R] = e_s, e_p, e_i, d_scale,
-        d_cg, dcq0..3 (x cg). PHASE 1: per-span e partials to STAT[b, span, 3, R].
-        PHASE 2: one span's g/gp/weights from the combined e (ROWS[:, 0:3]) and
-        per-span row partials to STAT[b, span, 6, R]."""
+        d_cg, dcq0..3 (x cg), plus per-row-tile column partials COL_PART[b, rt, 6, N]
+        = (dkb, col, dck0..3). PHASE 1: per-span e partials to STAT[b, span, 3, R].
+        PHASE 2: one span's g/weights/column-partials from the combined e (ROWS[:, 0:3])
+        and per-span row partials to STAT[b, span, 6, R]."""
         b = tl.program_id(0).to(tl.int64)
-        rows = tl.program_id(1) * BR + tl.arange(0, BR)
+        rt_id = tl.program_id(1)
+        rows = rt_id * BR + tl.arange(0, BR)
         span = tl.program_id(2)
         c_lo = span * CSPAN
         c_hi = tl.minimum(N, c_lo + CSPAN)
@@ -186,6 +272,8 @@ if _HAS_TRITON:
         dense = b * R * N + rows[:, None] * N
         raw_base = RAW + b * s_raw_b + rows[:, None] * s_raw_r
         rb = ROWS + b * 9 * R + rows
+        if RAW_ROWS:
+            qs_r = tl.load(QS + b * s_qs_b + rows, rmask, 0.0)
         if PHASE != 2:
             e_s = tl.zeros((BR,), tl.float32)
             e_p = tl.zeros((BR,), tl.float32)
@@ -195,6 +283,9 @@ if _HAS_TRITON:
                 cm = cols < c_hi
                 om = rmask[:, None] & cm[None, :]
                 raw = tl.load(raw_base + cols[None, :], om, 0.0)
+                if RAW_ROWS:
+                    ks_c = tl.load(KS + b * s_ks_b + cols, cm, 0.0)
+                    raw = (raw * qs_r[:, None]) * ks_c[None, :]
                 u = tl.load(U + dense + cols[None, :], om, 0.0)
                 un = tl.load(UN + dense + cols[None, :], om, 0.0)
                 kb = tl.load(KB + b * s_kb_b + cols, cm, 0.0)
@@ -222,11 +313,15 @@ if _HAS_TRITON:
         dcq1 = tl.zeros((BR,), tl.float32)
         dcq2 = tl.zeros((BR,), tl.float32)
         dcq3 = tl.zeros((BR,), tl.float32)
+        cp_base = COL_PART + (b * RT + rt_id.to(tl.int64)) * 6 * N
         for n0 in range(c_lo, c_hi, BN):
             cols = n0 + tl.arange(0, BN)
             cm = cols < c_hi
             om = rmask[:, None] & cm[None, :]
             raw = tl.load(raw_base + cols[None, :], om, 0.0)
+            if RAW_ROWS:
+                ks_c = tl.load(KS + b * s_ks_b + cols, cm, 0.0)
+                raw = (raw * qs_r[:, None]) * ks_c[None, :]
             u = tl.load(U + dense + cols[None, :], om, 0.0)
             un = tl.load(UN + dense + cols[None, :], om, 0.0)
             kb = tl.load(KB + b * s_kb_b + cols, cm, 0.0)
@@ -238,13 +333,23 @@ if _HAS_TRITON:
             w_s = tl.where(allow, tl.exp(s - lse_s[:, None]), 0.0)
             w_p = tl.where(allow, tl.exp(p - lse_p[:, None]), 0.0)
             w_i = tl.where(induct, tl.exp(s - lse_i[:, None]), 0.0)
-            gp = pg * w_p * (u - e_p[:, None])
-            g = sg * w_s * (u - e_s[:, None]) + gp + ig * w_i * (un - e_i[:, None])
-            tl.store(G + dense + cols[None, :], g, om)
-            tl.store(GP + dense + cols[None, :], gp, om)
+            gp = tl.where(om, pg * w_p * (u - e_p[:, None]), 0.0)
+            g = tl.where(om, sg * w_s * (u - e_s[:, None]) + gp + ig * w_i * (un - e_i[:, None]), 0.0)
+            if RAW_ROWS:
+                tl.store(G + dense + cols[None, :], (g * ks_c[None, :]).to(G.dtype.element_ty), om)
+                tl.store(GQS + dense + cols[None, :], (g * qs_r[:, None]).to(GQS.dtype.element_ty), om)
+            else:
+                tl.store(G + dense + cols[None, :], g.to(G.dtype.element_ty), om)
             tl.store(WSP + dense + cols[None, :],
                      (sg * w_s + pg * w_p).to(WSP.dtype.element_ty), om)
             tl.store(WI + dense + cols[None, :], (ig * w_i).to(WI.dtype.element_ty), om)
+            tl.store(cp_base + 0 * N + cols, tl.sum(g, 0), cm)
+            if RAW_ROWS:
+                tl.store(cp_base + 1 * N + cols, tl.sum(g * raw, 0), cm)
+            tl.store(cp_base + 2 * N + cols, tl.sum(gp * cq0[:, None], 0), cm)
+            tl.store(cp_base + 3 * N + cols, tl.sum(gp * cq1[:, None], 0), cm)
+            tl.store(cp_base + 4 * N + cols, tl.sum(gp * cq2[:, None], 0), cm)
+            tl.store(cp_base + 5 * N + cols, tl.sum(gp * cq3[:, None], 0), cm)
             d_scale += tl.sum(g * raw, 1)
             d_cg += tl.sum(gp * cc, 1)
             dcq0 += tl.sum(gp * ck0[None, :], 1)
@@ -266,6 +371,78 @@ if _HAS_TRITON:
         tl.store(out + 3 * step, dcq1 * cg, rmask)
         tl.store(out + 4 * step, dcq2 * cg, rmask)
         tl.store(out + 5 * step, dcq3 * cg, rmask)
+
+
+@torch.library.custom_op("dabsn::admitted_order", mutates_args=())
+def admitted_order(member: Tensor) -> tuple[Tensor, Tensor]:
+    """Stable partition of a binary membership mask and its per-lane counts."""
+    batch, length = member.shape
+    if not (_HAS_TRITON and member.is_cuda and member.is_contiguous()
+            and batch > 0 and 0 < length < (1 << 31)):
+        return member.sum(dim=1), torch.argsort(
+            member.to(torch.uint8), dim=1, descending=True, stable=True
+        )
+    prefix = member.cumsum(1, dtype=torch.int32)
+    order = torch.empty_like(member, dtype=torch.int64)
+    block = 256
+    with torch.cuda.device(member.device):
+        _write_admitted_order[(batch, triton.cdiv(length, block))](
+            member, prefix, order, length, BLOCK=block,
+        )
+    return prefix[:, -1].to(torch.int64), order
+
+
+@admitted_order.register_fake
+def _admitted_order_fake(member):
+    return member.new_empty((member.shape[0],), dtype=torch.int64), member.new_empty(
+        member.shape, dtype=torch.int64
+    )
+
+
+def gather_read_rows(w, idx, cock, bias, dtype, *, norms):
+    """Gather key, successor and metadata in one pass, casting only selected rows."""
+    if not (_HAS_TRITON and w.is_cuda and w.dtype in
+            (torch.float16, torch.bfloat16, torch.float32)
+            and all(value.is_contiguous() for value in (w, idx, cock, bias))):
+        return None
+    batch, length, hidden = w.shape
+    entries = idx.shape[1]
+    if not (batch * entries > 0 and 0 < hidden <= 4096):
+        return None
+    key = w.new_empty((batch, entries, hidden), dtype=dtype)
+    successor = torch.empty_like(key)
+    key_norm = w.new_empty((batch, entries), dtype=torch.float32) if norms else bias
+    norm_grad = torch.empty_like(key_norm) if norms else bias
+    key_cock = cock.new_empty((batch, entries, 4))
+    key_bias = bias.new_empty((batch, entries))
+    with torch.cuda.device(w.device):
+        _gather_read_rows[(batch * entries,)](
+            w, idx, cock, bias, key, successor, key_norm, norm_grad, key_cock, key_bias,
+            length, entries, hidden, NORMS=norms, BLOCK=triton.next_power_of_2(max(32, hidden)),
+            num_warps=4, enable_fp_fusion=False,
+        )
+    return key, successor, key_norm, norm_grad, key_cock, key_bias
+
+
+def merge_read_write_gradients(w, idx, dk, dv, dvn, ks, kc, col, scal):
+    """Use a distinct admitted-row index to assemble the write adjoint by row."""
+    batch, length, hidden = w.shape
+    entries = idx.shape[1]
+    if not (_HAS_TRITON and w.is_cuda and w.dtype in _WRITE_GRAD_DTYPES
+            and batch > 0 and length > 0 and hidden > 0 and entries > 0):
+        return None
+    inverse = idx.new_full((batch, length), -1, dtype=torch.int32)
+    out = torch.empty(w.shape, device=w.device, dtype=w.dtype)
+    block, rows = 256, 4
+    with torch.cuda.device(w.device):
+        _write_inverse_bank[(batch, triton.cdiv(entries, block))](
+            idx, inverse, length, entries, BLOCK=block,
+        )
+        _merge_write_gradients[(triton.cdiv(batch * length, rows), triton.cdiv(hidden, block))](
+            w, inverse, dk, dv, dvn, ks.contiguous(), kc.contiguous(), col, scal, out,
+            batch, length, entries, hidden, *w.stride(), ROWS=rows, BLOCK=block,
+        )
+    return out
 
 
 def glue_supported(raw: Tensor, *operands: Tensor) -> bool:
@@ -326,44 +503,63 @@ def _combine_lse(stat: Tensor) -> Tensor:
 
 
 def forward_glue(raw: Tensor, kb: Tensor, cq: Tensor, ck: Tensor, pos: Tensor, scal: Tensor,
-                 t0: int, total_rows: int, seq: bool, out_dtype=None):
-    """(wsp, wi, lse[b,3,R]) for one block; raw [b,R,n] FP32 normalized-dot scores.
-    ``wsp``/``wi`` are GEMM operands, written in ``out_dtype`` (default FP32)."""
+                 t0: int, total_rows: int, seq: bool, out_dtype=None,
+                 qs: Tensor | None = None, ks: Tensor | None = None,
+                 wsp_out: Tensor | None = None, wi_out: Tensor | None = None):
+    """(wsp, wi, lse[b,3,R]) for one block; raw [b,R,n] FP32 scores (optionally
+    scaled in-kernel by ``qs`` [b,R] and ``ks`` [b,n]). ``wsp``/``wi`` are GEMM
+    operands, written in ``out_dtype`` (default FP32)."""
     raw = raw.contiguous()
     _check(kb, cq, ck, pos)
     nb, R, N = raw.shape
     dt = out_dtype or torch.float32
-    wsp = torch.empty((nb, R, N), device=raw.device, dtype=dt)
-    wi = torch.empty_like(wsp)
+    raw_rows = qs is not None and ks is not None
+    if raw_rows:
+        qs_t = qs.contiguous()
+        ks_t = ks.contiguous()
+        s_qs_b, s_ks_b = qs_t.stride(0), ks_t.stride(0)
+    else:
+        qs_t = kb
+        ks_t = kb
+        s_qs_b, s_ks_b = 0, 0
+    wsp = raw.new_empty(raw.shape, dtype=dt) if wsp_out is None else wsp_out
+    wi = torch.empty_like(wsp) if wi_out is None else wi_out
     lse = torch.empty((nb, 3, R), device=raw.device, dtype=torch.float32)
     br, bn, spans = _tiles(nb, R, N, raw.device)
     rt = triton.cdiv(R, br)
     strides = (raw.stride(0), raw.stride(1), kb.stride(0), cq.stride(0), cq.stride(1),
-               ck.stride(0), pos.stride(0))
+               ck.stride(0), pos.stride(0), s_qs_b, s_ks_b)
     with torch.cuda.device(raw.device):
         if spans == 1:
-            _fwd_glue[(nb, rt, 1)](raw, kb, cq, ck, pos, scal, wsp, wi, lse, lse, R, N,
-                                   total_rows, t0, N, *strides, SEQ=bool(seq), PHASE=0, BR=br,
-                                   BN=bn, num_warps=4)
+            _fwd_glue[(nb, rt, 1)](raw, kb, cq, ck, pos, scal, qs_t, ks_t, wsp, wi, lse, lse, R, N,
+                                   total_rows, t0, N, *strides, SEQ=bool(seq), PHASE=0,
+                                   RAW_ROWS=raw_rows, BR=br, BN=bn, num_warps=4)
         else:
             span = _span(N, spans, bn)
             spans = triton.cdiv(N, span)
             stat = torch.empty((nb, spans, 6, R), device=raw.device, dtype=torch.float32)
-            _fwd_glue[(nb, rt, spans)](raw, kb, cq, ck, pos, scal, wsp, wi, lse, stat, R, N,
-                                       total_rows, t0, span, *strides, SEQ=bool(seq), PHASE=1,
-                                       BR=br, BN=bn, num_warps=4)
+            _fwd_glue[(nb, rt, spans)](raw, kb, cq, ck, pos, scal, qs_t, ks_t, wsp, wi, lse, stat,
+                                       R, N, total_rows, t0, span, *strides, SEQ=bool(seq),
+                                       PHASE=1, RAW_ROWS=raw_rows, BR=br, BN=bn, num_warps=4)
             lse.copy_(_combine_lse(stat))
-            _fwd_glue[(nb, rt, spans)](raw, kb, cq, ck, pos, scal, wsp, wi, lse, stat, R, N,
-                                       total_rows, t0, span, *strides, SEQ=bool(seq), PHASE=2,
-                                       BR=br, BN=bn, num_warps=4)
+            _fwd_glue[(nb, rt, spans)](raw, kb, cq, ck, pos, scal, qs_t, ks_t, wsp, wi, lse, stat,
+                                       R, N, total_rows, t0, span, *strides, SEQ=bool(seq),
+                                       PHASE=2, RAW_ROWS=raw_rows, BR=br, BN=bn, num_warps=4)
     return wsp, wi, lse
 
 
 def backward_glue(raw: Tensor, u: Tensor, un: Tensor, kb: Tensor, cq: Tensor, ck: Tensor,
                   pos: Tensor, scal: Tensor, lse: Tensor, t0: int, total_rows: int, seq: bool,
-                  out_dtype=None):
-    """(g, gp, wsp, wi, rows[b,9,R]) for one block. ``g``/``gp`` FP32; ``wsp``/``wi``
-    in ``out_dtype``. ``rows``: e_s, e_p, e_i, d_scale, d_cg, dcq[0..3] (x cg)."""
+                  out_dtype=None, qs: Tensor | None = None, ks: Tensor | None = None):
+    """Fused backward glue with in-kernel column reductions (no ``gp`` materialization).
+
+    Returns ``(g_out, g_qs, wsp, wi, rows, dkb_blk, col_blk, dck_blk)`` where:
+    - ``g_out`` is in ``out_dtype`` (``g * ks`` when ``qs``/``ks`` provided, else ``g``);
+    - ``g_qs`` is ``g * qs`` in ``out_dtype`` when ``qs``/``ks`` provided, else ``None``;
+    - ``wsp``/``wi`` are in ``out_dtype``;
+    - ``rows`` [b, 9, R] holds e_s, e_p, e_i, d_scale, d_cg, dcq[0..3] (x cg);
+    - ``dkb_blk`` [b, N], ``col_blk`` [b, N] (valid when raw_rows), ``dck_blk`` [b, N, 4].
+    """
     raw = raw.contiguous()
     u = u.contiguous()
     un = un.contiguous()
@@ -371,33 +567,55 @@ def backward_glue(raw: Tensor, u: Tensor, un: Tensor, kb: Tensor, cq: Tensor, ck
     _check(kb, cq, ck, pos)
     nb, R, N = raw.shape
     dt = out_dtype or torch.float32
-    g = torch.empty_like(raw)
-    gp = torch.empty_like(raw)
+    raw_rows = qs is not None and ks is not None
+    if raw_rows:
+        qs_t = qs.contiguous()
+        ks_t = ks.contiguous()
+        s_qs_b, s_ks_b = qs_t.stride(0), ks_t.stride(0)
+        g_qs = torch.empty((nb, R, N), device=raw.device, dtype=dt)
+    else:
+        qs_t = kb
+        ks_t = kb
+        s_qs_b, s_ks_b = 0, 0
+        g_qs = None
+    g_out = torch.empty((nb, R, N), device=raw.device, dtype=dt)
     wsp = torch.empty((nb, R, N), device=raw.device, dtype=dt)
     wi = torch.empty_like(wsp)
     rows = torch.empty((nb, 9, R), device=raw.device, dtype=torch.float32)
     br, bn, spans = _tiles(nb, R, N, raw.device)
     rt = triton.cdiv(R, br)
+    col_part = torch.empty((nb, rt, 6, N), device=raw.device, dtype=torch.float32)
     strides = (raw.stride(0), raw.stride(1), kb.stride(0), cq.stride(0), cq.stride(1),
-               ck.stride(0), pos.stride(0))
+               ck.stride(0), pos.stride(0), s_qs_b, s_ks_b)
+    gqs_arg = g_qs if raw_rows else g_out
     with torch.cuda.device(raw.device):
         if spans == 1:
-            _bwd_glue[(nb, rt, 1)](raw, u, un, kb, cq, ck, pos, scal, lse, g, gp, wsp, wi, rows,
-                                   rows, R, N, total_rows, t0, N, *strides, SEQ=bool(seq),
-                                   PHASE=0, BR=br, BN=bn, num_warps=4)
+            _bwd_glue[(nb, rt, 1)](raw, u, un, kb, cq, ck, pos, scal, lse, qs_t, ks_t,
+                                   g_out, gqs_arg, wsp, wi, rows, rows, col_part,
+                                   R, N, total_rows, t0, N, rt, *strides,
+                                   SEQ=bool(seq), PHASE=0, RAW_ROWS=raw_rows,
+                                   BR=br, BN=bn, num_warps=4)
         else:
             span = _span(N, spans, bn)
             spans = triton.cdiv(N, span)
             stat = torch.empty((nb, spans, 6, R), device=raw.device, dtype=torch.float32)
-            _bwd_glue[(nb, rt, spans)](raw, u, un, kb, cq, ck, pos, scal, lse, g, gp, wsp, wi,
-                                       rows, stat, R, N, total_rows, t0, span, *strides,
-                                       SEQ=bool(seq), PHASE=1, BR=br, BN=bn, num_warps=4)
+            _bwd_glue[(nb, rt, spans)](raw, u, un, kb, cq, ck, pos, scal, lse, qs_t, ks_t,
+                                       g_out, gqs_arg, wsp, wi, rows, stat, col_part,
+                                       R, N, total_rows, t0, span, rt, *strides,
+                                       SEQ=bool(seq), PHASE=1, RAW_ROWS=raw_rows,
+                                       BR=br, BN=bn, num_warps=4)
             rows[:, 0:3].copy_(stat[:, :, 0:3].sum(1))
-            _bwd_glue[(nb, rt, spans)](raw, u, un, kb, cq, ck, pos, scal, lse, g, gp, wsp, wi,
-                                       rows, stat, R, N, total_rows, t0, span, *strides,
-                                       SEQ=bool(seq), PHASE=2, BR=br, BN=bn, num_warps=4)
+            _bwd_glue[(nb, rt, spans)](raw, u, un, kb, cq, ck, pos, scal, lse, qs_t, ks_t,
+                                       g_out, gqs_arg, wsp, wi, rows, stat, col_part,
+                                       R, N, total_rows, t0, span, rt, *strides,
+                                       SEQ=bool(seq), PHASE=2, RAW_ROWS=raw_rows,
+                                       BR=br, BN=bn, num_warps=4)
             rows[:, 3:9].copy_(stat.sum(1))
-    return g, gp, wsp, wi, rows
+    cols = col_part.sum(1)  # [nb, 6, N]
+    dkb_blk = cols[:, 0]
+    col_blk = cols[:, 1] if raw_rows else None
+    dck_blk = cols[:, 2:6].transpose(1, 2)
+    return g_out, g_qs, wsp, wi, rows, dkb_blk, col_blk, dck_blk
 
 
 __all__ = ["backward_glue", "forward_glue", "glue_supported"]

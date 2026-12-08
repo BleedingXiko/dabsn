@@ -152,6 +152,49 @@ def test_persistent_path_refuses_fake_tensors():
     assert persistent_core_supported(torch.empty(2, 3, 4, device="cuda"))
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("batch,hidden", [(5, 128), (16, 1024), (2, 2048)])
+def test_weight_stationary_tensor_core_launch_and_parity(monkeypatch, dtype, batch, hidden):
+    import os
+
+    from dabsn.kernels.cuda_ext import load_cuda_ext
+
+    if os.environ.get("DABSN_TEST_CPP_STEPWISE") != "1":
+        pytest.skip("enable native CUDA extension validation")
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires Ampere or newer")
+    if torch.cuda.get_device_properties(0).multi_processor_count < (hidden + 31) // 32:
+        pytest.skip("the weight tile grid does not fit this device")
+    extension = load_cuda_ext(required=True)
+    names = {"launch_core_ws_fwd_cuda", "launch_core_ws_bwd_cuda"}
+    calls = set()
+    for name in names:
+        launch = getattr(extension, name)
+
+        def track(*args, launcher=launch, kernel=name):
+            assert launcher(*args), kernel
+            calls.add(kernel)
+            return True
+
+        monkeypatch.setattr(extension, name, track)
+    monkeypatch.setenv("DABSN_CORE_PERSISTENT", "1")
+    monkeypatch.setenv("DABSN_CORE_WS_FORCE", "1")
+    core = _core(batch, hidden, 9)
+    x = torch.randn(batch, 9, hidden)
+    with torch.no_grad():
+        cots = [torch.randn_like(out) for out in core(x, return_writes=True, return_cocktail=True)]
+    monkeypatch.setenv("DABSN_CORE_WS_TENSOR_CORES", "0")
+    expected = _bptt(core, x, cots, device="cuda", dtype=dtype)
+    assert calls == names
+    calls.clear()
+    monkeypatch.setenv("DABSN_CORE_WS_TENSOR_CORES", "required")
+    actual = _bptt(core, x, cots, device="cuda", dtype=dtype)
+    assert calls == names
+    for name, want in expected.items():
+        limit = 2e-2 if dtype == torch.bfloat16 else 3e-3
+        assert (actual[name] - want).abs().max() <= limit * want.abs().max().clamp_min(1.0), name
+
+
 @pytest.mark.parametrize("B,H,T", [(3, 40, 37), (16, 96, 20)])
 def test_online_credit_fused_replay_matches_fp64_reference_over_two_chunks(monkeypatch, B, H, T):
     from dabsn.temporal_credit import OnlineCoreFrame, initial_core_eligibility

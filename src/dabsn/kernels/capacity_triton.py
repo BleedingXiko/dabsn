@@ -1,11 +1,13 @@
 """Triton Capacity routing, selected-row scan, reverse scan and online replay.
 
 Dense scans and canonical geometric routes parallelize across row tiles and
-batch lanes. Arbitrary caller-supplied routes retain a per-batch fallback that
-preserves dependencies when rows change slot order. Row tiles bound live
-registers; sparse execution loads only routed rows, including eligibility.
+batch lanes. Arbitrary routes group forward events by lane and row while
+preserving each row's chronological order. The reverse path preserves row
+dependencies when events change slot order.
 """
 from __future__ import annotations
+
+import os
 
 import torch
 from ._arch import on_tensor_device
@@ -13,7 +15,10 @@ from ._arch import on_tensor_device
 try:
     import triton
     import triton.language as tl
-    from triton.language.extra.cuda import libdevice
+    try:
+        from triton.language.extra import libdevice
+    except ImportError:
+        from triton.language.extra.cuda import libdevice
 except ImportError:
     triton = None
 
@@ -92,6 +97,82 @@ if triton is not None:
                 tl.store(ACT+q, act, a<A)
                 tl.store(OLD+q, prev, a<A)
                 tl.store(STATES+q, state, a<A)
+
+    @triton.jit
+    def _route_activation_kernel(X, K, BIAS, IDX, ACT, A, D, BD: tl.constexpr,
+                                 MODE: tl.constexpr):
+        event = tl.program_id(0).to(tl.int64)
+        row = tl.load(IDX + event)
+        d = tl.arange(0, BD)
+        xt = tl.load(X + (event // A) * D + d, d < D, 0)
+        key = _operand(tl.load(K + row * D + d, d < D, 0).to(xt.dtype), MODE)
+        bias = _operand(tl.load(BIAS + row).to(xt.dtype), MODE)
+        pre = _operand(tl.sum(key * xt, 0) + bias, MODE)
+        tl.store(ACT + event, _operand(libdevice.tanh(pre), MODE))
+
+    @triton.jit
+    def _route_scan_kernel(SORTED, ORDER, ACT, OLD, STATES, Z, R, EVENTS, C, BLOCK: tl.constexpr):
+        cursor = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+        row = tl.load(SORTED + cursor, cursor < EVENTS, -1)
+        previous = tl.load(SORTED + cursor - 1, (cursor > 0) & (cursor < EVENTS), -1)
+        head = (cursor < EVENTS) & (row != previous)
+        if tl.sum(head.to(tl.int32), 0) > 0:
+            state = tl.load(Z + row, head, 0)
+            logit = tl.load(R + row % C, head, 0).to(ACT.dtype.element_ty)
+            rho = 1 / (1 + libdevice.exp(-logit))
+            active = head
+            while tl.sum(active.to(tl.int32), 0) > 0:
+                event = tl.load(ORDER + cursor, active, 0)
+                act = tl.load(ACT + event, active, 0)
+                tl.store(OLD + event, state, active)
+                new_state = rho * state.to(act.dtype) + (1 - rho) * act
+                tl.store(STATES + event, new_state, active)
+                state = tl.where(active, new_state.to(state.dtype), state)
+                cursor += 1
+                next_row = tl.load(SORTED + cursor, active & (cursor < EVENTS), -1)
+                active = active & (cursor < EVENTS) & (next_row == row)
+            tl.store(Z + row, state, head)
+
+    @triton.jit
+    def _route_value_vjp_kernel(DY, V, GAIN, IDX, STATES, DZ_EVENTS, VALUE_EVENTS, GAIN_EVENTS,
+                               A, S, BS: tl.constexpr, MODE: tl.constexpr):
+        event = tl.program_id(0).to(tl.int64)
+        row = tl.load(IDX + event)
+        s = tl.arange(0, BS)
+        grad = tl.load(DY + (event // A) * S + s, s < S, 0).to(STATES.dtype.element_ty)
+        value = _operand(tl.load(V + row * S + s, s < S, 0).to(grad.dtype), MODE)
+        state = _operand(tl.load(STATES + event), MODE)
+        dot = tl.sum(grad * value, 0)
+        gain = tl.load(GAIN).to(grad.dtype)
+        tl.store(DZ_EVENTS + event, gain * dot)
+        tl.store(VALUE_EVENTS + event, gain * state)
+        tl.store(GAIN_EVENTS + event, dot * state)
+
+    @triton.jit
+    def _route_reverse_kernel(SORTED, ORDER, ACT, OLD, DZ_EVENTS, DZ, R, CREDIT, DR,
+                              EVENTS, C, BLOCK: tl.constexpr):
+        cursor = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+        row = tl.load(SORTED + cursor, cursor < EVENTS, -1)
+        following = tl.load(SORTED + cursor + 1, cursor + 1 < EVENTS, -1)
+        tail = (cursor < EVENTS) & (row != following)
+        if tl.sum(tail.to(tl.int32), 0) > 0:
+            carry = tl.load(DZ + row, tail, 0)
+            logit = tl.load(R + row % C, tail, 0).to(carry.dtype)
+            rho = 1 / (1 + libdevice.exp(-logit))
+            active = tail
+            while tl.sum(active.to(tl.int32), 0) > 0:
+                event = tl.load(ORDER + cursor, active, 0)
+                act = tl.load(ACT + event, active, 0)
+                prev = tl.load(OLD + event, active, 0)
+                gz = carry + tl.load(DZ_EVENTS + event, active, 0)
+                slope = (1 - rho) * (1 - act * act)
+                tl.store(CREDIT + event, gz * slope, active)
+                tl.store(DR + event, gz * rho * (1 - rho) * (prev - act), active)
+                carry = tl.where(active, gz * rho, carry)
+                cursor -= 1
+                previous = tl.load(SORTED + cursor, active & (cursor >= 0), -1)
+                active = active & (cursor >= 0) & (previous == row)
+            tl.store(DZ + row, carry, tail)
 
     @triton.jit
     def _readout_kernel(STATES, IDX, V, GAIN, Y, S: tl.constexpr, A: tl.constexpr,
@@ -356,6 +437,13 @@ def address(x, projection, active):
     return out
 
 
+def _ordered_route_events(indices, row_count):
+    # Stable sort preserves token order while assigning each (lane, row) its
+    # own chain, even when successive tokens select that row at different slots.
+    lane = torch.arange(indices.shape[0], device=indices.device, dtype=torch.long).view(-1, 1, 1)
+    return torch.sort((indices + lane * row_count).reshape(-1), stable=True)
+
+
 @on_tensor_device
 def forward(x,key,bias,logit,value,gain,features,indices,sparse,stable_slots=False,operand_mode=0):
     b,t,d = x.shape
@@ -366,18 +454,67 @@ def forward(x,key,bias,logit,value,gain,features,indices,sparse,stable_slots=Fal
     out = x.new_zeros((b,t,s))
     acts,old,states = [x.new_empty((b,t,a)) for _ in range(3)]
     if b and t:
-        grid = (b,triton.cdiv(a,ra)) if parallel else (b,1)
-        _forward_kernel[grid](x,key,bias,logit,value,gain,features,indices,out,acts,old,states,
-                              t,d,c,s,a,sparse,triton.next_power_of_2(d),triton.next_power_of_2(s),ra,parallel,operand_mode,
-                              enable_fp_fusion=False)
+        if parallel:
+            grid = (b, triton.cdiv(a, ra))
+            _forward_kernel[grid](
+                x, key, bias, logit, value, gain, features, indices, out, acts, old, states,
+                t, d, c, s, a, sparse, triton.next_power_of_2(d), triton.next_power_of_2(s),
+                ra, parallel, operand_mode, enable_fp_fusion=False,
+            )
+        else:
+            sorted_rows, order = _ordered_route_events(indices, c)
+            events = indices.numel()
+            _route_activation_kernel[(events,)](
+                x, key, bias, indices, acts, a, d, triton.next_power_of_2(d), operand_mode,
+                enable_fp_fusion=False,
+            )
+            _route_scan_kernel[(triton.cdiv(events, 32),)](
+                sorted_rows, order, acts, old, states, features, logit, events, c, 32,
+                num_warps=1, enable_fp_fusion=False,
+            )
         _readout_kernel[(b*t,triton.cdiv(s,64))](states,indices,value,gain,out,s,a,sparse,
                                                64,32,operand_mode,enable_fp_fusion=False)
     return [out,acts,old,states]
 
 
+def _route_backward(x, key, logit, value, gain, indices, local, rows, acts, old, states,
+                    gout, gfinal, operand_mode):
+    b, t, d = x.shape
+    c, s = value.shape
+    a = indices.shape[-1]
+    gp = gfinal.clone()
+    gx = torch.zeros_like(x)
+    if not indices.numel():
+        return [gx, x.new_zeros((rows, d)), x.new_zeros((rows,)), x.new_zeros((rows,)),
+                x.new_zeros((rows, s)), x.new_zeros(()), gp]
+
+    events = indices.numel()
+    dz, values, gains, credit, retention = [torch.empty_like(acts) for _ in range(5)]
+    _route_value_vjp_kernel[(events,)](
+        gout, value, gain, indices, states, dz, values, gains, a, s,
+        triton.next_power_of_2(s), operand_mode, enable_fp_fusion=False,
+    )
+    sorted_rows, order = _ordered_route_events(indices, c)
+    _route_reverse_kernel[(triton.cdiv(events, 32),)](
+        sorted_rows, order, acts, old, dz, gp, logit, credit, retention, events, c, 32,
+        num_warps=1, enable_fp_fusion=False,
+    )
+    _input_vjp_kernel[(b * t, triton.cdiv(d, 64))](
+        credit, indices, key, gx, d, a, True, 64, 32, operand_mode, enable_fp_fusion=False,
+    )
+    return [
+        gx, row_outer_reduce(local, credit, x, rows), row_reduce(local, credit.reshape(-1), rows),
+        row_reduce(local, retention.reshape(-1), rows), row_outer_reduce(local, values, gout, rows),
+        gains.sum(), gp,
+    ]
+
+
 @on_tensor_device
 def backward(x,key,logit,value,gain,indices,local,rows,acts,old,states,gout,gfinal,
              ek,eb,er,sparse,online,stable_slots=False,operand_mode=0):
+    if sparse and not stable_slots and not online:
+        return _route_backward(x, key, logit, value, gain, indices, local, rows, acts, old,
+                               states, gout, gfinal, operand_mode)
     b,t,d = x.shape
     c,s = value.shape
     a = acts.shape[2]
@@ -478,6 +615,68 @@ GROUP_CONFIG = {"nt": {"BN": 128, "num_warps": 4, "num_stages": 3},
                 "nn": {"BN": 128, "num_warps": 4, "num_stages": 3},
                 "tn": {"BM": 128, "BN": 128, "num_warps": 8, "num_stages": 2}}
 
+_GROUP_TILE_CANDIDATES = {
+    "nt": (
+        ("base", {"BN": 128, "num_warps": 4, "num_stages": 3}),
+        ("bn32_w4_s2", {"BN": 32, "num_warps": 4, "num_stages": 2}),
+        ("bn64_w4_s3", {"BN": 64, "num_warps": 4, "num_stages": 3}),
+        ("bn128_w8_s3", {"BN": 128, "num_warps": 8, "num_stages": 3}),
+        ("bn128_w8_s4", {"BN": 128, "num_warps": 8, "num_stages": 4}),
+    ),
+    "nn": (
+        ("base", {"BN": 128, "num_warps": 4, "num_stages": 3}),
+        ("bn32_w4_s2", {"BN": 32, "num_warps": 4, "num_stages": 2}),
+        ("bn64_w4_s3", {"BN": 64, "num_warps": 4, "num_stages": 3}),
+        ("bn128_w8_s3", {"BN": 128, "num_warps": 8, "num_stages": 3}),
+        ("bn128_w8_s4", {"BN": 128, "num_warps": 8, "num_stages": 4}),
+    ),
+    "tn": (
+        ("base", {"BM": 128, "BN": 128, "num_warps": 8, "num_stages": 2}),
+        ("bm64_bn128_w4_s3", {"BM": 64, "BN": 128, "num_warps": 4, "num_stages": 3}),
+        ("bm128_bn64_w4_s3", {"BM": 128, "BN": 64, "num_warps": 4, "num_stages": 3}),
+        ("bm128_bn128_w8_s3", {"BM": 128, "BN": 128, "num_warps": 8, "num_stages": 3}),
+    ),
+}
+def _cap_bucket(n: int) -> int:
+    if n <= 64:
+        return 64
+    if n <= 256:
+        return 256
+    if n <= 1024:
+        return 1024
+    return 4096
+
+
+def _choose_group_cfg(op: str, device, lowp: int, dim0: int, dim1: int, work: int, runner, *,
+                      splits=(), groups=1):
+    """Per-GPU autotuned tile selection for sparse grouped GEMMs (distributed-safe)."""
+    from . import autotune
+
+    default_cfg = GROUP_CONFIG[op]
+    if not autotune.enabled():
+        return default_cfg
+    candidates = dict(_GROUP_TILE_CANDIDATES[op])
+    if lowp and dim0 >= 256:
+        candidates["bk64"] = {**default_cfg, "BK": 64, "num_stages": 2}
+        if op == "tn":
+            candidates["bk64_compact"] = {**candidates["bk64"], "BM": 64, "BN": 64, "num_warps": 4}
+        else:
+            candidates["bk64_compact"] = {**candidates["bk64"], "BN": 64}
+    compact = os.environ.get("DABSN_CAPACITY_COMPACT_TILES", "0") == "1"
+    if compact and ((op == "tn" and dim0 <= 32) or (op != "tn" and work <= groups * 128)):
+        candidates["bm16"] = {**default_cfg, "BM": 16, "BN": 64, "num_stages": 2, "num_warps": 4}
+        candidates["bm32"] = {**candidates["bm16"], "BM": 32}
+    for split in splits:
+        candidates[f"split{split}"] = {**default_cfg, "SPLITS": split}
+    key = ("cap_group_tile_v5", op, int(lowp), _input_precision(), _cap_bucket(int(dim0)),
+           _cap_bucket(int(dim1)), autotune.bucket(work), autotune.bucket(groups), compact, splits)
+    name = autotune.choose(
+        key,
+        device,
+        {name: (lambda cfg=cfg: runner(cfg)) for name, cfg in candidates.items()},
+    )
+    return candidates.get(name, default_cfg)
+
 
 if triton is not None:
     @triton.jit
@@ -562,7 +761,7 @@ if triton is not None:
                            BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
                            MODE_P: tl.constexpr, HAS_SCALE: tl.constexpr,
                            SEQS: tl.constexpr, C: tl.constexpr, LOWP: tl.constexpr,
-                           IP: tl.constexpr):
+                           IP: tl.constexpr, SPLITS: tl.constexpr = 1):
         # OUT[g*A + a, n] = sum over bucket-g tokens of P[token, a] * IN[token, n].
         # One writer per output element; tokens are summed in sorted order.
         # 1D grid: column blocks, then row blocks, then buckets (L2 reuse).
@@ -575,6 +774,14 @@ if triton is not None:
         nm = n < N
         lo = tl.load(OFF+g)
         hi = tl.load(OFF+g+1)
+        if SPLITS > 1:
+            split = tl.program_id(1).to(tl.int64)
+            blocks = tl.cdiv(hi - lo, BK)
+            first_block = blocks * split // SPLITS
+            end_block = blocks * (split + 1) // SPLITS
+            hi = tl.minimum(hi, lo + end_block * BK)
+            lo += first_block * BK
+            OUT += split * C * N
         acc = tl.zeros((BM, BN), tl.float32)
         for p0 in range(lo, hi, BK):
             pos = p0+tl.arange(0, BK)
@@ -664,6 +871,82 @@ if triton is not None:
             tl.store(DZ+b*C+row, gz*rho, am)
             tl.store(CREDIT+q, gz*((1-rho)*(1-act*act)), am)
             tl.store(DRE+q, gz*rho*(1-rho)*(prev-act), am)
+
+    @triton.jit
+    def _segment_scan_kernel(PERM, OFF, PRE, PRE_G, BIAS, R, Z, US, ACT, OLD, STATES,
+                             B: tl.constexpr, C: tl.constexpr, A: tl.constexpr,
+                             BA: tl.constexpr, MODE: tl.constexpr, ACT_MODE: tl.constexpr):
+        segment = tl.program_id(0).to(tl.int64)
+        lo = tl.load(OFF + segment)
+        hi = tl.load(OFF + segment + 1)
+        if lo < hi:
+            a = tl.program_id(1) * BA + tl.arange(0, BA)
+            valid = a < A
+            row = segment // B * A + a
+            state_row = segment % B * C + row
+            bias = _operand(tl.load(BIAS + row, valid, 0).to(tl.float32), MODE)
+            rho = 1 / (1 + libdevice.exp(-tl.load(R + row, valid, 0).to(tl.float32)))
+            carry = tl.load(Z + state_row, valid, 0)
+            for p in range(lo, hi):
+                token = tl.load(PERM + p)
+                event = token * A + a
+                u = _operand(tl.load(PRE + event, valid, 0).to(tl.float32) + bias, MODE)
+                if ACT_MODE:
+                    gate = _operand(tl.load(PRE_G + event, valid, 0).to(tl.float32), MODE)
+                    sig = 1 / (1 + libdevice.exp(-gate))
+                    if ACT_MODE == 1:
+                        act = _operand((gate * sig) * u, MODE)
+                    else:
+                        act = _operand(sig * libdevice.tanh(u), MODE)
+                    tl.store(US + event, u, valid)
+                else:
+                    act = _operand(libdevice.tanh(u), MODE)
+                state = rho * carry + (1 - rho) * act
+                tl.store(ACT + event, act, valid)
+                tl.store(OLD + event, carry, valid)
+                tl.store(STATES + event, state, valid)
+                carry = state.to(Z.dtype.element_ty)
+            tl.store(Z + state_row, carry, valid)
+
+    @triton.jit
+    def _segment_reverse_kernel(PERM, OFF, U, GAIN, R, US, GS, ACT, OLD, DZ, DK, DG, DR,
+                                B: tl.constexpr, C: tl.constexpr, A: tl.constexpr,
+                                BA: tl.constexpr, ACT_MODE: tl.constexpr):
+        segment = tl.program_id(0).to(tl.int64)
+        lo = tl.load(OFF + segment)
+        hi = tl.load(OFF + segment + 1)
+        if lo < hi:
+            a = tl.program_id(1) * BA + tl.arange(0, BA)
+            valid = a < A
+            row = segment // B * A + a
+            state_row = segment % B * C + row
+            rho = 1 / (1 + libdevice.exp(-tl.load(R + row, valid, 0).to(tl.float32)))
+            gain = tl.load(GAIN).to(tl.float32)
+            carry = tl.load(DZ + state_row, valid, 0)
+            for i in range(hi - lo):
+                token = tl.load(PERM + hi - 1 - i)
+                event = token * A + a
+                act = tl.load(ACT + event, valid, 0)
+                old = tl.load(OLD + event, valid, 0)
+                grad = gain * tl.load(U + event, valid, 0) + carry
+                if ACT_MODE:
+                    u = tl.load(US + event, valid, 0).to(tl.float32)
+                    gate = tl.load(GS + event, valid, 0).to(tl.float32)
+                    sig = 1 / (1 + libdevice.exp(-gate))
+                    if ACT_MODE == 1:
+                        du = gate * sig
+                        dg = sig * (1 + gate * (1 - sig)) * u
+                    else:
+                        ua = libdevice.tanh(u)
+                        du = sig * (1 - ua * ua)
+                        dg = sig * (1 - sig) * ua
+                    tl.store(DK + event, grad * (1 - rho) * du, valid)
+                    tl.store(DG + event, grad * (1 - rho) * dg, valid)
+                else:
+                    tl.store(DK + event, grad * ((1 - rho) * (1 - act * act)), valid)
+                tl.store(DR + event, grad * rho * (1 - rho) * (old - act), valid)
+                carry = (grad * rho).to(DZ.dtype.element_ty)
+            tl.store(DZ + state_row, carry, valid)
 
 
 if triton is not None:
@@ -1226,31 +1509,76 @@ def _sequence_segments(bucket, b, t, groups):
     return perm.contiguous(), off.contiguous()
 
 
+import weakref
+
+_GROUP_CACHE: list[tuple[weakref.ref, int, tuple, dict]] = []
+
+
+def _group_tile_schedule(off, tokens, block):
+    groups = off.numel() - 1
+    tiles = (off[1:] - off[:-1] + block - 1) // block
+    last = tiles.cumsum(0)
+    tile = torch.arange((tokens + block - 1) // block + groups, device=off.device)
+    owner = torch.searchsorted(last, tile, right=True)
+    valid = owner < groups
+    owner = owner.clamp(max=groups - 1)
+    lo = off[owner] + (tile - (last[owner] - tiles[owner])) * block
+    hi = torch.minimum(lo + block, off[owner + 1])
+    return owner, torch.where(valid, lo, 0), torch.where(valid, hi, 0)
+
+
+def _group_tiles(grp, block):
+    schedules = grp["schedules"]
+    if block not in schedules:
+        schedules[block] = _group_tile_schedule(grp["off"], grp["tokens"], block)
+    return schedules[block]
+
+
 def _groups(indices, b, t, a, c, sparse, unit_width=1):
     """Bucket sort and static-shape tile tables (no host synchronization)."""
     device = indices.device
     groups = c//a
     n = b*t
+    if not sparse and groups == 1:
+        bucket = torch.zeros(n, device=device, dtype=torch.long)
+        return {"bucket": bucket, "perm": None, "off": None, "groups": 1, "dense": True}
+    capturing = indices.is_cuda and torch.cuda.is_current_stream_capturing()
+    split_lanes = bool(sparse and b and t and os.environ.get("DABSN_CAPACITY_SEGMENT_SCAN", "0") == "1")
+    meta = (b, t, a, c, bool(sparse), int(unit_width), device, split_lanes)
+    if not capturing:
+        ver = indices._version
+        for ref, cached_ver, cached_meta, grp in _GROUP_CACHE:
+            if ref() is indices and cached_ver == ver and cached_meta == meta:
+                return grp
     if sparse:
         bucket = torch.div(indices[..., 0], a // unit_width, rounding_mode="floor").reshape(-1).contiguous()
     else:
         bucket = torch.zeros(n, device=device, dtype=torch.long)
-    ordered, perm = torch.sort(bucket, stable=True)
-    off = torch.searchsorted(ordered, torch.arange(groups+1, device=device, dtype=torch.long))
-    counts = off[1:]-off[:-1]
-    tiles = (counts+GROUP_BM-1)//GROUP_BM
-    last = torch.cumsum(tiles, 0)
-    tile = torch.arange(triton.cdiv(n, GROUP_BM)+groups, device=device, dtype=torch.long)
-    owner = torch.searchsorted(last, tile, right=True)
-    valid = owner < groups
-    owner = owner.clamp(max=groups-1)
-    lo = off[owner]+(tile-(last[owner]-tiles[owner]))*GROUP_BM
-    hi = torch.minimum(lo+GROUP_BM, off[owner+1])
-    lo = torch.where(valid, lo, 0)
-    hi = torch.where(valid, hi, 0)
-    return {"bucket": bucket, "perm": perm.contiguous(), "off": off.contiguous(),
-            "tile_g": owner.contiguous(), "tile_lo": lo.contiguous(), "tile_hi": hi.contiguous(),
-            "groups": groups}
+    segment_off = None
+    if split_lanes:
+        lane = torch.arange(n, device=device, dtype=torch.long) // t
+        ordered, perm = torch.sort(bucket * b + lane, stable=True)
+        segment_off = torch.searchsorted(ordered, torch.arange(groups * b + 1, device=device))
+        off = segment_off[::b]
+    else:
+        ordered, perm = torch.sort(bucket, stable=True)
+        off = torch.searchsorted(ordered, torch.arange(groups+1, device=device, dtype=torch.long))
+    grp = {"bucket": bucket, "perm": perm.contiguous(), "off": off.contiguous(),
+           "tokens": n, "groups": groups, "segment_off": segment_off, "schedules": {}, "dense": False}
+    if not capturing:
+        # Prune dead refs and bound cache to 8 live entries (avoids backward re-sort).
+        _GROUP_CACHE[:] = [e for e in _GROUP_CACHE if e[0]() is not None][-7:]
+        _GROUP_CACHE.append((weakref.ref(indices), indices._version, meta, grp))
+    return grp
+
+
+def _dense_mm_fp32(a, b, lowp):
+    """Dense 2D GEMM returning FP32: cuBLAS SGEMM/TF32 for FP32, native cuBLAS Tensor Cores for 16-bit."""
+    if not lowp:
+        return torch.mm(a, b)
+    from .bmm16 import bmm16
+
+    return bmm16(a.unsqueeze(0), b.unsqueeze(0), op_dtype=_LOW[lowp])[0]
 
 
 def _input_precision():
@@ -1268,45 +1596,137 @@ def _input_precision():
 @on_tensor_device
 def _nt(inp, weight, grp, n_out, scale=None, mode_w=0, lowp=0):
     width = inp.shape[2]
-    out = inp.new_empty((*inp.shape[:2], n_out))
+    if grp.get("dense", False):
+        b, t = inp.shape[0], inp.shape[1]
+        if not (b and t):
+            return inp.new_empty((b, t, n_out), dtype=torch.float32)
+        w = weight.to(_LOW[mode_w]).to(weight.dtype) if (mode_w and not lowp) else weight
+        out = _dense_mm_fp32(inp.reshape(b * t, width), w.t(), lowp).reshape(b, t, n_out)
+        if scale is not None:
+            out.mul_(scale.to(torch.float32))
+        return out
+    out = inp.new_empty((*inp.shape[:2], n_out), dtype=torch.float32)
     if inp.shape[0]*inp.shape[1]:
-        cfg = GROUP_CONFIG["nt"]
-        grid = (grp["tile_g"].numel()*triton.cdiv(n_out, cfg["BN"]),)
-        _grouped_nt_kernel[grid](inp, weight, grp["perm"], grp["tile_g"], grp["tile_lo"], grp["tile_hi"],
-                                 out, scale if scale is not None else out, width, n_out,
-                                 GROUP_BM, cfg["BN"], GROUP_BK, mode_w, scale is not None, lowp,
-                                 _input_precision(), num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
+        bk = 32 if lowp else GROUP_BK
+        ip = _input_precision()
+        scale_arg = scale if scale is not None else out
+        has_scale = scale is not None
+
+        def _launch(cfg):
+            bm = cfg.get("BM", GROUP_BM)
+            tile_g, tile_lo, tile_hi = _group_tiles(grp, bm)
+            grid = (tile_g.numel() * triton.cdiv(n_out, cfg["BN"]),)
+            _grouped_nt_kernel[grid](
+                inp, weight, grp["perm"], tile_g, tile_lo, tile_hi,
+                out, scale_arg, width, n_out,
+                bm, cfg["BN"], cfg.get("BK", bk), mode_w, has_scale, lowp, ip,
+                num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+            )
+
+        cfg = _choose_group_cfg("nt", inp.device, lowp, width, n_out, grp["tokens"], _launch,
+                                groups=grp["groups"])
+        _launch(cfg)
     return out
 
 
 @on_tensor_device
 def _nn(p, weight, grp, n_out, scale=None, mode_p=0, mode_w=0, lowp=0):
     a = p.shape[2]
-    out = p.new_empty((*p.shape[:2], n_out))
+    if grp.get("dense", False):
+        b, t = p.shape[0], p.shape[1]
+        if not (b and t):
+            return p.new_empty((b, t, n_out), dtype=torch.float32)
+        p_op = _low(p, lowp) if lowp else (p.to(_LOW[mode_p]).to(p.dtype) if mode_p else p)
+        w = weight.to(_LOW[mode_w]).to(weight.dtype) if (mode_w and not lowp) else weight
+        out = _dense_mm_fp32(p_op.reshape(b * t, a), w, lowp).reshape(b, t, n_out)
+        if scale is not None:
+            out.mul_(scale.to(torch.float32))
+        return out
+    out = p.new_empty((*p.shape[:2], n_out), dtype=torch.float32)
     if p.shape[0]*p.shape[1]:
-        cfg = GROUP_CONFIG["nn"]
-        grid = (grp["tile_g"].numel()*triton.cdiv(n_out, cfg["BN"]),)
-        _grouped_nn_kernel[grid](p, weight, grp["perm"], grp["tile_g"], grp["tile_lo"], grp["tile_hi"],
-                                 out, scale if scale is not None else out, a, n_out,
-                                 GROUP_BM, cfg["BN"], GROUP_BK, mode_p, mode_w, scale is not None, lowp,
-                                 _input_precision(), num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
+        bk = 32 if lowp else GROUP_BK
+        ip = _input_precision()
+        scale_arg = scale if scale is not None else out
+        has_scale = scale is not None
+
+        def _launch(cfg):
+            bm = cfg.get("BM", GROUP_BM)
+            tile_g, tile_lo, tile_hi = _group_tiles(grp, bm)
+            grid = (tile_g.numel() * triton.cdiv(n_out, cfg["BN"]),)
+            _grouped_nn_kernel[grid](
+                p, weight, grp["perm"], tile_g, tile_lo, tile_hi,
+                out, scale_arg, a, n_out,
+                bm, cfg["BN"], cfg.get("BK", bk), mode_p, mode_w, has_scale, lowp, ip,
+                num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+            )
+
+        cfg = _choose_group_cfg("nn", p.device, lowp, a, n_out, grp["tokens"], _launch,
+                                groups=grp["groups"])
+        _launch(cfg)
     return out
 
 
 @on_tensor_device
 def _tn(p, inp, grp, scale=None, mode_p=0, carry=None, trace=None, lowp=0):
     a, width = p.shape[2], inp.shape[2]
+    if grp.get("dense", False):
+        b, t = p.shape[0], p.shape[1]
+        p_op = _low(p, lowp) if lowp else (p.to(_LOW[mode_p]).to(p.dtype) if mode_p else p)
+        if b and t:
+            out = _dense_mm_fp32(p_op.reshape(b * t, a).t(), inp.reshape(b * t, width), lowp)
+        else:
+            out = p.new_zeros((a, width), dtype=torch.float32)
+        if scale is not None:
+            out.mul_(scale.to(torch.float32))
+        if carry is not None and trace is not None:
+            out.add_((carry.unsqueeze(-1) * trace).sum(0))
+        return out
     rows = grp["groups"]*a
-    out = p.new_empty((rows, width))
-    cfg = GROUP_CONFIG["tn"]
-    grid = (grp["groups"]*triton.cdiv(a, cfg["BM"])*triton.cdiv(width, cfg["BN"]),)
+    out = p.new_empty((rows, width), dtype=torch.float32)
+    bk = 32 if lowp else GROUP_BK
+    ip = _input_precision()
+    scale_arg = scale if scale is not None else out
+    has_scale = scale is not None
+    carry_arg = carry if carry is not None else out
+    trace_arg = trace if trace is not None else out
     seqs = 0 if carry is None else carry.shape[0]
-    _grouped_tn_kernel[grid](p, inp, grp["perm"], grp["off"], out, scale if scale is not None else out,
-                             carry if carry is not None else out, trace if trace is not None else out,
-                             a, width, cfg["BM"], cfg["BN"], GROUP_BK, mode_p, scale is not None,
-                             seqs, rows, lowp, _input_precision(),
-                             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
+    groups = grp["groups"]
+    work = p.shape[0] * p.shape[1]
+    splits = ()
+    if (os.environ.get("DABSN_CAPACITY_TN_SPLIT", "0") == "1"
+            and carry is None and work >= max(4096, 128 * groups)):
+        # Bound the partial gradient tables independently of sequence length.
+        splits = tuple(parts for parts in (2, 4, 8) if parts * rows * width * 4 <= (64 << 20))
+
+    def _launch(cfg):
+        split = cfg.get("SPLITS", 1)
+        scratch = out if split == 1 else out.new_empty((split, rows, width))
+        tiles = groups * triton.cdiv(a, cfg["BM"]) * triton.cdiv(width, cfg["BN"])
+        grid = (tiles, split)
+        _grouped_tn_kernel[grid](
+            p, inp, grp["perm"], grp["off"], scratch, scale_arg, carry_arg, trace_arg,
+            a, width, cfg["BM"], cfg["BN"], cfg.get("BK", bk), mode_p, has_scale and split == 1,
+            seqs, rows, lowp, ip, SPLITS=split,
+            num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+        )
+        if split != 1:
+            torch.sum(scratch, dim=0, out=out)
+            if has_scale:
+                out.mul_(scale)
+
+    cfg = _choose_group_cfg("tn", p.device, lowp, a, width, work, _launch, splits=splits,
+                            groups=groups)
+    _launch(cfg)
     return out
+
+
+def _colsum_pair(credit, dre, grp, c, a):
+    if grp.get("dense", False):
+        return credit.sum(dim=(0, 1)), dre.sum(dim=(0, 1))
+    gb, gr = credit.new_empty((c,)), credit.new_empty((c,))
+    _grouped_colsum_kernel[(grp["groups"], triton.cdiv(a, 128))](
+        credit, dre, grp["perm"], grp["off"], gb, gr, a, 128, 32)
+    return gb, gr
 
 
 _LOW = {1: torch.float16, 2: torch.bfloat16}
@@ -1340,6 +1760,36 @@ def _scan_chunks(b, t, a, c, device):
     return max(1, min(want, t//16, cap, work))
 
 
+def _launch_segment_scan(grp, pre, bias, logit, features, acts, old, states, operand_mode,
+                         pre_gate=None, preactivated=None, act_mode=0):
+    segment_off = grp.get("segment_off")
+    if segment_off is None:
+        return False
+    b, c = features.shape
+    a = pre.shape[-1]
+    ba = 32
+    _segment_scan_kernel[(segment_off.numel() - 1, triton.cdiv(a, ba))](
+        grp["perm"], segment_off, pre, pre_gate, bias, logit, features, preactivated,
+        acts, old, states, b, c, a, ba, operand_mode, act_mode, num_warps=1,
+    )
+    return True
+
+
+def _launch_segment_reverse(grp, u, gain, logit, acts, old, carry, credit, dre,
+                            preactivated=None, pre_gate=None, gate_credit=None, act_mode=0):
+    segment_off = grp.get("segment_off")
+    if segment_off is None:
+        return False
+    b, c = carry.shape
+    a = u.shape[-1]
+    ba = 32
+    _segment_reverse_kernel[(segment_off.numel() - 1, triton.cdiv(a, ba))](
+        grp["perm"], segment_off, u, gain, logit, preactivated, pre_gate, acts, old, carry,
+        credit, gate_credit, dre, b, c, a, ba, act_mode, num_warps=1,
+    )
+    return True
+
+
 @on_tensor_device
 def grouped_forward(x, key, bias, logit, value, gain, features, indices, sparse, operand_mode=0,
                     unit_width=1):
@@ -1353,7 +1803,8 @@ def grouped_forward(x, key, bias, logit, value, gain, features, indices, sparse,
         # Operand modes round x (autocast input), key, state and value to the
         # operand dtype, so these two products run exactly on tensor cores.
         pre = _nt(_low(x, operand_mode), _low(key, operand_mode), grp, a, lowp=operand_mode)
-        nc = _scan_chunks(b, t, a, c, x.device)
+        scanned = _launch_segment_scan(grp, pre, bias, logit, features, acts, old, states, operand_mode)
+        nc = 0 if scanned else _scan_chunks(b, t, a, c, x.device)
         if nc > 1:
             cl = triton.cdiv(t, nc)
             nc = triton.cdiv(t, cl)
@@ -1367,7 +1818,7 @@ def grouped_forward(x, key, bias, logit, value, gain, features, indices, sparse,
                                                          num_warps=4)
             _cscan_apply_kernel[grid](grp["bucket"], logit, acts, zs, old, states, t, c, a, nc,
                                       cl, SCAN_BA, num_warps=SCAN_WARPS)
-        else:
+        elif not scanned:
             _grouped_scan_kernel[(b, triton.cdiv(a, SCAN_BA))](pre, grp["bucket"], bias, logit,
                                                           features, acts, old, states, t, c, a,
                                                           SCAN_BA, operand_mode,
@@ -1403,7 +1854,8 @@ def grouped_backward(x, key, logit, value, gain, indices, acts, old, states, gou
         op_states = states.to(torch.bfloat16).to(states.dtype)
     gg = (op_states*u).sum()
     credit, dre = states.new_empty((b, t, a)), states.new_empty((b, t, a))
-    nc = _scan_chunks(b, t, a, c, x.device)
+    scanned = _launch_segment_reverse(grp, u, gain, logit, acts, old, gp, credit, dre)
+    nc = 0 if scanned else _scan_chunks(b, t, a, c, x.device)
     if nc > 1:
         cl = triton.cdiv(t, nc)
         nc = triton.cdiv(t, cl)
@@ -1417,15 +1869,13 @@ def grouped_backward(x, key, logit, value, gain, indices, acts, old, states, gou
                                                      num_warps=4)
         _crev_apply_kernel[grid](u, gain, grp["bucket"], logit, acts, old, zs, credit, dre, t, c,
                                  a, nc, cl, SCAN_BA, num_warps=SCAN_WARPS)
-    else:
+    elif not scanned:
         _grouped_reverse_kernel[(b, triton.cdiv(a, SCAN_BA))](u, gain, grp["bucket"], logit, acts,
                                                          old, gp, credit, dre, t, c, a, SCAN_BA,
                                                          num_warps=SCAN_WARPS)
     gv = _tn(states, gout_op, grp, gain, lowp=operand_mode)
     gk = _tn(credit, x_op, grp, lowp=operand_mode)
-    gb, gr = states.new_empty((c,)), states.new_empty((c,))
-    _grouped_colsum_kernel[(grp["groups"], triton.cdiv(a, 128))](credit, dre, grp["perm"], grp["off"],
-                                                                gb, gr, a, 128, 32)
+    gb, gr = _colsum_pair(credit, dre, grp, c, a)
     gx = _nn(credit, key_op, grp, d, lowp=operand_mode)
     return [gx, gk, gb, gr, gv, gg, gp]
 
@@ -1486,9 +1936,7 @@ def grouped_online_backward(x, key, logit, value, gain, indices, acts, old, stat
     gv = _tn(states, gout_op, grp, gain, lowp=operand_mode)
     # dK reads the incoming traces, so it runs before the traces advance.
     gk = _tn(w, x_op, grp, carry=carry, trace=ek, lowp=operand_mode)
-    gb, gr = states.new_empty((c,)), states.new_empty((c,))
-    _grouped_colsum_kernel[(grp["groups"], triton.cdiv(a, 128))](w, dre, grp["perm"], grp["off"],
-                                                                gb, gr, a, 128, 32)
+    gb, gr = _colsum_pair(w, dre, grp, c, a)
     gb += (carry*eb).sum(0)
     gr += (carry*er).sum(0)
     gx = _nn(credit, key_op, grp, d, lowp=operand_mode)
@@ -1515,7 +1963,10 @@ def grouped_gated_forward(x, key, gate, bias, logit, value, gain, features, indi
         x_op = _low(x, operand_mode)
         pre_u = _nt(x_op, _low(key, operand_mode), grp, a, lowp=operand_mode)
         gs = _nt(x_op, _low(gate, operand_mode), grp, a, lowp=operand_mode)
-        nc = _scan_chunks(b, t, a, c, x.device)
+        scanned = _launch_segment_scan(
+            grp, pre_u, bias, logit, features, acts, old, states, operand_mode, gs, us, act_mode,
+        )
+        nc = 0 if scanned else _scan_chunks(b, t, a, c, x.device)
         if nc > 1:
             cl = triton.cdiv(t, nc)
             nc = triton.cdiv(t, cl)
@@ -1530,7 +1981,7 @@ def grouped_gated_forward(x, key, gate, bias, logit, value, gain, features, indi
                                                           num_warps=4)
             _cscan_apply_kernel[grid](grp["bucket"], logit, acts, zs, old, states, t, c, a, nc,
                                       cl, SCAN_BA, num_warps=SCAN_WARPS)
-        else:
+        elif not scanned:
             _grouped_gated_scan_kernel[(b, triton.cdiv(a, SCAN_BA))](
                 pre_u, gs, grp["bucket"], bias, logit, features, us, acts, old, states,
                 t, c, a, SCAN_BA, operand_mode, act_mode, num_warps=SCAN_WARPS)
@@ -1567,7 +2018,10 @@ def grouped_gated_backward(x, key, gate, logit, value, gain, indices, us, gs, ac
     credit_k = states.new_empty((b, t, a))
     credit_g = states.new_empty((b, t, a))
     dre = states.new_empty((b, t, a))
-    nc = _scan_chunks(b, t, a, c, x.device)
+    scanned = _launch_segment_reverse(
+        grp, u_cot, gain, logit, acts, old, gp, credit_k, dre, us, gs, credit_g, act_mode,
+    )
+    nc = 0 if scanned else _scan_chunks(b, t, a, c, x.device)
     if nc > 1:
         cl = triton.cdiv(t, nc)
         nc = triton.cdiv(t, cl)
@@ -1582,16 +2036,14 @@ def grouped_gated_backward(x, key, gate, logit, value, gain, indices, us, gs, ac
         _cgrev_apply_kernel[grid](u_cot, gain, grp["bucket"], logit, us, gs, acts, old, zs,
                                   credit_k, credit_g, dre, t, c, a, nc, cl, SCAN_BA, act_mode,
                                   num_warps=SCAN_WARPS)
-    else:
+    elif not scanned:
         _grouped_gated_reverse_kernel[(b, triton.cdiv(a, SCAN_BA))](
             u_cot, gain, grp["bucket"], logit, us, gs, acts, old, gp, credit_k, credit_g, dre,
             t, c, a, SCAN_BA, act_mode, num_warps=SCAN_WARPS)
     gv = _tn(states, gout_op, grp, gain, lowp=operand_mode)
     gk = _tn(credit_k, x_op, grp, lowp=operand_mode)
     ggate = _tn(credit_g, x_op, grp, lowp=operand_mode)
-    gb, gr = states.new_empty((c,)), states.new_empty((c,))
-    _grouped_colsum_kernel[(grp["groups"], triton.cdiv(a, 128))](credit_k, dre, grp["perm"], grp["off"],
-                                                                 gb, gr, a, 128, 32)
+    gb, gr = _colsum_pair(credit_k, dre, grp, c, a)
     gx = _nn(credit_k, key_op, grp, d, lowp=operand_mode) + _nn(credit_g, gate_op, grp, d, lowp=operand_mode)
     return [gx, gk, ggate, gb, gr, gv, gg, gp]
 
@@ -1651,9 +2103,7 @@ def grouped_gated_online_backward(x, key, gate, logit, value, gain, indices, us,
     gv = _tn(states, gout_op, grp, gain, lowp=operand_mode)
     gk = _tn(wk, x_op, grp, carry=carry, trace=ek, lowp=operand_mode)
     ggate = _tn(wg, x_op, grp, carry=carry, trace=eg, lowp=operand_mode)
-    gb, gr = states.new_empty((c,)), states.new_empty((c,))
-    _grouped_colsum_kernel[(grp["groups"], triton.cdiv(a, 128))](wk, dre, grp["perm"], grp["off"],
-                                                                 gb, gr, a, 128, 32)
+    gb, gr = _colsum_pair(wk, dre, grp, c, a)
     gb += (carry*eb).sum(0)
     gr += (carry*er).sum(0)
     gx = _nn(cik, key_op, grp, d, lowp=operand_mode) + _nn(cig, gate_op, grp, d, lowp=operand_mode)

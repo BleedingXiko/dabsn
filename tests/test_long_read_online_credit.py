@@ -226,6 +226,55 @@ def test_long_read_autograd_boundary_installs_gradients_and_advances_once() -> N
         )
 
 
+def test_native_cpu_online_long_matches_carried_eligibility_and_input_vjp(monkeypatch):
+    from dabsn.kernels.cpu import _load_ext
+
+    torch.manual_seed(178)
+    B, T, H = 2, 23, 17
+    read = DABSNRead(H, "seq")
+    _randomize_long_parameters(read)
+    write = torch.randn(B, T, H, requires_grad=True)
+    plasticity = torch.rand(B, T, H, requires_grad=True)
+    novelty = torch.randn(B, T, H, requires_grad=True)
+    cotangent = torch.randn(B, T, H) * 0.1
+    initial = tuple(torch.randn(B, H) * 0.2 for _ in range(3))
+    eligibility = initial_long_read_eligibility(read, B, device=write.device)
+    eligibility.traces.normal_(std=0.2)
+    expected, tape, final_expected = long_read_online_forward(
+        read, write, plasticity, novelty, initial, eligibility,
+    )
+    expected_trace, expected_parameters, expected_inputs = long_read_online_replay(
+        read, tape, cotangent, eligibility,
+    )
+
+    extension = _load_ext(required=True)
+    original = extension.dabsn_long_online_eligibility_cpu
+    calls = []
+
+    def track(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(extension, "dabsn_long_online_eligibility_cpu", track)
+    monkeypatch.setattr(DABSNRead, "_cpu_native_read_enabled", True, raising=False)
+    frame = OnlineLongReadFrame(eligibility)
+    actual, final_actual = long_read_online_autograd(
+        read, write, plasticity, novelty, initial, eligibility, frame,
+    )
+    parameters = tuple(getattr(read, name) for name in LONG_PARAMETER_NAMES)
+    grads = torch.autograd.grad(actual, (write, plasticity, novelty, *parameters), cotangent)
+    assert calls == [1] and frame.resulting_eligibility is not None
+    pairs = (
+        (actual, expected),
+        (frame.resulting_eligibility.traces, expected_trace.traces),
+        *zip(final_actual, final_expected),
+        *zip(grads[:3], expected_inputs),
+        *zip(grads[3:], (expected_parameters[p] for p in parameters)),
+    )
+    for got, want in pairs:
+        torch.testing.assert_close(got, want, atol=2e-6, rtol=3e-5)
+
+
 def test_full_read_online_long_path_matches_one_chunk_bptt() -> None:
     torch.manual_seed(222)
     batch, steps, hidden = 1, 4, 3

@@ -385,6 +385,7 @@ def pretrain_next_token(
                 moe=config.moe,
                 temporal_credit=config.temporal_credit,
                 capacity=config.capacity,
+                engram=config.engram,
             ).to(state.device)
 
         global_tokens_per_step = config.batch_size * config.train_context * state.data_world_size

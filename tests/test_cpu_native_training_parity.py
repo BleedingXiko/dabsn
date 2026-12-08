@@ -1,8 +1,9 @@
-"""Native C++ CPU training (core scan + read, forward and backward) vs the
-pure-PyTorch reference: loss and every parameter gradient, seq and field
-geometry. Each backend runs in its own process (a backend is selected once per
-process). Negative control: perturbing one input token must change the
-gradients beyond the parity tolerance."""
+"""Compare native CPU loss and every parameter gradient against PyTorch.
+
+The seq, field and hybrid reads span multiple query and bank tiles. Each
+backend runs in a separate process. Perturbing one input token must change
+the gradients beyond the parity tolerance.
+"""
 
 from __future__ import annotations
 
@@ -26,10 +27,16 @@ SCRIPT = textwrap.dedent('''
     with torch.no_grad():
         for p in model.parameters():
             p.add_(torch.randn_like(p) * 0.05)
-    ids = torch.randint(0, 61, (3, 41), generator=torch.Generator().manual_seed(1))
+        model.backbone.layer.read.induct_gain.zero_()
+    ids = torch.randint(0, 61, (3, 138), generator=torch.Generator().manual_seed(1))
     if poke:
         ids[1, 7] = (ids[1, 7] + 5) % 61
     logits = model.forward_sequence(ids[:, :-1])
+    if backend == "cpu":
+        contract = model.backbone.layer.read.last_read_contract
+        assert contract["kernel_backend"] == "cpu_native_cpp"
+        assert not contract["dense_masks_materialized"]
+        assert contract["max_admitted_bank"] > 128
     loss = torch.nn.functional.cross_entropy(logits.reshape(-1, 61), ids[:, 1:].reshape(-1))
     loss.backward()
     grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
@@ -51,7 +58,7 @@ def _run(tmp_path: Path, backend: str, geometry: str, poke: int = 0):
     return torch.load(out)
 
 
-@pytest.mark.parametrize("geometry", ["seq", "field"])
+@pytest.mark.parametrize("geometry", ["seq", "field", "hybrid"])
 def test_native_cpu_training_matches_reference(tmp_path, geometry):
     ref = _run(tmp_path, "reference", geometry)
     got = _run(tmp_path, "cpu", geometry)

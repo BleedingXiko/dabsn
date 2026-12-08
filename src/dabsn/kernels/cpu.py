@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -133,6 +134,29 @@ def _torch_omp_paths() -> tuple[str | None, str | None]:
     return torch_lib, include
 
 
+def omp_build_flags() -> tuple[list[str], list[str]]:
+    cflags: list[str] = []
+    ldflags: list[str] = []
+    if sys.platform == "darwin":
+        torch_lib, torch_include = _torch_omp_paths()
+        if torch_lib:
+            cflags += ["-Xpreprocessor", "-fopenmp", f"-I{torch_include}"]
+            ldflags += [
+                f"-L{torch_lib}",
+                "-lomp",
+                f"-Wl,-rpath,{torch_lib}",
+            ]
+        else:
+            omp = _libomp_prefix()
+            if omp:
+                cflags += ["-Xpreprocessor", "-fopenmp", f"-I{omp}/include"]
+                ldflags += [f"-L{omp}/lib", "-lomp"]
+    else:
+        cflags += ["-fopenmp"]
+        ldflags += ["-fopenmp"]
+    return cflags, ldflags
+
+
 def _load_ext(*, required: bool = False):
     global _EXT, _TRIED
     if _TRIED:
@@ -144,25 +168,9 @@ def _load_ext(*, required: bool = False):
         from torch.utils.cpp_extension import load
 
         build_dir = _prepare_cpp_build_env()
-        cflags = ["-O3", "-std=c++17", "-ffp-contract=off", *native_cflags()[0]]
-        ldflags: list[str] = []
-        if sys.platform == "darwin":
-            torch_lib, torch_include = _torch_omp_paths()
-            if torch_lib:
-                cflags += ["-Xpreprocessor", "-fopenmp", f"-I{torch_include}"]
-                ldflags += [
-                    f"-L{torch_lib}",
-                    "-lomp",
-                    f"-Wl,-rpath,{torch_lib}",
-                ]
-            else:
-                omp = _libomp_prefix()
-                if omp:
-                    cflags += ["-Xpreprocessor", "-fopenmp", f"-I{omp}/include"]
-                    ldflags += [f"-L{omp}/lib", "-lomp"]
-        else:
-            cflags += ["-fopenmp"]
-            ldflags += ["-fopenmp"]
+        omp_cflags, omp_ldflags = omp_build_flags()
+        cflags = ["-O3", "-std=c++17", "-ffp-contract=off", *native_cflags()[0], *omp_cflags]
+        ldflags = [*omp_ldflags]
         _EXT = load(
             name="dabsn_cpu_runtime" + native_cflags()[1],
             sources=[str(_SOURCE)],
@@ -617,220 +625,115 @@ def native_three_way_read(
     ).to(dtype=q.dtype)
 
 
+_CPU_CORE_OUTPUTS = (0, 1, 2, 3, 4, 5, 6, 9, 10, 11)
+_CPU_CORE_TAPE = (7, 5, 8, 0, 3, 12, 1, 6, 13, 14, 15, 16, 17)
+_CPU_CORE_INPUTS = 25
+
+
+@torch.autocast(device_type="cpu", enabled=False)
+def _cpu_core_forward(inputs: list[Tensor]) -> list[Tensor]:
+    extension = _load_ext(required=True)
+    return list(extension.dabsn_core_scan_fwd_train(
+        *(value.contiguous() for value in inputs[:-3]),
+        *(float(control) for control in inputs[-3:]),
+    ))
+
+
+@torch.autocast(device_type="cpu", enabled=False)
+def _cpu_core_backward(inputs: list[Tensor], tape: list[Tensor], grads: list[Tensor]) -> list[Tensor]:
+    extension = _load_ext(required=True)
+    values = extension.dabsn_core_scan_bwd(
+        *(value.float().contiguous() for value in grads),
+        *tape,
+        *inputs[:-6],
+        *(float(control) for control in inputs[-3:]),
+    )
+    return [value.to(original.dtype).reshape(original.shape) for value, original in zip(values, inputs)]
+
+
+def _cpu_core_gradients(gradients, saved_tensors) -> list[Tensor]:
+    templates = (
+        saved_tensors[_CPU_CORE_INPUTS + 3],
+        *(saved_tensors[_CPU_CORE_INPUTS + 1] for _ in range(6)),
+        *saved_tensors[19:22],
+    )
+    return [
+        torch.zeros_like(template) if grad is None else grad
+        for template, grad in zip(templates, gradients)
+    ]
+
+
 class _DABSNCoreScanFn(torch.autograd.Function):
-    """Native CPU core scan with a reverse-time analytic backward.
-
-    Projected inputs, recurrent weights, vector parameters, and scalar controls
-    enter as graph tensors so gradients propagate through every core parameter.
-    """
+    """Eager native CPU core whose reverse uses the forward scan's tapes."""
 
     @staticmethod
-    def forward(
-        ctx,
-        Wx,
-        Wgx,
-        GA_w,
-        beta,
-        log_kappa,
-        logit_recover,
-        k_s,
-        k_y,
-        k_b,
-        k_n,
-        k_bias,
-        r_s,
-        r_y,
-        r_b,
-        r_n,
-        r_bias,
-        logit_c_decay,
-        k_c,
-        r_c,
-        initial_b,
-        initial_e,
-        initial_c,
-        gate_alpha,
-        lam,
-        saturation_suppress,
-    ):
-        ext = _load_ext()
-        out = ext.dabsn_core_scan_fwd_train(
-            Wx.contiguous(),
-            Wgx.contiguous(),
-            GA_w.contiguous(),
-            beta,
-            log_kappa,
-            logit_recover,
-            k_s,
-            k_y,
-            k_b,
-            k_n,
-            k_bias,
-            r_s,
-            r_y,
-            r_b,
-            r_n,
-            r_bias,
-            logit_c_decay,
-            k_c,
-            r_c,
-            initial_b,
-            initial_e,
-            initial_c,
-            float(gate_alpha),
-            float(lam),
-            float(saturation_suppress),
-        )
-        (
-            U,
-            nov,
-            p,
-            ay,
-            write,
-            energy,
-            saturation,
-            bpre,
-            cpre,
-            final_b,
-            final_e,
-            final_c,
-            gate_pre,
-            tb_tape,
-            tk_tape,
-            ek_tape,
-            tr_tape,
-            er_tape,
-        ) = out
-        # The forward's own y (U[..., :H]), ay and gate pre-activation: the
-        # reverse scan reads them instead of recomputing tanh and the
-        # recurrent matvec every step (bitwise the same values).
-        ctx.save_for_backward(
-            bpre,
-            energy,
-            cpre,
-            U,
-            ay,
-            gate_pre,
-            nov,
-            saturation,
-            tb_tape,
-            tk_tape,
-            ek_tape,
-            tr_tape,
-            er_tape,
-            Wx,
-            Wgx,
-            GA_w,
-            beta,
-            log_kappa,
-            logit_recover,
-            k_s,
-            k_y,
-            k_b,
-            k_n,
-            k_bias,
-            r_s,
-            r_y,
-            r_b,
-            r_n,
-            r_bias,
-            logit_c_decay,
-            k_c,
-            r_c,
-        )
-        ctx.gate_alpha = float(gate_alpha)
-        ctx.lam = float(lam)
-        ctx.saturation_suppress = float(saturation_suppress)
-        return U, nov, p, ay, write, energy, saturation, final_b, final_e, final_c
+    def forward(ctx, *inputs):
+        outputs = _cpu_core_forward(list(inputs))
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(*inputs, *(outputs[i] for i in _CPU_CORE_TAPE))
+        return tuple(outputs[i] for i in _CPU_CORE_OUTPUTS)
 
     @staticmethod
-    def backward(ctx, gU, gNov, gP, gAy, gWrite, gEnergy, gCort, gFinalB, gFinalE, gFinalC):
-        (
-            bpre,
-            epre,
-            cpre,
-            U_tape,
-            ay_tape,
-            gate_tape,
-            nov_tape,
-            cpost_tape,
-            tb_tape,
-            tk_tape,
-            ek_tape,
-            tr_tape,
-            er_tape,
-            Wx,
-            Wgx,
-            GA_w,
-            beta,
-            log_kappa,
-            logit_recover,
-            k_s,
-            k_y,
-            k_b,
-            k_n,
-            k_bias,
-            r_s,
-            r_y,
-            r_b,
-            r_n,
-            r_bias,
-            logit_c_decay,
-            k_c,
-            r_c,
-        ) = ctx.saved_tensors
-        ext = _load_ext()
-        gFinalB = torch.zeros_like(bpre[:, 0]) if gFinalB is None else gFinalB
-        gFinalE = torch.zeros_like(epre[:, 0]) if gFinalE is None else gFinalE
-        gFinalC = torch.zeros_like(cpre[:, 0]) if gFinalC is None else gFinalC
-        g = ext.dabsn_core_scan_bwd(
-            gU.contiguous(),
-            gNov.contiguous(),
-            gP.contiguous(),
-            gAy.contiguous(),
-            gWrite.contiguous(),
-            gEnergy.contiguous(),
-            gCort.contiguous(),
-            gFinalB.contiguous(),
-            gFinalE.contiguous(),
-            gFinalC.contiguous(),
-            bpre,
-            epre,
-            cpre,
-            U_tape,
-            ay_tape,
-            gate_tape,
-            nov_tape,
-            cpost_tape,
-            tb_tape,
-            tk_tape,
-            ek_tape,
-            tr_tape,
-            er_tape,
-            Wx,
-            Wgx,
-            GA_w,
-            beta,
-            log_kappa,
-            logit_recover,
-            k_s,
-            k_y,
-            k_b,
-            k_n,
-            k_bias,
-            r_s,
-            r_y,
-            r_b,
-            r_n,
-            r_bias,
-            logit_c_decay,
-            k_c,
-            r_c,
-            ctx.gate_alpha,
-            ctx.lam,
-            ctx.saturation_suppress,
-        )
-        return tuple(g)
+    def backward(ctx, *gradients):
+        saved = ctx.saved_tensors
+        return tuple(_cpu_core_backward(
+            list(saved[:_CPU_CORE_INPUTS]), list(saved[_CPU_CORE_INPUTS:]),
+            _cpu_core_gradients(gradients, saved),
+        ))
+
+
+@torch.library.custom_op("dabsn::_cpu_core_training_forward", mutates_args=())
+def _cpu_core_training_forward(inputs: list[Tensor]) -> list[Tensor]:
+    return _cpu_core_forward(inputs)
+
+
+@_cpu_core_training_forward.register_fake
+def _cpu_core_training_forward_fake(inputs: list[Tensor]) -> list[Tensor]:
+    wx = inputs[0]
+    batch, steps, hidden = wx.shape
+    return [
+        wx.new_empty((batch, steps, 2 * hidden)),
+        *(torch.empty_like(wx) for _ in range(8)),
+        *(wx.new_empty((batch, hidden)) for _ in range(3)),
+        *(torch.empty_like(wx) for _ in range(6)),
+    ]
+
+
+@torch.library.custom_op("dabsn::_cpu_core_training_backward", mutates_args=())
+def _cpu_core_training_backward(
+    inputs: list[Tensor], tape: list[Tensor], grads: list[Tensor],
+) -> list[Tensor]:
+    values = _cpu_core_backward(inputs, tape, grads)
+    # The native adjoint packs vector and scalar parameter gradients into
+    # shared buffers. Registered operator results must own separate storage.
+    return [*values[:3], *(value.clone() for value in values[3:19]),
+            *values[19:22], *(value.clone() for value in values[22:])]
+
+
+@_cpu_core_training_backward.register_fake
+def _cpu_core_training_backward_fake(
+    inputs: list[Tensor], tape: list[Tensor], grads: list[Tensor],
+) -> list[Tensor]:
+    return [torch.empty_like(value) for value in inputs]
+
+
+def _cpu_core_training_setup(ctx, inputs, output):
+    ctx.set_materialize_grads(False)
+    (core_inputs,) = inputs
+    ctx.save_for_backward(*core_inputs, *(output[i] for i in _CPU_CORE_TAPE))
+
+
+def _cpu_core_training_autograd_backward(ctx, output_gradients):
+    saved = ctx.saved_tensors
+    return (_cpu_core_training_backward(
+        list(saved[:_CPU_CORE_INPUTS]), list(saved[_CPU_CORE_INPUTS:]),
+        _cpu_core_gradients((output_gradients[i] for i in _CPU_CORE_OUTPUTS), saved),
+    ),)
+
+
+_cpu_core_training_forward.register_autograd(
+    _cpu_core_training_autograd_backward, setup_context=_cpu_core_training_setup,
+)
 
 
 def native_core_forward_train(core, e_in, *, initial_state=None):
@@ -842,9 +745,8 @@ def native_core_forward_train(core, e_in, *, initial_state=None):
     """
     import torch.nn.functional as F
 
-    ext = _load_ext()
     H = int(core.hidden_dim)
-    if ext is None or e_in.is_cuda:
+    if not torch.compiler.is_compiling() and (_load_ext() is None or e_in.device.type != "cpu"):
         result, final_state = core._reference_forward_from_state(
             e_in,
             initial_state=initial_state,
@@ -854,19 +756,19 @@ def native_core_forward_train(core, e_in, *, initial_state=None):
         )
         return (*result, *final_state)
     initial_b, initial_e, initial_c = _initial_core_state(core, e_in, initial_state)
-    Wx = core.W(e_in).float()
-    Wgx = core.Wg(e_in).float()
-    GA_w = torch.cat([core.Ug.weight, core.A.weight], dim=0).float()
-    gate_alpha = torch.sigmoid(core.logit_alpha.reshape(()))
-    lam = F.softplus(core.log_lambda.reshape(()))
-    saturation_suppress = torch.sigmoid(core.logit_saturation_suppress.reshape(()))
+    projected = core.W(e_in)
+    Wx, Wgx = projected.float(), core.Wg(e_in).float()
+    GA_w = torch.cat([core.Ug.weight, core.A.weight], dim=0).to(projected.dtype)
+    gate_alpha = torch.sigmoid(core.logit_alpha.float().reshape(()))
+    lam = F.softplus(core.log_lambda.float().reshape(()))
+    saturation_suppress = torch.sigmoid(core.logit_saturation_suppress.float().reshape(()))
     # .contiguous() is REQUIRED: logit_saturation_decay is a 0-dim scalar, so .expand(H)
     # is a stride-0 view -- the C++ reads lcd[i] as raw floats and would get garbage
     # for i>0 without materializing it.
     lcd = core.logit_saturation_decay.expand(H).float().contiguous()
     kc = core.k_saturation.float().contiguous()
     rc = core.r_saturation.float().contiguous()
-    return _DABSNCoreScanFn.apply(
+    inputs = (
         Wx,
         Wgx,
         GA_w,
@@ -893,100 +795,104 @@ def native_core_forward_train(core, e_in, *, initial_state=None):
         lam,
         saturation_suppress,
     )
+    if torch.compiler.is_compiling():
+        tapes = _cpu_core_training_forward(list(inputs))
+        outputs = tuple(tapes[i] for i in _CPU_CORE_OUTPUTS)
+    else:
+        outputs = _DABSNCoreScanFn.apply(*inputs)
+    return tuple(value.to(projected.dtype) for value in outputs)
 
 
 def native_core_online_forward(core, inputs, initial_state, eligibility_state):
     """Run the native CPU value scan and retain its compact online tape."""
 
     from dabsn.temporal_credit import CoreForwardResult, CoreOnlineTape
+    from .online_forward import validate_online_forward_dtypes
 
+    validate_online_forward_dtypes(core, inputs, initial_state)
     extension = _load_ext(required=True)
     assert extension is not None
     hidden = int(core.hidden_dim)
     initial_b, initial_e, initial_c = _initial_core_state(core, inputs, initial_state)
-    projected = core.W(inputs).float().contiguous()
-    gate_projected = core.Wg(inputs).float().contiguous()
-    outputs = extension.dabsn_core_scan_fwd_train(
-        projected,
-        gate_projected,
-        torch.cat((core.Ug.weight, core.A.weight), dim=0).float().contiguous(),
-        core.beta.float().contiguous(),
-        core.log_kappa.float().contiguous(),
-        core.logit_recover.float().contiguous(),
-        core.k_s.float().contiguous(),
-        core.k_y.float().contiguous(),
-        core.k_b.float().contiguous(),
-        core.k_n.float().contiguous(),
-        core.k_bias.float().contiguous(),
-        core.r_s.float().contiguous(),
-        core.r_y.float().contiguous(),
-        core.r_b.float().contiguous(),
-        core.r_n.float().contiguous(),
-        core.r_bias.float().contiguous(),
-        core.logit_saturation_decay.expand(hidden).float().contiguous(),
-        core.k_saturation.float().contiguous(),
-        core.r_saturation.float().contiguous(),
-        initial_b.float().contiguous(),
-        initial_e.float().contiguous(),
-        initial_c.float().contiguous(),
-        float(torch.sigmoid(core.logit_alpha)),
-        float(torch.nn.functional.softplus(core.log_lambda)),
-        float(torch.sigmoid(core.logit_saturation_suppress)),
-    )
-    (
-        trajectory,
-        novelty,
-        plasticity,
-        expression,
-        write,
-        energy,
-        next_saturation,
-        budget,
-        saturation,
-        final_budget,
-        final_energy,
-        final_saturation,
-        gate_preactivation,
-    ) = outputs[:13]
-    y = trajectory[..., :hidden]
-    gate = torch.nn.functional.hardsigmoid(gate_preactivation)
-    novelty_effective = novelty * (
-        1.0 - torch.sigmoid(core.logit_saturation_suppress) * next_saturation
-    )
-    k_signal = (
-        core.k_s * gate
-        + core.k_y * y
-        + core.k_b * torch.tanh(budget)
-        + core.k_n * novelty_effective
-        + core.k_bias
-        + core.k_saturation * next_saturation
-    )
-    r_signal = (
-        core.r_s * gate
-        + core.r_y * y
-        + core.r_b * torch.tanh(budget)
-        + core.r_n * novelty_effective
-        + core.r_bias
-        + core.r_saturation * next_saturation
-    )
-    write_cost = torch.nn.functional.softplus(core.log_kappa) * torch.exp(
-        0.5 * torch.tanh(k_signal)
-    )
-    recovery = torch.clamp(
-        torch.sigmoid(core.logit_recover) * torch.exp(0.5 * torch.tanh(r_signal)),
-        0.0,
-        1.0,
-    )
-    result = CoreForwardResult(
-        trajectory=trajectory,
-        novelty=novelty,
-        plasticity=plasticity,
-        expression=expression,
-        write=write,
-        energy=energy,
-        saturation=next_saturation,
-        final_state=(final_budget, final_energy, final_saturation),
-    )
+    projected_raw = core.W(inputs)
+    gate_projected_raw = core.Wg(inputs)
+    out_dtype = projected_raw.dtype
+    with torch.no_grad(), torch.autocast(device_type="cpu", enabled=False):
+        projected = projected_raw.float().contiguous()
+        gate_projected = gate_projected_raw.float().contiguous()
+        outputs = extension.dabsn_core_scan_fwd_train(
+            projected,
+            gate_projected,
+            torch.cat((core.Ug.weight, core.A.weight), dim=0).float().contiguous(),
+            core.beta.float().contiguous(),
+            core.log_kappa.float().contiguous(),
+            core.logit_recover.float().contiguous(),
+            core.k_s.float().contiguous(),
+            core.k_y.float().contiguous(),
+            core.k_b.float().contiguous(),
+            core.k_n.float().contiguous(),
+            core.k_bias.float().contiguous(),
+            core.r_s.float().contiguous(),
+            core.r_y.float().contiguous(),
+            core.r_b.float().contiguous(),
+            core.r_n.float().contiguous(),
+            core.r_bias.float().contiguous(),
+            core.logit_saturation_decay.expand(hidden).float().contiguous(),
+            core.k_saturation.float().contiguous(),
+            core.r_saturation.float().contiguous(),
+            initial_b.float().contiguous(),
+            initial_e.float().contiguous(),
+            initial_c.float().contiguous(),
+            float(torch.sigmoid(core.logit_alpha.float())),
+            float(torch.nn.functional.softplus(core.log_lambda.float())),
+            float(torch.sigmoid(core.logit_saturation_suppress.float())),
+        )
+        (
+            trajectory,
+            novelty,
+            plasticity,
+            expression,
+            write,
+            energy,
+            next_saturation,
+            budget,
+            saturation,
+            final_budget,
+            final_energy,
+            final_saturation,
+            gate_preactivation,
+            _tb_tape,
+            _tk_tape,
+            ek_tape,
+            _tr_tape,
+            er_tape,
+        ) = outputs[:18]
+        y = trajectory[..., :hidden]
+        gate = torch.nn.functional.hardsigmoid(gate_preactivation)
+        novelty_effective = novelty * (
+            1.0 - float(torch.sigmoid(core.logit_saturation_suppress.float())) * next_saturation
+        )
+        write_cost = torch.nn.functional.softplus(core.log_kappa.float()) * ek_tape
+        recovery = torch.clamp(
+            torch.sigmoid(core.logit_recover.float()) * er_tape,
+            0.0,
+            1.0,
+        )
+        result = CoreForwardResult(
+            trajectory=trajectory.to(out_dtype),
+            novelty=novelty.to(out_dtype),
+            plasticity=plasticity.to(out_dtype),
+            expression=expression.to(out_dtype),
+            write=write.to(out_dtype),
+            energy=energy.to(out_dtype),
+            saturation=next_saturation.to(out_dtype),
+            final_state=(
+                final_budget.to(inputs.dtype),
+                final_energy.to(inputs.dtype),
+                final_saturation.to(inputs.dtype),
+            ),
+        )
+    core._last_core_online_backend = "cpu_native_cpp_online"
     tape = CoreOnlineTape(
         inputs=inputs.detach(),
         budget=budget.detach(),
@@ -1032,12 +938,19 @@ def native_core_online_replay(
         if required:
             raise RuntimeError("native online CPU replay requires CPU float32 eligibility tensors")
         return core_online_replay_reference(core, tape, signal_grads, eligibility_state)
+    supported_dtypes = {torch.float16, torch.bfloat16, torch.float32}
+    if (
+        tape.inputs.device.type != "cpu"
+        or tape.inputs.dtype not in supported_dtypes
+        or tape.y.dtype != torch.float32
+    ):
+        if required:
+            raise RuntimeError(
+                "native online CPU replay requires CPU FP16/BF16/FP32 inputs and FP32 tape"
+            )
+        return core_online_replay_reference(core, tape, signal_grads, eligibility_state)
     extension = _load_ext(required=required)
     if extension is None:
-        return core_online_replay_reference(core, tape, signal_grads, eligibility_state)
-    if tape.inputs.device.type != "cpu" or tape.inputs.dtype != torch.float32:
-        if required:
-            raise RuntimeError("native online CPU replay requires CPU float32 tensors")
         return core_online_replay_reference(core, tape, signal_grads, eligibility_state)
 
     shape = (tape.batch_size, tape.steps, tape.state_dim)
@@ -1136,10 +1049,11 @@ def _inference_recurrent(ug: Tensor, a: Tensor) -> tuple[Tensor, Tensor | None]:
 _INFER_ARGS: dict = {}
 
 
-def _core_infer_args(core):
+def _core_infer_args(core, operand_dtype: torch.dtype = torch.float32):
     """The registered CPU kernel's parameter arguments for ``core`` (same
-    tensors and order, FP32 contiguous; the recurrent operand and its
-    transpose), rebuilt whenever any parameter's address or version changes."""
+    tensors and order, FP32 contiguous; the recurrent operand in
+    ``operand_dtype`` and its transpose), rebuilt whenever any parameter's
+    address, version, or ``operand_dtype`` changes."""
     import weakref
 
     params = (core.beta, core.log_kappa, core.logit_recover, core.k_s, core.k_y, core.k_b,
@@ -1147,69 +1061,64 @@ def _core_infer_args(core):
               core.logit_saturation_decay, core.k_saturation, core.r_saturation,
               core.logit_alpha, core.log_lambda, core.logit_saturation_suppress,
               core.Ug.weight, core.A.weight)
+    key = (id(core), operand_dtype)
     stamp = tuple((p.data_ptr(), p._version, p.dtype) for p in params)
-    hit = _INFER_ARGS.get(id(core))
+    hit = _INFER_ARGS.get(key)
     if hit is not None and hit[0]() is core and hit[1] == stamp:
         return hit[2]
     hidden = core.hidden_dim
-    recurrent = torch.cat((core.Ug.weight, core.A.weight), dim=0).float().contiguous()
+    recurrent_dtype = torch.float64 if operand_dtype == torch.float64 else operand_dtype
+    recurrent = torch.cat((core.Ug.weight, core.A.weight), dim=0).to(recurrent_dtype).contiguous()
     vectors = [p.float().contiguous() for p in params[:13]] + [
         core.logit_saturation_decay.expand(hidden).float().contiguous(),
         core.k_saturation.float().contiguous(),
         core.r_saturation.float().contiguous(),
     ]
     scalars = (
-        float(torch.sigmoid(core.logit_alpha.reshape(()))),
-        float(torch.nn.functional.softplus(core.log_lambda.reshape(()))),
-        float(torch.sigmoid(core.logit_saturation_suppress.reshape(()))),
+        float(torch.sigmoid(core.logit_alpha.float().reshape(()))),
+        float(torch.nn.functional.softplus(core.log_lambda.float().reshape(()))),
+        float(torch.sigmoid(core.logit_saturation_suppress.float().reshape(()))),
     )
-    args = (recurrent, vectors, scalars, recurrent.t().contiguous())
+    recurrent_t = (
+        recurrent.t().contiguous()
+        if operand_dtype in (torch.float32, torch.float64)
+        else recurrent.float().t().contiguous()
+    )
+    args = (recurrent, vectors, scalars, recurrent_t)
     if len(_INFER_ARGS) >= 64:
         _INFER_ARGS.clear()
-    _INFER_ARGS[id(core)] = (weakref.ref(core), stamp, args)
+    _INFER_ARGS[key] = (weakref.ref(core), stamp, args)
     return args
 
 
 def native_core_infer(core, inputs, initial_state, *, return_tape, return_final_state):
     """Gradient-free CPU core scan: the registered op's CPU kernel (same C++
-    forward, same arguments, same outputs) called directly. Returns what
-    ``dabsn_core_scan_batched`` returns for these flags."""
+    forward, same arguments, same outputs) called directly across FP32, BF16,
+    FP16, FP64, and CPU autocast."""
     extension = _load_ext(required=True)
-    recurrent, vectors, scalars, recurrent_t = _core_infer_args(core)
-    wx = core.W(inputs).float().contiguous()
-    wgx = core.Wg(inputs).float().contiguous()
-    b0, e0, c0 = (value.float().contiguous() for value in initial_state)
-    out = extension.dabsn_core_scan_fwd_train_t(
-        wx, wgx, recurrent, *vectors, b0, e0, c0, *scalars, recurrent_t)
-    public = list(out[:5])
-    if return_tape:
-        public.extend(out[5:7])
+    wx_raw = core.W(inputs)
+    wgx_raw = core.Wg(inputs)
+    out_dtype = wx_raw.dtype
+    autocast_off = torch.autocast("cpu", enabled=False) if torch.is_autocast_enabled("cpu") else nullcontext()
+    with autocast_off:
+        recurrent, vectors, scalars, recurrent_t = _core_infer_args(core, out_dtype)
+        wx, wgx = wx_raw.float(), wgx_raw.float()
+        b0, e0, c0 = (value.float() for value in initial_state)
+        out = extension.dabsn_core_scan_fwd_train_t(
+            wx, wgx, recurrent, *vectors, b0, e0, c0, *scalars, recurrent_t, False)
+    public = out[:7 if return_tape else 5]
     if return_final_state:
         public.extend(out[9:12])
-    return tuple(public)
+    return tuple(public) if out_dtype == torch.float32 else tuple(t.to(out_dtype) for t in public)
 
 
+@torch.autocast(device_type="cpu", enabled=False)
 def _registered_cpu_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
     """C++ CPU implementation for the fixed registered core-scan schema."""
 
-    from .batched_runtime import _batched_forward_tapes
-
     wx, wgx, ug, a = inputs[:4]
-    if wx.dtype != torch.float32:
-        from dabsn.runtime.dispatch import warn_routing_once
-
-        warn_routing_once(
-            "core_scan_batched",
-            f"native CPU core scan supports float32, not {wx.dtype}",
-            requested_path="cpu_native_cpp",
-            selected_path="registered_reference",
-            corrective_action=(
-                "use float32 CPU activations or run a supported low-precision CUDA backend"
-            ),
-            device="cpu",
-            dtype=str(wx.dtype),
-        )
-        return _batched_forward_tapes(*inputs)
+    if wx.dtype not in (torch.float32, torch.bfloat16, torch.float16, torch.float64):
+        raise TypeError(f"native CPU core scan does not support {wx.dtype} operands")
     (
         beta,
         log_kappa,
@@ -1236,11 +1145,16 @@ def _registered_cpu_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
     ) = inputs[4:]
     extension = _load_ext(required=True)
     assert extension is not None
-    recurrent, recurrent_t = _inference_recurrent(ug, a)
+    if wx.dtype == torch.float32:
+        recurrent, recurrent_t = _inference_recurrent(ug, a)
+    else:
+        from .core_persistent import recurrent_operand
+
+        recurrent, recurrent_t = recurrent_operand(ug, a, wx.dtype), None
     scan = extension.dabsn_core_scan_fwd_train
     tail = ()
     if recurrent_t is not None and hasattr(extension, "dabsn_core_scan_fwd_train_t"):
-        scan, tail = extension.dabsn_core_scan_fwd_train_t, (recurrent_t,)
+        scan, tail = extension.dabsn_core_scan_fwd_train_t, (recurrent_t, True)
     outputs = scan(
         wx.float().contiguous(),
         wgx.float().contiguous(),
@@ -1264,9 +1178,9 @@ def _registered_cpu_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
         initial_b.float().contiguous(),
         initial_e.float().contiguous(),
         initial_c.float().contiguous(),
-        float(torch.sigmoid(logit_alpha)),
-        float(torch.nn.functional.softplus(log_lambda)),
-        float(torch.sigmoid(logit_c_suppress)),
+        float(torch.sigmoid(logit_alpha.float())),
+        float(torch.nn.functional.softplus(log_lambda.float())),
+        float(torch.sigmoid(logit_c_suppress.float())),
         *tail,
     )
     (
@@ -1284,7 +1198,7 @@ def _registered_cpu_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
         final_c,
         gate_pre,
     ) = outputs[:13]
-    if torch.is_grad_enabled():
+    if torch.is_grad_enabled() and wx.dtype == torch.float32:
         hidden = wx.shape[-1]
         y = trajectory[..., :hidden]
         gate_tape = torch.nn.functional.hardsigmoid(
@@ -1294,7 +1208,7 @@ def _registered_cpu_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
         # No reverse will read it: the forward's own gate, without a second
         # recurrent product.
         gate_tape = torch.nn.functional.hardsigmoid(gate_pre)
-    return (
+    return tuple(value.to(wx.dtype) for value in (
         trajectory,
         novelty,
         plasticity,
@@ -1306,28 +1220,11 @@ def _registered_cpu_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
         final_b,
         final_e,
         final_c,
-    )
+    ))
 
 
+@torch.autocast(device_type="cpu", enabled=False)
 def _registered_cpu_admitted_read(*inputs: Tensor) -> Tensor:
-    from .admitted import admitted_three_way_read
-
-    query = inputs[0]
-    if query.dtype != torch.float32:
-        from dabsn.runtime.dispatch import warn_routing_once
-
-        warn_routing_once(
-            "admitted_three_way_read",
-            f"native CPU admitted read supports float32, not {query.dtype}",
-            requested_path="cpu_native_cpp",
-            selected_path="registered_reference",
-            corrective_action=(
-                "use float32 CPU activations or run a supported low-precision CUDA backend"
-            ),
-            device="cpu",
-            dtype=str(query.dtype),
-        )
-        return admitted_three_way_read(*inputs)
     (
         query,
         bank_keys,
@@ -1349,15 +1246,16 @@ def _registered_cpu_admitted_read(*inputs: Tensor) -> Tensor:
     ) = inputs
     extension = _load_ext(required=True)
     assert extension is not None
+    compute_dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
     return extension.three_way_read_cpu(
-        query.contiguous(),
-        bank_keys.contiguous(),
-        bank_writes.contiguous(),
-        next_writes.contiguous(),
-        cocktail.contiguous(),
-        bank_cocktail.contiguous(),
-        bank_key_bias.contiguous(),
-        bank_admission.contiguous(),
+        query.to(compute_dtype).contiguous(),
+        bank_keys.to(compute_dtype).contiguous(),
+        bank_writes.to(compute_dtype).contiguous(),
+        next_writes.to(compute_dtype).contiguous(),
+        cocktail.to(compute_dtype).contiguous(),
+        bank_cocktail.to(compute_dtype).contiguous(),
+        bank_key_bias.to(compute_dtype).contiguous(),
+        bank_admission.to(compute_dtype).contiguous(),
         allow.contiguous(),
         induct_allow.contiguous(),
         eligible.contiguous(),
@@ -1367,15 +1265,11 @@ def _registered_cpu_admitted_read(*inputs: Tensor) -> Tensor:
         float(short_gain),
         float(pad_gain),
         float(induct_gain),
-    )
+    ).to(query.dtype)
 
 
+@torch.autocast(device_type="cpu", enabled=False)
 def _registered_cpu_admitted_read_backward(*inputs: Tensor) -> tuple[Tensor, ...]:
-    from .admitted import _native_backward_reference
-
-    grad_output, query = inputs[:2]
-    if query.dtype != torch.float32:
-        return _native_backward_reference(*inputs)
     (
         grad_output,
         query,
@@ -1398,16 +1292,17 @@ def _registered_cpu_admitted_read_backward(*inputs: Tensor) -> tuple[Tensor, ...
     ) = inputs
     extension = _load_ext(required=True)
     assert extension is not None
+    compute_dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
     gradients = extension.three_way_read_bwd(
-        grad_output.float().contiguous(),
-        query.float().contiguous(),
-        bank_keys.float().contiguous(),
-        bank_writes.float().contiguous(),
-        next_writes.float().contiguous(),
-        cocktail.float().contiguous(),
-        bank_cocktail.float().contiguous(),
-        bank_key_bias.float().contiguous(),
-        bank_admission.float().contiguous(),
+        grad_output.to(compute_dtype).contiguous(),
+        query.to(compute_dtype).contiguous(),
+        bank_keys.to(compute_dtype).contiguous(),
+        bank_writes.to(compute_dtype).contiguous(),
+        next_writes.to(compute_dtype).contiguous(),
+        cocktail.to(compute_dtype).contiguous(),
+        bank_cocktail.to(compute_dtype).contiguous(),
+        bank_key_bias.to(compute_dtype).contiguous(),
+        bank_admission.to(compute_dtype).contiguous(),
         allow.contiguous(),
         induct_allow.contiguous(),
         eligible.contiguous(),
@@ -1471,6 +1366,91 @@ def enable_native_cpu_read(*, required: bool = False) -> bool:
     setattr(DABSNRead, "_cpu_native_read_enabled", True)
     setattr(DABSNRead, "_cpu_native_required", bool(required))
     return True
+
+
+def prepared_decode_cpu_supported(query: Tensor, bank) -> bool:
+    dtypes = (torch.float32, torch.float16, torch.bfloat16)
+    return (
+        _READ_OP_CPU_REGISTERED
+        and query.device.type == "cpu"
+        and query.dtype in dtypes
+        and not torch.compiler.is_compiling()
+        and os.environ.get("DABSN_CPU_DECODE_READ", "1") == "1"
+        and 0 < query.shape[1] <= int(os.environ.get("DABSN_READ_DECODE_MAX_ROWS", "64"))
+        and bool(bank.pages)
+        and bank.entries.numel() == query.shape[0]
+        and bank.pages[0].write.dtype in dtypes
+        and bank.pages[0].write.shape[2] == query.shape[2]
+        and bank.pages[0].write.device == query.device
+        and all(page.inverse_write_norm.dtype == torch.float32 for page in bank.pages)
+    )
+
+
+@torch.autocast(device_type="cpu", enabled=False)
+def prepared_decode_cpu(query, cocktail, starts, bank, scale, cocktail_gain,
+                        short_gain, pad_gain, induct_gain) -> Tensor:
+    extension = _load_ext(required=True)
+    entries = bank.read_entry_bound
+    if entries is None:
+        entries = len(bank.pages) * bank.page_size
+    pages = [
+        (page.write, page.successor_write, page.position, page.scalar_features,
+         page.inverse_write_norm, page.admission, page.key_bias, page.valid)
+        for page in bank.pages[:(entries + bank.page_size - 1) // bank.page_size]
+    ]
+    return extension.prepared_bank_read_decode_cpu(
+        query.float(), cocktail.float(), starts, pages, entries,
+        float(scale), float(cocktail_gain), float(short_gain), float(pad_gain), float(induct_gain),
+    ).to(query.dtype)
+
+
+@torch.autocast(device_type="cpu", enabled=False)
+def native_long_online_forward(write, plasticity, novelty, initial, parameters, eligibility):
+    extension = _load_ext(required=True)
+    if write.ndim != 3 or plasticity.shape != write.shape or novelty.shape != write.shape:
+        raise ValueError("long-read online inputs must share shape [B,T,H]")
+    shape = (write.shape[0], write.shape[2])
+    if any(value.shape != shape for value in initial):
+        raise ValueError("initial long-read state must contain three tensors shaped [B,H]")
+    if eligibility.traces.shape[:2] != shape:
+        raise ValueError("long-read eligibility dimensions do not match inputs")
+    scalars = tuple(float(torch.sigmoid(parameter.detach().float())) for parameter in parameters)
+    w_dtype, p_dtype = write.dtype, plasticity.dtype
+    s_dtypes = tuple(value.dtype for value in initial)
+    states = tuple(value.float().contiguous() for value in initial)
+    wf, pf = write.detach().float().contiguous(), plasticity.detach().float().contiguous()
+    output, long, expected, retention, checkpoints = extension.dabsn_long_scan_train_cpu(
+        wf, pf, *states, *scalars,
+    )
+    tape = (wf, pf, novelty.detach(), checkpoints, scalars, w_dtype, p_dtype)
+    return (
+        output.to(w_dtype),
+        tape,
+        (long.to(s_dtypes[0]), expected.to(s_dtypes[1]), retention.to(s_dtypes[2])),
+    )
+
+
+@torch.autocast(device_type="cpu", enabled=False)
+def native_long_online_replay(tape, output_gradient, eligibility, parameters):
+    from dabsn.temporal_credit import LongReadEligibilityState
+
+    extension = _load_ext(required=True)
+    write, plasticity, novelty, checkpoints, scalars, w_dtype, p_dtype = tape
+    grad = torch.zeros_like(write) if output_gradient is None else output_gradient.float().contiguous()
+    trace, gradients = extension.dabsn_long_online_eligibility_cpu(
+        write, plasticity, checkpoints, grad, eligibility.traces.contiguous(), *scalars,
+    )
+    zero = write.new_zeros((write.shape[0], write.shape[2]))
+    dw, dp, *_ = extension.dabsn_long_scan_bwd_cpu(
+        write, plasticity, checkpoints, grad, zero, zero, zero, *scalars,
+    )
+    parameter_gradients = {
+        param: value.to(param.dtype).reshape_as(param)
+        for param, value in zip(parameters, gradients)
+    }
+    return LongReadEligibilityState(trace), parameter_gradients, (
+        dw.to(w_dtype), dp.to(p_dtype), torch.zeros_like(novelty),
+    )
 
 
 def enable_native_cpu_kernels(*, required: bool = False) -> dict[str, bool]:

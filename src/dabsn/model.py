@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any, cast
 
 import torch
@@ -18,11 +19,14 @@ from .config import (
     DABSNConfig,
     DABSNLayerSpec,
     CapacityOption,
+    EngramOption,
     TemporalCreditMode,
+    coerce_engram_config,
     validate_training_architecture,
 )
 from .core import DABSNCore
 from .capacity import DABSNCapacitySubsystem, capacity_config
+from .engram import DABSNEngram
 from .read import DABSNRead, _stream_is_capturing
 
 
@@ -35,6 +39,17 @@ class MLPRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, inputs: Tensor) -> Tensor:
+        if inputs.is_cuda:
+            from .kernels.mlp import cuda_mlp_rms_norm
+
+            normalized = cuda_mlp_rms_norm(inputs, self.weight, self.eps)
+            if normalized is not None:
+                return normalized
+        if hasattr(F, "rms_norm"):
+            if inputs.dtype == self.weight.dtype == torch.float32:
+                return F.rms_norm(inputs, (inputs.shape[-1],), self.weight, self.eps)
+            normalized = F.rms_norm(inputs.float(), (inputs.shape[-1],), None, self.eps)
+            return normalized.to(inputs.dtype) * self.weight
         scale = torch.rsqrt(inputs.float().pow(2).mean(-1, keepdim=True) + self.eps)
         return (inputs.float() * scale).to(inputs.dtype) * self.weight
 
@@ -56,7 +71,9 @@ class ResidualMLPComponent(nn.Module):
         nn.init.zeros_(self.fc2.weight)
 
     def forward(self, inputs: Tensor) -> Tensor:
-        branch = self.fc2(F.relu(self.fc1(self.norm(inputs))).square())
+        from .kernels.grouped_gemm import fused_relu2
+
+        branch = self.fc2(fused_relu2(self.fc1(self.norm(inputs))))
         return inputs + branch
 
 
@@ -262,7 +279,9 @@ class DABSNBlock(nn.Module):
         if self.mlp_fc2 is None:
             return hidden
         assert self.mlp_fc1 is not None and self.mlp_norm is not None
-        branch = self.mlp_fc2(F.relu(self.mlp_fc1(self.mlp_norm(hidden))).square())
+        from .kernels.grouped_gemm import fused_relu2
+
+        branch = self.mlp_fc2(fused_relu2(self.mlp_fc1(self.mlp_norm(hidden))))
         return hidden + branch
 
     def _resolve_block_chunk_t(self, inputs: Tensor) -> int:
@@ -1005,6 +1024,7 @@ class DABSNSequenceLM(nn.Module):
         moe: Mapping[str, object] | None = None,
         temporal_credit: TemporalCreditMode = "bptt",
         capacity: CapacityOption = None,
+        engram: EngramOption = None,
     ) -> None:
         super().__init__()
         self.block_name = "dabsn"
@@ -1016,6 +1036,9 @@ class DABSNSequenceLM(nn.Module):
         self.mlp_ratio = None if mlp_ratio is None else float(mlp_ratio)
         self._temporal_credit: TemporalCreditMode = temporal_credit
         self.layer_spec = DABSNLayerSpec(hidden_dim, state_dim, read_geometry, capacity, tensor_parallel_axis)
+        engram_config = coerce_engram_config(engram)
+        if self.layer_spec.capacity is not None and engram_config is not None:
+            raise ValueError("choose either Capacity or Engram for the sequence LM")
         validate_training_architecture(
             temporal_credit, self.layer_spec.capacity, mlp_ratio=mlp_ratio, moe=moe,
         )
@@ -1030,13 +1053,15 @@ class DABSNSequenceLM(nn.Module):
             self.readout.weight = self.embed.weight
         nn.init.normal_(self.embed.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.readout.bias)
+        self.engram = (None if engram_config is None else
+                       DABSNEngram(self.vocab, self.backbone.output_dim, engram_config))
 
     @property
     def temporal_credit(self) -> TemporalCreditMode:
         return self._temporal_credit
 
     def forward_with_terms(self, ids: Tensor):
-        result = self.backbone.forward_with_terms(self.embed(ids))
+        result = self._forward_hidden_with_terms(ids)
         return type(result)(
             self.readout(result.value),
             result.loss_terms,
@@ -1044,14 +1069,36 @@ class DABSNSequenceLM(nn.Module):
             result.next_state,
         )
 
+    def _forward_hidden_with_terms(self, ids: Tensor) -> ComponentOutput:
+        result = self.backbone.forward_with_terms(self.embed(ids))
+        if self.engram is None:
+            return result
+        return replace(result, value=self.engram(cast(Tensor, result.value), ids))
+
     def post_optimizer_step(self, *, step_applied: bool) -> None:
         self.backbone.post_optimizer_step(step_applied=step_applied)
 
     def forward_hidden(self, ids: Tensor) -> Tensor:
-        return self.backbone(self.embed(ids))
+        hidden = self.backbone(self.embed(ids))
+        return hidden if self.engram is None else self.engram(hidden, ids)
+
+    def _advance_engram(self, hidden: Tensor, ids: Tensor, suffix: Tensor | None):
+        if self.engram is None:
+            return hidden, None
+        if suffix is None:
+            suffix = self.engram.initial_suffix(ids.shape[0], device=ids.device)
+        hidden = self.engram(hidden, ids, suffix)
+        return hidden, self.engram.advance_suffix(ids, suffix)
 
     def forward_hidden_online(self, ids: Tensor, temporal_state, *, with_terms: bool = False):
-        return self.backbone.forward_online(self.embed(ids), temporal_state, with_terms=with_terms)
+        hidden, pending = self.backbone.forward_online(self.embed(ids), temporal_state, with_terms=with_terms)
+        if self.engram is None:
+            return hidden, pending
+        value = cast(Tensor, hidden.value) if isinstance(hidden, ComponentOutput) else hidden
+        value, suffix = self._advance_engram(value, ids, temporal_state.engram_suffix)
+        if isinstance(hidden, ComponentOutput):
+            value = replace(hidden, value=value)
+        return value, replace(pending, engram_suffix=suffix)
 
     def project_sequence(self, hidden: Tensor) -> Tensor:
         return self.readout(hidden)
@@ -1088,7 +1135,7 @@ class DABSNSequenceLM(nn.Module):
         return self.project_sequence(hidden), pending
 
     def forward(self, ids: Tensor) -> Tensor:
-        return self.forward_sequence(ids)[:, -1, :]
+        return self.readout(self.forward_hidden(ids)[:, -1, :])
 
     def read_traces(self) -> list[dict[str, object]]:
         return self.backbone.read_traces()

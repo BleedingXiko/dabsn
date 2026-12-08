@@ -95,6 +95,8 @@ def dabsn_config_dict(model: Model) -> dict[str, object]:
             "moe": model.backbone.moe_config,
             "temporal_credit": model.temporal_credit,
         }
+        if model.engram is not None:
+            config["engram"] = model.engram.config.to_metadata()
     else:
         config = asdict(getattr(model, "_dabsn_config", None) or _introspect_config(model))
         config["model_kind"] = "task" if isinstance(model, DABSNTaskModel) else "model"

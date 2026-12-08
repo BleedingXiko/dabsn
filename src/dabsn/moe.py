@@ -9,12 +9,11 @@ from typing import NamedTuple, Sequence, cast
 import torch
 import torch.distributed as torch_dist
 import torch.nn as nn
-import torch.nn.functional as F
 from torch import Tensor
 
 from .components import ComponentOutput
-from .ops import stable_expert_permutation, weighted_scatter_add
-
+from .kernels.grouped_gemm import fused_relu2
+from .ops import expert_counts, stable_expert_permutation, weighted_scatter_add
 
 VALID_EXPERT_BACKENDS = ("auto", "grouped", "bmm", "reference")
 
@@ -123,7 +122,7 @@ class SwitchTopKRouter(nn.Module):
         weights = selected_probabilities / selected_probabilities.sum(
             dim=-1, keepdim=True
         ).clamp_min(torch.finfo(selected_probabilities.dtype).tiny)
-        assignment_share = F.one_hot(indices, self.experts).float().mean(dim=(0, 1))
+        assignment_share = expert_counts(indices, self.experts).float() / indices.numel()
         probability_share = probabilities.mean(dim=0)
         balance = (
             self.balance_coefficient
@@ -170,7 +169,7 @@ class AuxLossFreeTopKRouter(nn.Module):
         weights = selected / selected.sum(dim=-1, keepdim=True).clamp_min(
             torch.finfo(selected.dtype).tiny
         )
-        counts = torch.bincount(indices.reshape(-1), minlength=self.experts).float()
+        counts = expert_counts(indices, self.experts).float()
         self._pending_counts.add_(counts.detach())
         # The router deliberately contributes no optimization loss. The fixed
         # zero keeps the graph's declared result arity identical across policies.
@@ -486,7 +485,7 @@ class ReLU2MLPExpertGroup(nn.Module):
     def forward_expert(self, expert: int, inputs: Tensor) -> Tensor:
         compute = inputs.to(self.accumulation_dtype)
         hidden = compute @ self.w1[expert].to(self.accumulation_dtype)
-        hidden = F.relu(hidden).square()
+        hidden = fused_relu2(hidden)
         output = hidden @ self.w2[expert].to(self.accumulation_dtype)
         return output.to(inputs.dtype)
 
@@ -511,7 +510,7 @@ class ReLU2MLPExpertGroup(nn.Module):
             offs=ends,
             out_dtype=output_dtype,
         )
-        hidden = F.relu(first).square().to(compute_dtype)
+        hidden = fused_relu2(first).to(compute_dtype)
         output = torch._grouped_mm(
             hidden,
             w2,
@@ -566,6 +565,18 @@ class ReLU2MLPExpertGroup(nn.Module):
             return inputs.new_empty((0, self.hidden_dim))
 
         compute_dtype = self._resolve_compute_dtype(inputs.device.type, inputs.dtype)
+        if inputs.is_cuda:
+            from .kernels.grouped_gemm import (
+                triton_grouped_mm_supported,
+                triton_grouped_relu2_mlp,
+            )
+
+            if triton_grouped_mm_supported(inputs, compute_dtype):
+                out = triton_grouped_relu2_mlp(inputs, self.w1, self.w2, offsets, compute_dtype)
+                self._last_expert_backend = "bmm"
+                self._last_bmm_buckets = 1
+                self._last_bmm_pad_ratio = 1.0
+                return out
         buckets = self._plan_bmm_buckets(offsets)
         if not buckets:
             self._last_expert_backend = "bmm"
@@ -587,7 +598,7 @@ class ReLU2MLPExpertGroup(nn.Module):
                 total_active += count
                 total_padded += count
                 rows = inputs[start:stop].to(compute_dtype)
-                hidden = F.relu(rows @ self.w1[expert].to(compute_dtype)).square()
+                hidden = fused_relu2(rows @ self.w1[expert].to(compute_dtype))
                 vals = (hidden @ self.w2[expert].to(compute_dtype)).to(inputs.dtype)
                 if single_bucket and start == 0 and stop == inputs.shape[0]:
                     self._last_expert_backend = "bmm"
@@ -595,7 +606,7 @@ class ReLU2MLPExpertGroup(nn.Module):
                     self._last_bmm_pad_ratio = 1.0
                     return vals
                 idx = torch.arange(start, stop, device=device, dtype=torch.long)
-                output = output.index_copy(0, idx, vals)
+                output.index_copy_(0, idx, vals)
                 continue
 
             pad_len = max(count for _, _, count in bucket)
@@ -630,7 +641,7 @@ class ReLU2MLPExpertGroup(nn.Module):
                     .to(compute_dtype)
                     .reshape(k, pad_len, self.hidden_dim)
                 )
-                hidden = F.relu(torch.bmm(padded, w1_b)).square()
+                hidden = fused_relu2(torch.bmm(padded, w1_b))
                 out_vals = torch.bmm(hidden, w2_b).reshape(k * pad_len, self.hidden_dim).to(inputs.dtype)
                 if single_bucket and first_start == 0 and last_stop == inputs.shape[0]:
                     self._last_expert_backend = "bmm"
@@ -638,7 +649,7 @@ class ReLU2MLPExpertGroup(nn.Module):
                     self._last_bmm_pad_ratio = 1.0
                     return out_vals
                 idx = torch.arange(first_start, last_stop, device=device, dtype=torch.long)
-                output = output.index_copy(0, idx, out_vals)
+                output.index_copy_(0, idx, out_vals)
                 continue
 
             lengths = torch.tensor(
@@ -663,14 +674,14 @@ class ReLU2MLPExpertGroup(nn.Module):
                 .index_copy(0, dst_indices, gathered)
                 .view(k, pad_len, self.hidden_dim)
             )
-            hidden = F.relu(torch.bmm(padded, w1_b)).square()
+            hidden = fused_relu2(torch.bmm(padded, w1_b))
             out_padded = torch.bmm(hidden, w2_b)
             unpacked = (
                 out_padded.view(k * pad_len, self.hidden_dim)
                 .index_select(0, dst_indices)
                 .to(inputs.dtype)
             )
-            output = output.index_copy(0, src_indices, unpacked)
+            output.index_copy_(0, src_indices, unpacked)
 
         self._last_expert_backend = "bmm"
         self._last_bmm_buckets = len(buckets)

@@ -244,6 +244,7 @@ class PreparedDABSNMemory:
     fingerprint: Mapping[str, object] = field(default_factory=dict)
     source_format: str = "dabsn_memory_v1"
     format: str = FORMAT
+    engram_suffix: Tensor | None = None
 
     def __post_init__(self) -> None:
         if self.format == FORMAT and any(layer.capacity is not None for layer in self.layers):
@@ -262,10 +263,14 @@ class PreparedDABSNMemory:
             batch_size=self.batch_size,
             fingerprint=dict(self.fingerprint),
             source_format=self.source_format,
+            engram_suffix=None if self.engram_suffix is None else self.engram_suffix.to(device=device),
         )
 
     def nbytes(self) -> int:
-        return sum(layer.nbytes() for layer in self.layers)
+        suffix = self.engram_suffix
+        return sum(layer.nbytes() for layer in self.layers) + (
+            0 if suffix is None else suffix.numel() * suffix.element_size()
+        )
 
 
 def read_parameter_identity(read: Any) -> str:
@@ -671,25 +676,32 @@ def _prepared_single_page_read(
             + induct_gain.to(dtype) * reduce(short_scores, induct_allow, successors)).to(query.dtype)
 
 
-def _fused_pages(query: Tensor, bank: PreparedAdmittedBank) -> tuple[int, int] | None:
-    """(pages, entries) when a multi-page bank can be read in one fused pass:
-    CUDA, and the one-query layout of its entries (FP32 write + successor)
-    fits ``DABSN_PREPARED_FUSED_BYTES`` (default 1 GiB). Measured: the
-    pagewise merge launches ~17 kernels per page (1,117 for a 16K-entry bank,
-    19 ms per 64-token query). Larger banks keep the page-bounded workspace."""
+def _fused_pages(query: Tensor, bank: PreparedAdmittedBank) -> tuple[int, int, int] | None:
+    """(pages, entries, workspace limit) when a multi-page bank can be read in one pass:
+    CUDA, and the score/metadata workspace fits ``DABSN_PREPARED_FUSED_BYTES``
+    (default 1 GiB). For 16-aligned page sizes ``prepared_read_decode`` reads
+    pages in place (workspace O(B * Q * entries)), while unaligned synthetic
+    page sizes materialize FP32 write + successor (O(B * entries * H))."""
     import os
 
     if not query.is_cuda or os.environ.get("DABSN_PREPARED_FUSED", "1") != "1":
         return None
     if torch.compiler.is_compiling() or query.dtype == torch.float64:
         return None
+    from .kernels.read_decode import paged_decode_layout_supported
+
     total = len(bank.pages) * bank.page_size
     entries = total if bank.read_entry_bound is None else max(1, min(total, bank.read_entry_bound))
-    batch, _, hidden = query.shape
+    batch, q_rows, hidden = query.shape
     budget = int(os.environ.get("DABSN_PREPARED_FUSED_BYTES", str(1 << 30)))
-    if batch * entries * hidden * 8 > budget:
+    zero_copy = (
+        os.environ.get("DABSN_PREPARED_ZERO_COPY", "1") == "1"
+        and paged_decode_layout_supported(bank.pages)
+    )
+    ws_bytes = batch * entries * (max(q_rows, 4) * 16 + (0 if zero_copy else hidden * 8))
+    if ws_bytes > budget:
         return None
-    return -(-entries // bank.page_size), entries
+    return -(-entries // bank.page_size), entries, budget
 
 
 @torch.no_grad()
@@ -720,6 +732,14 @@ def prepared_three_way_read(
                 query_tile_size=query_tile_size,
             ) for start in range(0, query.shape[1], query_tile_size)
         ], dim=1)
+    if query.device.type == "cpu":
+        from .kernels.cpu import prepared_decode_cpu, prepared_decode_cpu_supported
+
+        if prepared_decode_cpu_supported(query, bank):
+            return prepared_decode_cpu(
+                query, query_cocktail, query_starts, bank, scale, cocktail_gain,
+                short_gain, pad_gain, induct_gain,
+            )
     if len(bank.pages) == 1:
         from .kernels.prepared_admitted import prepared_admitted_single_page
 
@@ -736,11 +756,13 @@ def prepared_three_way_read(
     if fused is not None:
         from .kernels.read_decode import prepared_read_decode
 
-        return prepared_read_decode(
+        result = prepared_read_decode(
             query, query_cocktail, query_starts, bank.pages[: fused[0]], fused[1], scale=scale,
             short_gain=short_gain, pad_gain=pad_gain, induct_gain=induct_gain,
-            cocktail_gain=cocktail_gain,
+            cocktail_gain=cocktail_gain, workspace_bytes=fused[2],
         )
+        if result is not None:
+            return result
     compute_dtype = torch.float32 if query.dtype in {torch.float16, torch.bfloat16} else query.dtype
     q = query.to(compute_dtype)
     cocktail = query_cocktail.to(compute_dtype)
@@ -831,6 +853,8 @@ def to_payload(memory: PreparedDABSNMemory) -> dict[str, object]:
         "position": memory.position,
         "batch_size": memory.batch_size,
         "fingerprint": dict(memory.fingerprint),
+        **({"engram_suffix": memory.engram_suffix.detach().cpu()}
+           if memory.engram_suffix is not None else {}),
         "layers": [
             {
                 "bank": {
@@ -887,12 +911,16 @@ def from_payload(payload: Mapping[str, object]) -> PreparedDABSNMemory:
                 long=tuple(cast(Sequence[Tensor], entry["long"])),
             )
         )
+    suffix = payload.get("engram_suffix")
+    if suffix is not None and (not isinstance(suffix, Tensor) or suffix.dtype != torch.long or suffix.ndim != 2):
+        raise ValueError("prepared memory Engram suffix must be a two-dimensional int64 tensor")
     return PreparedDABSNMemory(
         layers=tuple(layers),
         position=int(cast(Any, payload["position"])),
         batch_size=int(cast(Any, payload["batch_size"])),
         fingerprint=dict(cast(Mapping[str, object], payload.get("fingerprint", {}))),
         source_format=str(payload.get("source_format", "dabsn_memory_v1")),
+        engram_suffix=suffix,
     )
 
 

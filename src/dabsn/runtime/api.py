@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, cast
@@ -69,6 +70,44 @@ def _training_forward(model: nn.Module, inputs: object) -> ComponentOutput:
             raise TypeError("forward_with_terms must return ComponentOutput")
         return result
     return ComponentOutput(_sequence_forward(model, inputs))
+
+
+def _chunked_lm_loss(model: nn.Module, inputs: object, targets: object):
+    if not (
+        os.environ.get("DABSN_FUSED_LINEAR_CE", "0") == "1"
+        and isinstance(inputs, Tensor) and inputs.is_cuda
+        and inputs.ndim == 2 and isinstance(targets, Tensor)
+        and targets.device == inputs.device and targets.dtype == torch.long
+        and targets.shape == inputs.shape
+    ):
+        return None
+    from ..model import DABSNSequenceLM
+    from .loss import _chunk_rows, chunked_linear_cross_entropy
+
+    if (
+        type(model) is not DABSNSequenceLM
+        or "forward_with_terms" in vars(model)
+        or type(model.readout) is not nn.Linear
+    ):
+        return None
+    readout = model.readout
+    if (
+        "forward" in vars(readout) or readout._forward_pre_hooks or readout._forward_hooks
+        or readout._backward_pre_hooks or readout._backward_hooks
+    ):
+        return None
+    budget = os.environ.get("DABSN_LOSS_CHUNK_SCORES", "")
+    if budget.lower() == "off":
+        return None
+    try:
+        budget_value = int(budget) if budget else None
+    except ValueError:
+        return None
+    if _chunk_rows(inputs.numel(), readout.out_features, budget_value) >= inputs.numel():
+        return None
+    result = model._forward_hidden_with_terms(inputs)
+    loss = chunked_linear_cross_entropy(result.value, readout.weight, readout.bias, targets)
+    return result, loss
 
 
 def _post_optimizer_step(model: nn.Module, *, step_applied: bool) -> None:
@@ -181,8 +220,8 @@ def apply_optimizer_step(
     prepare = getattr(optimizer, "prepare_gradients", None)
     if callable(prepare):
         prepare()
-    from ..capacity_distributed import synchronize_capacity_gradients
-    synchronize_capacity_gradients(model)
+    from ..capacity_distributed import synchronize_sparse_row_gradients
+    synchronize_sparse_row_gradients(model)
     if scaler is None:
         optimizer.step()
         step_applied = True
@@ -248,8 +287,12 @@ def train_step(
         raise ValueError("online training requires temporal_state")
     model.train()
     optimizer.zero_grad(set_to_none=True)
-    result = _training_forward(model, inputs)
-    primary_loss = (loss_fn or _default_loss)(result.value, targets)
+    chunked = _chunked_lm_loss(model, inputs, targets) if loss_fn is None else None
+    if chunked is None:
+        result = _training_forward(model, inputs)
+        primary_loss = (loss_fn or _default_loss)(result.value, targets)
+    else:
+        result, primary_loss = chunked
     loss = primary_loss
     if result.loss_terms:
         for term in result.loss_terms:
@@ -489,6 +532,7 @@ def _online_backward_step(
             stream_policy=completed.stream_policy,
             stream_ids=completed.stream_ids,
             pending_reset_mask=completed.pending_reset_mask,
+            engram_suffix=completed.engram_suffix,
             chunk_position=completed.chunk_position,
             accumulation_position=int(accumulation_position),
             temporal_chunk_size=completed.temporal_chunk_size,

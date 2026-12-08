@@ -226,12 +226,13 @@ def test_fused_kernel_equations_and_masked_tape_offsets_on_cpu(hidden, dtype):
     budget, energy, saturation = (value.clone() for value in state)
     y = torch.empty(batch, hidden)
     kernels, language, pointer = _emulated_pointwise_kernels()
+    for block in range((batch * hidden + 255) // 256):
+        language.program = block
+        kernels["_prepare_y"](
+            pointer(projected), pointer(budget), pointer(y), batch, hidden,
+            projected.stride(0), 0, projected.stride(1), 256,
+        )
     for step in range(steps):
-        for block in range((batch * hidden + 255) // 256):
-            language.program = block
-            kernels["_prepare_y"](
-                pointer(projected), pointer(budget), pointer(y), batch, steps, hidden, step, 256
-            )
         recurrence = y @ recurrent.T
         for block in range((batch * hidden + 255) // 256):
             language.program = block
@@ -239,6 +240,7 @@ def test_fused_kernel_equations_and_masked_tape_offsets_on_cpu(hidden, dtype):
                 *(
                     pointer(value)
                     for value in (
+                        projected,
                         gate_projected,
                         y,
                         recurrence,
@@ -252,6 +254,8 @@ def test_fused_kernel_equations_and_masked_tape_offsets_on_cpu(hidden, dtype):
                 batch,
                 steps,
                 hidden,
+                *projected.stride()[:2],
+                *gate_projected.stride()[:2],
                 step,
                 256,
             )

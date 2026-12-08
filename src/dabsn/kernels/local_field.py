@@ -51,134 +51,41 @@ def local_field_gather_stats() -> dict[str, object]:
 if _HAS_TRITON:
 
     @triton.jit
-    def _local_field_gather_fwd(
-        x,
-        patch,
-        out,
-        total: tl.constexpr,
-        n: tl.constexpr,
-        k: tl.constexpr,
-        d: tl.constexpr,
-        BLOCK: tl.constexpr,
-    ):
-        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    def _local_field_gather_fwd(x, patch, out, total, cells, patch_cells, k, d,
+                                BLOCK: tl.constexpr):
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < total
         feature = offsets % d
-        temporary = offsets // d
-        neighbor = temporary % k
-        cell = (temporary // k) % n
-        batch = temporary // (k * n)
-        source_cell = tl.load(
-            patch + cell * k + neighbor,
-            mask=mask,
-            other=0,
-        )
-        values = tl.load(
-            x + (batch * n + source_cell) * d + feature,
-            mask=mask,
-            other=0.0,
-        )
+        item = offsets // d
+        neighbor = item % k
+        cell = (item // k) % patch_cells
+        batch = item // (k * patch_cells)
+        source = tl.load(patch + cell * k + neighbor, mask=mask, other=0)
+        source = tl.where(source < 0, source + cells, source)
+        valid = (source >= 0) & (source < cells)
+        tl.device_assert(~mask | valid, "local-field patch cell is out of range")
+        values = tl.load(x + (batch * cells + source) * d + feature,
+                         mask=mask & valid, other=0)
         tl.store(out + offsets, values, mask=mask)
 
-    @triton.jit
-    def _local_field_gather_bwd(
-        grad_out,
-        patch,
-        grad_x,
-        total: tl.constexpr,
-        n: tl.constexpr,
-        k: tl.constexpr,
-        d: tl.constexpr,
-        BLOCK: tl.constexpr,
-    ):
-        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-        mask = offsets < total
-        feature = offsets % d
-        temporary = offsets // d
-        neighbor = temporary % k
-        cell = (temporary // k) % n
-        batch = temporary // (k * n)
-        source_cell = tl.load(
-            patch + cell * k + neighbor,
-            mask=mask,
-            other=0,
-        )
-        values = tl.load(grad_out + offsets, mask=mask, other=0.0)
-        tl.atomic_add(
-            grad_x + (batch * n + source_cell) * d + feature,
-            values,
-            sem="relaxed",
-            mask=mask,
-        )
 
-
-class _LocalFieldGather(torch.autograd.Function):
-    @staticmethod
-    @on_tensor_device
-    def forward(ctx, inputs: Tensor, patch: Tensor) -> Tensor:
-        if not (_HAS_TRITON and inputs.is_cuda and patch.is_cuda):
-            raise RuntimeError("local-field Triton gather requires CUDA tensors")
-        if inputs.dim() != 3 or patch.dim() != 2:
-            raise ValueError(
-                f"expected inputs [B,N,D], patch [N,K], got "
-                f"{tuple(inputs.shape)} and {tuple(patch.shape)}"
-            )
-        batch, cells, dim = inputs.shape
-        patch_cells, neighbors = patch.shape
-        if int(patch_cells) != int(cells):
-            raise ValueError(f"patch index N={patch_cells} does not match input N={cells}")
-        contiguous_inputs = inputs.contiguous()
-        contiguous_patch = patch.to(
-            device=inputs.device,
-            dtype=torch.long,
-        ).contiguous()
-        output = torch.empty(
-            (batch, cells, neighbors, dim),
-            device=inputs.device,
-            dtype=inputs.dtype,
-        )
-        total = int(batch) * int(cells) * int(neighbors) * int(dim)
+@on_tensor_device
+def _cuda_local_field_gather(inputs: Tensor, patch: Tensor) -> Tensor:
+    if inputs.dim() != 3 or patch.dim() != 2:
+        raise ValueError("expected inputs [B,N,D] and patch [M,K]")
+    if patch.device != inputs.device or patch.dtype not in (torch.int32, torch.int64):
+        raise ValueError("local-field patch must contain integer indices on the input device")
+    batch, cells, dim = inputs.shape
+    patch_cells, neighbors = patch.shape
+    total = batch * patch_cells * neighbors * dim
+    output = inputs.new_empty((batch, patch_cells, neighbors, dim))
+    if total:
         block = 256
-        grid = (triton.cdiv(total, block),)
-        _local_field_gather_fwd[grid](
-            contiguous_inputs,
-            contiguous_patch,
-            output,
-            total,
-            int(cells),
-            int(neighbors),
-            int(dim),
-            BLOCK=block,
+        _local_field_gather_fwd[(triton.cdiv(total, block),)](
+            inputs.contiguous(), patch.contiguous(), output, total, cells, patch_cells, neighbors,
+            dim, BLOCK=block, debug=True,
         )
-        ctx.save_for_backward(contiguous_patch)
-        ctx.shape = (int(batch), int(cells), int(dim), int(neighbors))
-        return output
-
-    @staticmethod
-    @on_tensor_device
-    def backward(ctx, grad_out: Tensor):
-        (patch,) = ctx.saved_tensors
-        batch, cells, dim, neighbors = ctx.shape
-        grad = torch.zeros(
-            (batch, cells, dim),
-            device=grad_out.device,
-            dtype=grad_out.dtype,
-        )
-        contiguous_grad = grad_out.contiguous()
-        total = int(batch) * int(cells) * int(neighbors) * int(dim)
-        block = 256
-        grid = (triton.cdiv(total, block),)
-        _local_field_gather_bwd[grid](
-            contiguous_grad,
-            patch,
-            grad,
-            total,
-            int(cells),
-            int(neighbors),
-            int(dim),
-            BLOCK=block,
-        )
-        return grad, None
+    return output
 
 
 class _LocalFieldGatherCPU(torch.autograd.Function):
@@ -211,7 +118,7 @@ class _LocalFieldGatherCPU(torch.autograd.Function):
 @torch.library.custom_op("dabsn::local_field_gather", mutates_args=())
 def _local_field_gather_op(inputs: Tensor, patch: Tensor) -> Tensor:
     if _HAS_TRITON and inputs.is_cuda:
-        return _LocalFieldGather.apply(inputs, patch)
+        return _cuda_local_field_gather(inputs, patch)
     if _CPU_NATIVE_ENABLED and not inputs.is_cuda:
         return _LocalFieldGatherCPU.apply(inputs, patch)
     return inputs[:, patch]
@@ -220,7 +127,7 @@ def _local_field_gather_op(inputs: Tensor, patch: Tensor) -> Tensor:
 @_local_field_gather_op.register_fake
 def _local_field_gather_fake(inputs: Tensor, patch: Tensor) -> Tensor:
     if inputs.dim() != 3 or patch.dim() != 2:
-        raise ValueError("expected inputs [B,N,D] and patch [N,K]")
+        raise ValueError("expected inputs [B,N,D] and patch [M,K]")
     return inputs.new_empty((inputs.shape[0], patch.shape[0], patch.shape[1], inputs.shape[2]))
 
 
@@ -234,6 +141,7 @@ def _local_field_gather_registered_backward(ctx, grad_out: Tensor):
     (patch,) = ctx.saved_tensors
     batch, patch_cells, neighbors, dim = grad_out.shape
     grad_inputs = grad_out.new_zeros((batch, ctx.cells, dim))
+    patch = torch.where(patch < 0, patch + ctx.cells, patch).long()
     indices = patch.reshape(1, patch_cells * neighbors, 1).expand(batch, -1, dim)
     grad_inputs.scatter_add_(1, indices, grad_out.reshape(batch, -1, dim))
     return grad_inputs, None

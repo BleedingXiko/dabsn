@@ -17,6 +17,36 @@ def _parameter(shape: int | tuple[int, ...], value: float) -> nn.Parameter:
     return nn.Parameter(torch.full(shape, float(value)))
 
 
+def project_core_inputs(core: DABSNCore, inputs: Tensor) -> tuple[Tensor, Tensor]:
+    """Project ``inputs`` through ``W`` and ``Wg`` in one GEMM on CUDA when both
+    are standard unhooked ``nn.Linear`` layers and ``B * T >= 16``, returning
+    ``(Wx, Wgx)`` views."""
+    if (
+        inputs.is_cuda
+        and os.environ.get("DABSN_FUSE_INPUT_PROJ", "1") == "1"
+        and type(core.W) is nn.Linear
+        and type(core.Wg) is nn.Linear
+        and type(core.W.weight) is nn.Parameter
+        and type(core.Wg.weight) is nn.Parameter
+        and core.W.bias is None
+        and not core.W._forward_hooks
+        and not core.Wg._forward_hooks
+        and not core.W._forward_pre_hooks
+        and not core.Wg._forward_pre_hooks
+        and inputs.numel() >= 16 * max(1, int(inputs.shape[-1]))
+    ):
+        h = int(core.hidden_dim)
+        w_cat = torch.cat((core.W.weight, core.Wg.weight), dim=0)
+        b_cat = (
+            None
+            if core.Wg.bias is None
+            else torch.cat((core.Wg.bias.new_zeros(h), core.Wg.bias), dim=0)
+        )
+        both = F.linear(inputs, w_cat, b_cat)
+        return both[..., :h], both[..., h:]
+    return core.W(inputs), core.Wg(inputs)
+
+
 class DABSNCore(nn.Module):
     """Recurrent core with novelty modulation and retained saturation state."""
 
@@ -254,14 +284,12 @@ class DABSNCore(nn.Module):
         the registered op."""
         if (
             inputs.device.type != "cpu"
-            or inputs.dtype != torch.float32
+            or inputs.dtype not in (torch.float32, torch.bfloat16, torch.float16, torch.float64)
             or torch.is_grad_enabled()
             or not bool(getattr(type(self), "_cpu_native_enabled", False))
             or torch.compiler.is_compiling()
             or os.environ.get("DABSN_CPU_INFER_DIRECT", "1") != "1"
         ):
-            return False
-        if torch.is_autocast_enabled("cpu"):
             return False
         from torch._subclasses.fake_tensor import is_fake
 
@@ -271,16 +299,13 @@ class DABSNCore(nn.Module):
         """Whether a BPTT call takes the native C++ CPU training scan."""
         if (
             inputs.device.type != "cpu"
-            or inputs.dtype != torch.float32
+            or inputs.dtype not in (torch.float32, torch.bfloat16, torch.float16, torch.float64)
             or not bool(getattr(type(self), "_cpu_native_enabled", False))
             or not torch.is_grad_enabled()
-            or torch.compiler.is_compiling()
         ):
             return False
-        if torch.is_autocast_enabled("cpu") and torch.get_autocast_dtype("cpu") != torch.float32:
-            # Low-precision projections: keep the registered op's explicit
-            # low-precision routing (and its fallback event) unchanged.
-            return False
+        if torch.compiler.is_compiling():
+            return True
         from torch._subclasses.fake_tensor import is_fake
 
         if is_fake(inputs):
@@ -343,9 +368,7 @@ class DABSNCore(nn.Module):
             from .kernels.batched_runtime import dabsn_core_scan_batched
 
         if not online and self._native_cpu_training(inputs):
-            # CPU FP32 training: the native C++ forward with its C++ reverse
-            # scan (exact against the reference). The registered op's generic
-            # reverse issues ~90 PyTorch ops per timestep on CPU.
+            # Native CPU forward and reverse keep the recurrent carry in FP32.
             from .kernels.cpu import native_core_forward_train
 
             full = native_core_forward_train(self, inputs, initial_state=initial_state)
@@ -365,9 +388,10 @@ class DABSNCore(nn.Module):
                 from .kernels.core_persistent import measure_core_route
 
                 measure_core_route(self, inputs)
+            wx_in, wgx_in = project_core_inputs(self, inputs)
             outputs = dabsn_core_scan_batched(
-                self.W(inputs),
-                self.Wg(inputs),
+                wx_in,
+                wgx_in,
                 self.Ug.weight,
                 self.A.weight,
                 self.beta,
@@ -396,8 +420,12 @@ class DABSNCore(nn.Module):
         if not torch.compiler.is_compiling():
             if (
                 inputs.device.type == "cpu"
-                and outputs[0].dtype == torch.float32
+                and outputs[0].dtype in (torch.float32, torch.bfloat16, torch.float16, torch.float64)
                 and bool(getattr(type(self), "_cpu_native_enabled", False))
+                and (
+                    not online
+                    or getattr(self, "_last_core_online_backend", None) == "cpu_native_cpp_online"
+                )
             ):
                 self._last_core_backend = (
                     "cpu_native_cpp_online" if online else "cpu_native_cpp"

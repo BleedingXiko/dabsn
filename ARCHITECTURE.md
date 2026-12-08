@@ -221,12 +221,14 @@ optimizer state while distributing independent batch examples across workers.
 module. **DDP**
 replicates the model and reduces gradients across batch shards.
 
-`setup_distributed` ends with a preflight: a one-element all-reduce under a
-deadline (`DABSN_DISTRIBUTED_PREFLIGHT_TIMEOUT`, default 120 s, `0` skips). The
-collective is launched from a helper thread, because a communicator that cannot
-be built blocks the launching call itself. A probe that misses the deadline or
-sums to the wrong value aborts the process group and raises
-`DistributedPreflightError`, which names the likely cause for the backend.
+Distributed startup runs a one-element all-reduce before building the parallel
+topology. This applies both to `setup_distributed` and when DABSN wraps a model
+using an externally initialized process group. The deadline covers collective
+launch, completion, and GPU result readback. Set
+`DABSN_DISTRIBUTED_PREFLIGHT_TIMEOUT` in seconds (120 by default, `0` to skip).
+A probe that misses the deadline or returns the wrong sum attempts to abort the
+process group and raises `DistributedPreflightError` with backend-specific
+diagnostics.
 
 **Tensor parallelism** splits the recurrent hidden dimension itself:
 `TensorParallelDABSNCore` gives each worker a contiguous set of state units and

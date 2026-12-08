@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
@@ -11,7 +12,7 @@ from torch import Tensor
 from torch._subclasses.fake_tensor import is_fake
 
 
-def _token_read_selected(expression: Tensor, write: Tensor) -> bool:
+def _token_read_selected(expression: Tensor, write: Tensor, geometry: str) -> bool:
     """Whether the CUDA read takes the fused per-token path (bank addressed in-kernel)."""
     env = "DABSN_TRAIN_READ_BACKEND" if torch.is_grad_enabled() else "DABSN_INFER_READ_BACKEND"
     if os.environ.get(env, "fused").lower() != "fused":
@@ -21,7 +22,7 @@ def _token_read_selected(expression: Tensor, write: Tensor) -> bool:
 
     # FP32 operands at wide H over long banks: the chunked-GEMM read (reached
     # through the compact path) is the faster exact read there.
-    if chunked_read_supported(expression, write):
+    if chunked_read_supported(expression, write, geometry=geometry):
         return False
     return token_read_supported(expression, write)
 
@@ -138,16 +139,86 @@ def _bank_read_by_rows(
     return torch.bmm(coef, w).to(query.dtype)
 
 
+class _LinearOfCat3(torch.autograd.Function):
+    """Exact ``F.linear(cat([p0, p1, p2], -1), weight, bias)`` via 3-slice addmm,
+    avoiding the ``[B, T, 3H]`` concatenation allocation, copy, and autograd save."""
+
+    @staticmethod
+    def forward(ctx, p0: Tensor, p1: Tensor, p2: Tensor, weight: Tensor, bias: Tensor | None):
+        op_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if torch.is_autocast_enabled("cuda")
+            else weight.dtype
+        )
+        q0 = p0 if p0.dtype == op_dtype else p0.to(op_dtype)
+        q1 = p1 if p1.dtype == op_dtype else p1.to(op_dtype)
+        q2 = p2 if p2.dtype == op_dtype else p2.to(op_dtype)
+        w = weight if weight.dtype == op_dtype else weight.to(op_dtype)
+        d0, d1, d2 = int(q0.shape[-1]), int(q1.shape[-1]), int(q2.shape[-1])
+        m = q0.numel() // max(1, d0)
+        q0_2d = q0.reshape(m, d0)
+        q1_2d = q1.reshape(m, d1)
+        q2_2d = q2.reshape(m, d2)
+        w0, w1, w2 = w[:, :d0], w[:, d0 : d0 + d1], w[:, d0 + d1 :]
+        out = torch.mm(q0_2d, w0.t())
+        out.addmm_(q1_2d, w1.t())
+        out.addmm_(q2_2d, w2.t())
+        if bias is not None:
+            out.add_(bias if bias.dtype == op_dtype else bias.to(op_dtype))
+        ctx.save_for_backward(q0, q1, q2, w)
+        ctx.orig_dtypes = (p0.dtype, p1.dtype, p2.dtype, weight.dtype, None if bias is None else bias.dtype)
+        ctx.has_bias = bias is not None
+        return out.reshape(*p0.shape[:-1], w.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        q0, q1, q2, w = ctx.saved_tensors
+        dt0, dt1, dt2, dtw, dtb = ctx.orig_dtypes
+        d0, d1, d2 = int(q0.shape[-1]), int(q1.shape[-1]), int(q2.shape[-1])
+        m = q0.numel() // max(1, d0)
+        go = (grad_out if grad_out.dtype == w.dtype else grad_out.to(w.dtype)).reshape(m, w.shape[0])
+        w0, w1, w2 = w[:, :d0], w[:, d0 : d0 + d1], w[:, d0 + d1 :]
+        dp0 = torch.mm(go, w0).reshape(q0.shape).to(dt0) if ctx.needs_input_grad[0] else None
+        dp1 = torch.mm(go, w1).reshape(q1.shape).to(dt1) if ctx.needs_input_grad[1] else None
+        dp2 = torch.mm(go, w2).reshape(q2.shape).to(dt2) if ctx.needs_input_grad[2] else None
+        dw = None
+        if ctx.needs_input_grad[3]:
+            dw = torch.empty_like(w)
+            gt = go.t()
+            torch.mm(gt, q0.reshape(m, d0), out=dw[:, :d0])
+            torch.mm(gt, q1.reshape(m, d1), out=dw[:, d0 : d0 + d1])
+            torch.mm(gt, q2.reshape(m, d2), out=dw[:, d0 + d1 :])
+            if dw.dtype != dtw:
+                dw = dw.to(dtw)
+        db = go.sum(0).to(dtb) if (ctx.has_bias and ctx.needs_input_grad[4]) else None
+        return dp0, dp1, dp2, dw, db
+
+
 def _linear_of_cat(linear: nn.Linear, parts: list[Tensor]) -> Tensor:
     """``linear(cat(parts, -1))``. Under autocast the concatenation is formed in
     autocast's operand dtype: the cast is elementwise, so cat(cast(x)) is
     cast(cat(x)) exactly -- the same GEMM operand, result and gradients --
     without the FP32 concatenation and its separate cast."""
+    if (
+        len(parts) == 3
+        and parts[0].is_cuda
+        and not torch.compiler.is_compiling()
+        and type(linear) is nn.Linear
+        and not linear._forward_pre_hooks
+        and not linear._forward_hooks
+        and not linear._backward_hooks
+        and type(linear.weight) is nn.Parameter
+        and not hasattr(linear.weight, "_local_tensor")
+        and parts[0].numel() // max(1, int(parts[0].shape[-1])) >= 256
+    ):
+        return _LinearOfCat3.apply(parts[0], parts[1], parts[2], linear.weight, linear.bias)
     device = parts[0].device.type
-    if torch.is_autocast_enabled(device) and all(p.dtype == torch.float32 for p in parts):
+    if torch.is_autocast_enabled(device):
         dtype = torch.get_autocast_dtype(device)
-        if dtype in (torch.bfloat16, torch.float16):
-            parts = [p.to(dtype) for p in parts]
+        if dtype in (torch.bfloat16, torch.float16) and all(
+            p.dtype in (torch.float32, dtype) for p in parts
+        ):
+            parts = [p if p.dtype == dtype else p.to(dtype) for p in parts]
     return linear(torch.cat(parts, dim=-1))
 
 
@@ -160,6 +231,17 @@ def _tag_mean(tape: Tensor) -> Tensor:
     if tape.dim() and tape.shape[-1] and tape.stride(-1) == 0:
         return tape[..., 0]
     return tape.mean(dim=-1)
+
+
+def _admitted_order(member: Tensor, score_dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+    if member.is_cuda and os.environ.get("DABSN_READ_PARTITION", "0") == "1":
+        from .kernels.read_chunk_glue import admitted_order
+
+        return admitted_order(member)
+    return member.sum(dim=1), torch.argsort(
+        member.to(score_dtype), dim=1, descending=True, stable=True
+    )
+
 
 class _AdmittedReadParameters(nn.Module):
     """Parameters shared by the canonical three-way admitted read."""
@@ -310,14 +392,14 @@ class DABSNRead(nn.Module):
         )
         # The fused CUDA read normalizes query and key rows and gathers the
         # admitted bank inside its kernels; every other path gathers here.
-        token_path = compact_cuda and _token_read_selected(expression, write)
+        token_path = compact_cuda and _token_read_selected(expression, write, self.read_geometry)
         # Where the chunked GEMM read is selected it takes the same ABI (raw
         # rows by index; normalization folded into its score blocks).
         chunk_tokens = False
         if compact_cuda and not token_path:
             from .kernels.read_chunked import chunked_tokens_supported
 
-            chunk_tokens = chunked_tokens_supported(expression, write)
+            chunk_tokens = chunked_tokens_supported(expression, write, geometry=self.read_geometry)
         raw_path = token_path or chunk_tokens
         query = None if raw_path else F.normalize(expression, dim=-1)
         # Keys are normalized AFTER the admitted-bank gather (see gather_bank):
@@ -365,13 +447,7 @@ class DABSNRead(nn.Module):
         if not compiling:
             self.last_admit_gate_mean = None
 
-        counts = member.sum(dim=1)
-        order = torch.argsort(
-            member.to(expression.dtype if query is None else query.dtype),
-            dim=1,
-            descending=True,
-            stable=True,
-        )
+        counts, order = _admitted_order(member, expression.dtype if query is None else query.dtype)
         # Bank-width policy. The read scores every query position against every
         # admitted bank entry, so the dense tensor-core path costs O(T * n_max).
         # Sizing the bank to the data-dependent admitted count
@@ -394,6 +470,7 @@ class DABSNRead(nn.Module):
         capturing = expression.is_cuda and _stream_is_capturing()
         capture_safe_bank = bool(getattr(self, "_capture_safe_bank", False)) or capturing
         fake_tensor = not compiling and is_fake(expression)
+        bank_compacted = False
         if compiling or fake_tensor:
             # Full-graph compilation needs a static buffer capacity. Admission
             # remains data-dependent on device through seq_valid; eager reads
@@ -423,6 +500,7 @@ class DABSNRead(nn.Module):
             n_max = seq_len
         else:
             n_max = max(int(counts.max().item()), 1)
+            bank_compacted = True
         if not compiling:
             self.last_n_max = (
                 counts.clamp_min(1)
@@ -451,6 +529,7 @@ class DABSNRead(nn.Module):
 
         field_idx = seq_idx
         field_valid = seq_valid
+        compact_cpu = self._cpu_compact_read_applies(expression)
         if not raw_path:
             seq_keys, seq_writes, seq_cocktail, seq_bias, seq_admission = gather_bank(seq_idx)
             field_keys, field_writes, field_cocktail = seq_keys, seq_writes, seq_cocktail
@@ -465,7 +544,7 @@ class DABSNRead(nn.Module):
                 "stored_writes_preserved": True,
                 "max_admitted_bank": int(n_max),
                 "estimated_read_work": int(batch) * int(seq_len) * int(n_max) * 3 * read_paths,
-                "dense_masks_materialized": True,
+                "dense_masks_materialized": not compact_cpu,
                 "context_parallel": False,
                 "admission_policy": admission_policy,
                 "kernel_backend": "eager_reference",
@@ -475,6 +554,15 @@ class DABSNRead(nn.Module):
             query_pos = None
             seq_allow = seq_eligible = None
             field_allow = field_eligible = None
+        elif compact_cpu:
+            # Stable admission puts valid, time-ordered rows first. A row's
+            # exact mask is the length of its allowed prefix in that bank.
+            positions = torch.where(seq_valid, seq_idx, seq_len).contiguous()
+            query_pos = torch.arange(seq_len, device=expression.device).expand(batch, -1).contiguous()
+            seq_allow = torch.searchsorted(positions, query_pos, right=True)
+            seq_eligible = seq_allow != 0
+            field_allow = counts.clamp_min(1).unsqueeze(1).expand(-1, seq_len)
+            field_eligible = field_allow != 0
         else:
             query_pos = torch.arange(seq_len, device=expression.device).view(1, seq_len, 1)
             seq_allow = (seq_idx.unsqueeze(1) <= query_pos) & seq_valid.unsqueeze(1)
@@ -499,6 +587,11 @@ class DABSNRead(nn.Module):
         if compact_cuda:
             seq_induct_allow = seq_induct_eligible = None
             field_induct_allow = field_induct_eligible = None
+        elif compact_cpu:
+            seq_induct_allow = torch.searchsorted(positions, query_pos)
+            seq_induct_eligible = seq_induct_allow != 0
+            field_induct_allow = seq_induct_allow[:, -1:].expand(-1, seq_len)
+            field_induct_eligible = field_induct_allow != 0
         else:
             assert query_pos is not None
             seq_induct_allow = (seq_idx.unsqueeze(1) < query_pos) & seq_valid.unsqueeze(1)
@@ -561,6 +654,8 @@ class DABSNRead(nn.Module):
                     pad_gain=self.pad_gain,
                     induct_gain=self.induct_gain,
                     cocktail_gain=self.cocktail_gain,
+                    unique_indices=True,
+                    bank_compacted=bank_compacted,
                 )
 
             if not compiling:
@@ -688,7 +783,7 @@ class DABSNRead(nn.Module):
                     "read_strategy": (
                         "compact_flash_admitted_bank" if compact_cuda else "eager_admitted_bank"
                     ),
-                    "dense_masks_materialized": not compact_cuda,
+                    "dense_masks_materialized": not (compact_cuda or compact_cpu),
                     "kernel_backend": getattr(self, "_last_three_way_backend", "eager_reference"),
                 }
             )
@@ -736,6 +831,13 @@ class DABSNRead(nn.Module):
         if return_long_state:
             return result, final_long_state
         return result
+
+    def _cpu_compact_read_applies(self, expression: Tensor) -> bool:
+        return (
+            expression.device.type == "cpu"
+            and expression.is_floating_point()
+            and bool(getattr(type(self), "_cpu_native_read_enabled", False))
+        )
 
     def _admitted_read(
         self,
@@ -833,9 +935,7 @@ class DABSNRead(nn.Module):
         ):
             read_op = admitted_three_way_read_native
             if not torch.compiler.is_compiling():
-                self._last_three_way_backend = (
-                    "cpu_native_cpp" if query.dtype == torch.float32 else "registered_reference"
-                )
+                self._last_three_way_backend = "cpu_native_cpp"
 
         return read_op(
             query,
@@ -994,6 +1094,8 @@ class DABSNRead(nn.Module):
         online_long_frame=None,
         _static_bank_width: bool = False,
         _grad_rows_from: Tensor | None = None,
+        _cpu_decode_growth=None,
+        _cpu_decode_query_means: tuple[Tensor, Tensor, Tensor, Tensor] | None = None,
     ):
         del bank_y, bank_b, bank_ay
         if self.read_geometry != "seq":
@@ -1020,7 +1122,8 @@ class DABSNRead(nn.Module):
             bank_len,
         ):
             raise ValueError("bank_valid_mask must be bool [B,N]")
-        if bank_positions is None:
+        implicit_positions = bank_positions is None
+        if implicit_positions:
             bank_positions = torch.arange(
                 bank_len, dtype=torch.int64, device=expression.device
             ).unsqueeze(0).expand(batch, -1)
@@ -1030,13 +1133,15 @@ class DABSNRead(nn.Module):
         ):
             raise ValueError("bank_positions must be int64 [B,N]")
 
-        if self._cpu_decode_read_applies(expression, bank_write, query_len, _static_bank_width,
-                                         temporal_credit):
+        if self._cpu_decode_read_applies(
+            expression, bank_write, query_len, _static_bank_width, temporal_credit,
+        ):
             return self._cpu_decode_read(
                 y, budget, expression, write, novelty, plasticity, energy, saturation,
                 bank_write, bank_novelty, bank_p, bank_energy, bank_saturation,
                 bank_valid_mask, bank_positions, query_starts, batch, query_len, bank_len,
                 initial_long_state=initial_long_state, return_long_state=return_long_state,
+                growth=_cpu_decode_growth, query_means=_cpu_decode_query_means,
             )
         compact_cuda = expression.is_cuda and bool(
             getattr(type(self), "_cuda_native_enabled", False)
@@ -1058,16 +1163,19 @@ class DABSNRead(nn.Module):
         # Keys normalized after the gather (Phase 2c) -- see the short read: the
         # row-wise normalize commutes with the row gather bit-for-bit.
         scale = (F.softplus(read_parameters.log_temp) + 1.0) * (hidden**0.5)
-        key_bias = (
-            read_parameters.p_gain * torch.log1p(_tag_mean(bank_p) * hidden)
-            + read_parameters.novelty_gain * _tag_mean(bank_novelty)
-            + read_parameters.null_bias
+        p_mean = _tag_mean(bank_p)
+        novelty_mean = _tag_mean(bank_novelty)
+        energy_mean = _tag_mean(bank_energy)
+        saturation_mean = _tag_mean(bank_saturation)
+        log_plasticity = torch.log1p(p_mean * hidden)
+        key_bias = (read_parameters.p_gain * log_plasticity
+                    + read_parameters.novelty_gain * novelty_mean + read_parameters.null_bias)
+        log_admission_plasticity = (
+            log_plasticity if bank_p.shape[-1] == hidden
+            else torch.log1p(p_mean * bank_p.shape[-1])
         )
-        admission = read_parameters.admission(
-            bank_novelty,
-            bank_p,
-            bank_energy,
-            bank_saturation,
+        admission = read_parameters.admission_from_means(
+            log_admission_plasticity, novelty_mean, energy_mean, saturation_mean
         )
         query_cocktail = F.normalize(
             torch.stack(
@@ -1084,10 +1192,10 @@ class DABSNRead(nn.Module):
         bank_cocktail = F.normalize(
             torch.stack(
                 [
-                    _tag_mean(bank_energy),
-                    _tag_mean(bank_saturation),
-                    _tag_mean(bank_novelty),
-                    _tag_mean(bank_p),
+                    energy_mean,
+                    saturation_mean,
+                    novelty_mean,
+                    p_mean,
                 ],
                 dim=-1,
             ),
@@ -1098,7 +1206,7 @@ class DABSNRead(nn.Module):
         masked_admission = admission.masked_fill(~bank_valid_mask, -torch.inf)
         admit_floor = torch.cummax(masked_admission, dim=1).values - window
         member = (admission >= admit_floor) & bank_valid_mask
-        counts = member.sum(dim=1)
+        counts, order = _admitted_order(member, expression.dtype if query is None else query.dtype)
         fake_tensor = not torch.compiler.is_compiling() and is_fake(expression)
         # Same bank-width policy as the full-sequence read (see forward above):
         # compact to the admitted count eagerly; take a static width only while
@@ -1134,12 +1242,6 @@ class DABSNRead(nn.Module):
             n_max = bank_len
         else:
             n_max = max(int(counts.max().item()), 1)
-        order = torch.argsort(
-            member.to(expression.dtype if query is None else query.dtype),
-            dim=1,
-            descending=True,
-            stable=True,
-        )
         bank_idx = order[:, :n_max]
         bank_valid = torch.arange(n_max, device=expression.device).unsqueeze(0) < counts.clamp_min(
             1
@@ -1250,8 +1352,23 @@ class DABSNRead(nn.Module):
             next_idx.unsqueeze(-1).expand(-1, -1, hidden),
         )
 
+        compact_cpu = self._cpu_compact_read_applies(expression) and (
+            implicit_positions
+            or (
+                not _compiling() and not fake_tensor
+                and bool((~bank_valid[:, 1:] | (selected_positions[:, 1:] >= selected_positions[:, :-1])).all())
+            )
+        )
         if compact_cuda:
             allow = induct_allow = eligible = induct_eligible = None
+        elif compact_cpu:
+            positions = torch.where(bank_valid, selected_positions, torch.iinfo(torch.int64).max).contiguous()
+            query_pos = query_starts[:, None] + torch.arange(query_len, device=expression.device)
+            valid_counts = counts.clamp_min(1).unsqueeze(1)
+            allow = torch.minimum(torch.searchsorted(positions, query_pos, right=True), valid_counts)
+            induct_allow = torch.searchsorted(positions, query_pos)
+            eligible = allow != 0
+            induct_eligible = induct_allow != 0
         else:
             query_pos = query_starts.view(batch, 1, 1) + torch.arange(
                 query_len, device=expression.device
@@ -1283,16 +1400,19 @@ class DABSNRead(nn.Module):
             query_len, query_starts, fake_tensor, capturing, compact_cuda,
             initial_long_state=initial_long_state, return_long_state=return_long_state,
             temporal_credit=temporal_credit, long_eligibility_state=long_eligibility_state,
-            online_long_frame=online_long_frame,
+            online_long_frame=online_long_frame, compact_cpu=compact_cpu,
         )
 
     def _cpu_decode_read_applies(self, expression, bank_write, query_len, static_width,
                                  temporal_credit) -> bool:
-        """CPU FP32 inference with few query rows on a compacted bank: the
-        native decode read (``DABSN_CPU_DECODE_READ=0`` keeps the Python read)."""
-        if (expression.is_cuda or torch.is_grad_enabled() or _compiling()
+        """Native CPU inference for a small query against a carried bank.
+
+        ``DABSN_CPU_DECODE_READ=0`` keeps the Python row read.
+        """
+        supported = (torch.float32, torch.bfloat16, torch.float16, torch.float64)
+        if (expression.device.type != "cpu" or torch.is_grad_enabled() or _compiling()
                 or temporal_credit != "bptt" or static_width
-                or expression.dtype != torch.float32 or bank_write.dtype != torch.float32
+                or expression.dtype not in supported or bank_write.dtype not in supported
                 or query_len > int(os.environ.get("DABSN_READ_DECODE_MAX_ROWS", "64"))
                 or os.environ.get("DABSN_CPU_DECODE_READ", "1") != "1"
                 or os.environ.get("DABSN_CPU_ROW_READ", "1") != "1"
@@ -1330,21 +1450,53 @@ class DABSNRead(nn.Module):
     def _cpu_decode_read(self, y, budget, expression, write, novelty, plasticity, energy,
                          saturation, bank_write, bank_novelty, bank_p, bank_energy,
                          bank_saturation, bank_valid_mask, bank_positions, query_starts,
-                         batch, query_len, bank_len, *, initial_long_state, return_long_state):
-        """``forward_query_bank`` on CPU for decode-sized queries: admission and
-        the three-way read in one native call (``dabsn_bank_read_decode_cpu``),
-        then the shared tail. Same values as the Python read to FP32 rounding."""
+                         batch, query_len, bank_len, *, initial_long_state, return_long_state,
+                         growth, query_means):
+        """Score CPU decode rows in place. Double inputs use canonical admission."""
         from .kernels.cpu import _load_ext
 
         hidden = int(expression.shape[-1])
-        q_tags = torch.stack([energy.mean(dim=-1), saturation.mean(dim=-1),
-                              novelty.mean(dim=-1), plasticity.mean(dim=-1)], dim=-1)
-        bank_tags = torch.stack([_tag_mean(bank_energy), _tag_mean(bank_saturation),
-                                 _tag_mean(bank_novelty), _tag_mean(bank_p)], dim=-1)
-        retrieved, counts, n_max_t = _load_ext().dabsn_bank_read_decode_cpu(
-            expression, q_tags, bank_write, bank_tags, bank_valid_mask, bank_positions,
-            query_starts, *self._cpu_decode_scalars(hidden))
-        n_max = int(n_max_t[0])
+        bank_fields = (bank_energy, bank_saturation, bank_novelty, bank_p)
+        exact_admission = any(tensor.dtype == torch.float64 for tensor in (
+            expression, bank_write, *bank_fields,
+        ))
+        dtype = torch.float64 if expression.dtype == torch.float64 else torch.float32
+        autocast_off = torch.autocast("cpu", enabled=False) if torch.is_autocast_enabled("cpu") else nullcontext()
+        with autocast_off:
+            if query_means is None or any(tensor.dtype != dtype for tensor in query_means):
+                query_means = tuple(tensor.to(dtype).mean(dim=-1) for tensor in (
+                    energy, saturation, novelty, plasticity,
+                ))
+            q_tags = torch.stack(query_means, dim=-1)
+            extension = _load_ext()
+            scale, *bank_parameters, window, short, pad, induct, cocktail = self._cpu_decode_scalars(hidden)
+            if exact_admission:
+                em, sm, nm, pm = (_tag_mean(tensor) for tensor in bank_fields)
+                logp = torch.log1p(pm * hidden)
+                rp = self.short_read
+                admission = rp.admission_from_means(logp, nm, em, sm)
+                key_bias = rp.p_gain * logp + rp.novelty_gain * nm + rp.null_bias
+                masked = admission.masked_fill(~bank_valid_mask, -torch.inf)
+                floor = torch.cummax(masked, dim=1).values - F.softplus(self.admit_window)
+                bank_valid_mask = (admission >= floor) & bank_valid_mask
+                features = F.normalize(torch.stack((em, sm, nm, pm), dim=-1), dim=-1)
+                inverse_norm = bank_write.to(dtype).norm(dim=-1).clamp_min(1e-12).reciprocal()
+                metadata = torch.cat((
+                    (key_bias + admission).unsqueeze(-1).to(dtype),
+                    admission.unsqueeze(-1).to(dtype), features.to(dtype), inverse_norm.unsqueeze(-1),
+                ), dim=-1)
+            else:
+                bank_parameters = tuple(bank_parameters)
+                metadata = None if growth is None else growth.cpu_decode_metadata(extension, bank_parameters)
+                if metadata is None:
+                    bank_tags = torch.stack([_tag_mean(tensor).float() for tensor in bank_fields], dim=-1)
+                    metadata = bank_write.new_empty((batch, bank_len, 7), dtype=torch.float32)
+                    extension.prepare_bank_decode_metadata_cpu(bank_write, bank_tags, metadata, bank_parameters)
+            retrieved, counts, n_max = extension.dabsn_bank_read_decode_cpu(
+                expression.to(dtype), q_tags, bank_write, metadata, bank_valid_mask, bank_positions,
+                query_starts, scale, window, short, pad, induct, cocktail, exact_admission,
+            )
+        retrieved = retrieved.to(expression.dtype)
         if n_max == bank_len:
             self._last_counts = counts
         self._last_three_way_backend = "cpu_native_decode_read"
@@ -1377,6 +1529,7 @@ class DABSNRead(nn.Module):
         temporal_credit: str,
         long_eligibility_state,
         online_long_frame,
+        compact_cpu: bool = False,
     ):
         """Shared tail of the query-bank read: traces, out projection, LONG."""
         read_parameters = self.short_read
@@ -1410,7 +1563,9 @@ class DABSNRead(nn.Module):
                 "stored_writes_preserved": True,
                 "max_admitted_bank": int(n_max),
                 "estimated_read_work": int(batch) * int(query_len) * int(n_max) * 3,
-                "dense_masks_materialized": not compact_cuda,
+                "dense_masks_materialized": (
+                    not (compact_cuda or compact_cpu) and kernel_backend != "cpu_native_decode_read"
+                ),
                 "context_parallel": True,
                 "query_only": True,
                 # Diagnostic only: resolving it is two host syncs per call, so
@@ -1501,6 +1656,7 @@ class DABSNRead(nn.Module):
             prepared_three_way_read,
             read_parameter_identity,
         )
+        from .kernels.cpu import prepared_decode_cpu_supported
 
         if bank.identity.get("read_parameters") != read_parameter_identity(self):
             raise ValueError("prepared bank read parameters do not match the current read")
@@ -1587,6 +1743,8 @@ class DABSNRead(nn.Module):
                     and _fused_pages(expression, bank) is not None
                     else "cuda_inductor_pagewise_bmm_score_once"
                     if expression.is_cuda
+                    else "cpu_native_prepared_decode_read"
+                    if prepared_decode_cpu_supported(query, bank)
                     else "torch_pagewise_score_once"
                 ),
                 "page_size": int(bank.page_size),

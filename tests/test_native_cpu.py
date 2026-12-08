@@ -89,46 +89,52 @@ assert torch.isfinite(y).all() and x.grad is not None
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_registered_cpu_core_low_precision_fallback_is_explicit_and_strict():
+def test_native_cpu_bf16_training_passes_strict_mode_and_matches_reference():
     program = r"""
+import copy
 import torch
 from dabsn import (
     DABSNLayerSpec,
     DABSNModel,
-    EventCode,
-    StrictFallbackError,
-    add_event_listener,
-    remove_event_listener,
     strict_events,
 )
 from dabsn.kernels import enable
-from dabsn.runtime.dispatch import reset_routing_log
+from dabsn.kernels import cpu
 
-enable("cpu", required=True)
-model = DABSNModel(4, 2, DABSNLayerSpec(6, read_geometry="seq"), output_adapter="token")
-x = torch.randn(1, 4, 4)
-with strict_events(), torch.autocast("cpu", dtype=torch.bfloat16):
-    try:
-        model.forward_sequence(x)
-    except StrictFallbackError:
-        pass
-    else:
-        raise AssertionError("strict mode accepted a low-precision CPU core fallback")
+torch.manual_seed(81)
+reference = DABSNModel(5, 7, DABSNLayerSpec(18, read_geometry="seq"), output_adapter="token")
+model = copy.deepcopy(reference)
+x = torch.randn(2, 67, 5)
+cotangent = torch.randn(2, 67, 7) / 67
 
-reset_routing_log()
-events = []
-add_event_listener(events.append)
-try:
+def run(model):
+    xx = x.clone().requires_grad_()
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        output = model.forward_sequence(x)
-finally:
-    remove_event_listener(events.append)
-fallback = next(event for event in events if event.code == EventCode.PERFORMANCE_FALLBACK)
-assert fallback.component_id == "core_scan_batched"
-assert fallback.fields["requested_path"] == "cpu_native_cpp"
-assert fallback.fields["selected_path"] == "registered_reference"
-assert model.backbone.layer.core._last_core_backend == "registered_reference"
-assert torch.isfinite(output).all()
+        y = model.forward_sequence(xx)
+    y.backward(cotangent.to(y.dtype))
+    return y, xx.grad, dict(model.named_parameters())
+
+expected, dx_ref, params_ref = run(reference)
+enable("cpu", required=True)
+extension = cpu._load_ext(required=True)
+calls = []
+for name in ("dabsn_core_scan_fwd_train", "dabsn_core_scan_bwd", "three_way_read_cpu", "three_way_read_bwd"):
+    original = getattr(extension, name)
+    def track(*args, name=name, original=original):
+        calls.append(name)
+        return original(*args)
+    setattr(extension, name, track)
+with strict_events():
+    actual, dx_cpu, params_cpu = run(model)
+assert calls == ["dabsn_core_scan_fwd_train", "three_way_read_cpu", "three_way_read_bwd", "dabsn_core_scan_bwd"]
+assert model.backbone.layer.core._last_core_backend == "cpu_native_cpp"
+assert actual.dtype == expected.dtype == torch.bfloat16
+torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-2)
+torch.testing.assert_close(dx_cpu, dx_ref, atol=8e-5, rtol=2e-2)
+for name, param in params_cpu.items():
+    if params_ref[name].grad is not None:
+        assert param.grad is not None and param.grad.dtype == torch.float32, name
+        torch.testing.assert_close(param.grad, params_ref[name].grad, atol=1e-3, rtol=2e-2, msg=name)
 """
     result = subprocess.run([sys.executable, "-c", program], text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -173,6 +179,67 @@ for (expected_name, expected_parameter), (actual_name, actual_parameter) in zip(
             atol=5e-5,
             rtol=5e-5,
         )
+"""
+    result = subprocess.run([sys.executable, "-c", program], text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_native_cpu_fp64_and_compiled_backward_hit_cpp_kernels():
+    program = r"""
+import copy
+import torch
+from dabsn import DABSNLayerSpec, DABSNModel
+from dabsn.kernels import cpu, enable
+
+torch.manual_seed(512)
+ref64 = DABSNModel(4, 3, DABSNLayerSpec(6, read_geometry="seq"), output_adapter="token").double()
+nat64 = copy.deepcopy(ref64)
+x_ref = torch.randn(2, 9, 4, dtype=torch.float64, requires_grad=True)
+x_nat = x_ref.detach().clone().requires_grad_(True)
+exp64 = ref64.forward_sequence(x_ref)
+exp64.square().mean().backward()
+
+enable("cpu", required=True)
+ext = cpu._load_ext(required=True)
+calls = []
+for name in ("dabsn_core_scan_fwd_train", "dabsn_core_scan_fwd_train_t", "dabsn_core_scan_bwd"):
+    orig = getattr(ext, name)
+    def track(*args, name=name, orig=orig):
+        calls.append(name)
+        return orig(*args)
+    setattr(ext, name, track)
+
+act64 = nat64.forward_sequence(x_nat)
+act64.square().mean().backward()
+assert "dabsn_core_scan_fwd_train" in calls and "dabsn_core_scan_bwd" in calls
+torch.testing.assert_close(act64, exp64, atol=2e-6, rtol=2e-6)
+torch.testing.assert_close(x_nat.grad, x_ref.grad, atol=5e-6, rtol=5e-6)
+for (name, p_ref), (_, p_nat) in zip(ref64.named_parameters(), nat64.named_parameters()):
+    if p_ref.grad is not None:
+        torch.testing.assert_close(p_nat.grad, p_ref.grad, atol=5e-6, rtol=5e-6, msg=name)
+
+calls.clear()
+with torch.no_grad():
+    inf64 = nat64.forward_sequence(x_ref.detach())
+assert "dabsn_core_scan_fwd_train_t" in calls
+torch.testing.assert_close(inf64, exp64.detach(), atol=2e-6, rtol=2e-6)
+
+calls.clear()
+comp_model = DABSNModel(4, 3, DABSNLayerSpec(6, read_geometry="seq"), output_adapter="token")
+eager_model = copy.deepcopy(comp_model)
+xc = torch.randn(2, 7, 4, requires_grad=True)
+xe = xc.detach().clone().requires_grad_(True)
+with torch.autocast("cpu", dtype=torch.bfloat16):
+    ye = eager_model.forward_sequence(xe)
+ye.float().square().mean().backward()
+calls.clear()
+compiled = torch.compile(comp_model.forward_sequence, backend="aot_eager", fullgraph=True)
+with torch.autocast("cpu", dtype=torch.bfloat16):
+    yc = compiled(xc)
+yc.float().square().mean().backward()
+assert "dabsn_core_scan_fwd_train" in calls and "dabsn_core_scan_bwd" in calls
+torch.testing.assert_close(yc, ye, atol=2e-3, rtol=2e-2)
+torch.testing.assert_close(xc.grad, xe.grad, atol=2e-3, rtol=2e-2)
 """
     result = subprocess.run([sys.executable, "-c", program], text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr

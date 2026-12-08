@@ -4,6 +4,7 @@ include LICENSE
 include CITATION.cff
 include release.py
 prune docs
+include docs/THROUGHPUT.md
 include docs/training.md
 include docs/capacity.md
 include docs/online-temporal-credit-and-prepared-memory.md

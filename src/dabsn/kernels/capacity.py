@@ -33,7 +33,9 @@ def capture_capacity_rows(module=None):
     global _DEFER_ROWS, _DEFER_SLOTS
     if module is not None:
         from ..capacity import DABSNCapacitySubsystem
-        if not any(isinstance(child, DABSNCapacitySubsystem) and child.mode == "sparse"
+        from ..engram import DABSNEngram
+        if not any(isinstance(child, DABSNEngram)
+                   or (isinstance(child, DABSNCapacitySubsystem) and child.mode == "sparse")
                    for child in module.modules()):
             yield
             return
@@ -67,6 +69,26 @@ def capture_capacity_rows(module=None):
                 del module.forward
 
 
+def reserve_captured_row_slot(parameter):
+    if not _DEFER_ROWS or not parameter.is_cuda or not parameter.requires_grad:
+        return None
+    key = id(parameter)
+    slot = _DEFER_SLOTS.get(key, 0)
+    _DEFER_SLOTS[key] = slot + 1
+    return slot
+
+
+def stage_captured_row_gradient(parameter, slot, rows, values):
+    slots = getattr(parameter, "_capacity_pending_rows", {})
+    previous = slots.get(slot)
+    generation = (rows.new_zeros((), dtype=torch.int64) if previous is None
+                  else previous["generation"])
+    generation.add_(1)
+    slots[slot] = {"indices": rows, "values": values, "generation": generation,
+                   "consumed": 0 if previous is None else previous["consumed"]}
+    parameter._capacity_pending_rows = slots
+
+
 def finalize_capacity_gradients(module):
     """Materialize pending captured row contributions once, outside capture.
 
@@ -92,7 +114,7 @@ def finalize_capacity_gradients(module):
             if parameter.grad is not None:
                 prior = parameter.grad
                 if not prior.is_sparse:
-                    raise RuntimeError("captured Capacity rows require sparse gradient accumulation")
+                    raise RuntimeError("captured rows require sparse gradient accumulation")
                 indices = torch.cat((prior._indices()[0], indices))
                 values = torch.cat((prior._values().to(values.dtype), values))
             rows, inverse = torch.unique(indices, sorted=True, return_inverse=True)
@@ -118,16 +140,25 @@ def _load_cpu():
         raise RuntimeError(f"Capacity CPU extension unavailable: {_ERROR}")
     try:
         from torch.utils.cpp_extension import load
-        from .cpu import _prepare_cpp_build_env, clear_stale_build_lock, native_cflags
+        from .cpu import _prepare_cpp_build_env, clear_stale_build_lock, native_cflags, omp_build_flags
         _prepare_cpp_build_env()
         march, suffix = native_cflags()
+        omp_cflags, omp_ldflags = omp_build_flags()
         directory = Path(os.environ["TORCH_EXTENSIONS_DIR"]) / f"dabsn_capacity_cpu{suffix}"
         directory.mkdir(parents=True, exist_ok=True)
         clear_stale_build_lock(str(directory))
+        ninja_file = directory / "build.ninja"
+        if omp_cflags and ninja_file.exists():
+            try:
+                if "fopenmp" not in ninja_file.read_text():
+                    ninja_file.unlink()
+            except OSError:
+                pass
         _EXT = load(f"dabsn_capacity_cpu{suffix}",
                     [str(Path(__file__).with_name("capacity_cpu.cpp"))],
                     build_directory=str(directory),
-                    extra_cflags=["-O3", "-std=c++17", "-ffp-contract=off", *march],
+                    extra_cflags=["-O3", "-std=c++17", "-ffp-contract=off", *march, *omp_cflags],
+                    extra_ldflags=[*omp_ldflags],
                     verbose=False)
     except Exception as exc:
         _ERROR = f"{type(exc).__name__}: {exc}"
@@ -281,9 +312,12 @@ def _backward_fake(x, key, logit, value, gain, indices, local, rows, acts, old,
 def _grouped_forward(x: Tensor, key: Tensor, bias: Tensor, logit: Tensor, value: Tensor,
                      gain: Tensor, features: Tensor, indices: Tensor, sparse: bool,
                      operand_mode: int, unit_width: int = 1) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    _CALLS["cuda"] += 1
-    from .capacity_triton import grouped_forward
-    with torch.autocast(device_type="cuda", enabled=False):
+    _CALLS[x.device.type] += 1
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        if x.device.type == "cpu":
+            return tuple(_load_cpu().grouped_forward(x, key, bias, logit, value, gain, features,
+                                                     indices, sparse, operand_mode, unit_width))
+        from .capacity_triton import grouped_forward
         return tuple(grouped_forward(x, key, bias, logit, value, gain, features, indices,
                                      sparse, operand_mode, unit_width=unit_width))
 
@@ -301,8 +335,12 @@ def _grouped_backward(x: Tensor, key: Tensor, logit: Tensor, value: Tensor, gain
                       indices: Tensor, acts: Tensor, old: Tensor, states: Tensor, gout: Tensor,
                       gfinal: Tensor, sparse: bool, operand_mode: int,
                       unit_width: int = 1) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    from .capacity_triton import grouped_backward
-    with torch.autocast(device_type="cuda", enabled=False):
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        if x.device.type == "cpu":
+            return tuple(_load_cpu().grouped_backward(x, key, logit, value, gain, indices, acts,
+                                                      old, states, gout, gfinal, sparse,
+                                                      operand_mode, unit_width))
+        from .capacity_triton import grouped_backward
         return tuple(grouped_backward(x, key, logit, value, gain, indices, acts, old, states,
                                       gout, gfinal, sparse, operand_mode, unit_width=unit_width))
 
@@ -320,9 +358,17 @@ def _grouped_backward_fake(x, key, logit, value, gain, indices, acts, old, state
 def _grouped_online_backward(x: Tensor, key: Tensor, logit: Tensor, value: Tensor, gain: Tensor,
                              indices: Tensor, acts: Tensor, old: Tensor, states: Tensor, gout: Tensor,
                              ek: Tensor, eb: Tensor, er: Tensor, sparse: bool,
-                             operand_mode: int, unit_width: int = 1) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    from .capacity_triton import grouped_online_backward
-    with torch.autocast(device_type="cuda", enabled=False):
+                             operand_mode: int, unit_width: int = 1,
+                             unique_bases: Tensor | None = None,
+                             compact: bool = False) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        if x.device.type == "cpu":
+            bases = indices.new_empty((0,)) if unique_bases is None else unique_bases
+            return tuple(_load_cpu().grouped_online_backward(x, key, logit, value, gain, indices,
+                                                             acts, old, states, gout, ek, eb, er,
+                                                             sparse, operand_mode, unit_width,
+                                                             bases, compact))
+        from .capacity_triton import grouped_online_backward
         return tuple(grouped_online_backward(x, key, logit, value, gain, indices, acts, old, states,
                                              gout, ek, eb, er, sparse, operand_mode,
                                              unit_width=unit_width))
@@ -330,8 +376,9 @@ def _grouped_online_backward(x: Tensor, key: Tensor, logit: Tensor, value: Tenso
 
 @_grouped_online_backward.register_fake
 def _grouped_online_backward_fake(x, key, logit, value, gain, indices, acts, old, states, gout,
-                                  ek, eb, er, sparse, operand_mode, unit_width=1):
-    c = key.shape[0]
+                                  ek, eb, er, sparse, operand_mode, unit_width=1,
+                                  unique_bases=None, compact=False):
+    c = (unique_bases.shape[0] * acts.shape[2]) if (compact and unique_bases is not None) else key.shape[0]
     return (states.new_empty(x.shape), states.new_empty((c, key.shape[1])), states.new_empty((c,)),
             states.new_empty((c,)), states.new_empty((c, value.shape[1])), states.new_empty(()))
 
@@ -368,14 +415,22 @@ class _CapacityScan(torch.autograd.Function):
             zz_flat = zz.reshape(x.shape[0], cw)
         else:
             kk_flat, bb_flat, rr_flat, vv_flat, zz_flat = kk, bb, rr, vv, zz
-        # Canonical buckets (or dense execution) on CUDA FP32: grouped GEMMs.
+        # Canonical buckets on CPU or CUDA: grouped GEMMs (dense CPU already uses
+        # single-call BLAS in _forward/_backward without permutation).
         from .capacity_triton import grouped_supported
-        ctx.grouped = bool((bucketed or not sparse) and grouped_supported(xx, sparse, online))
+        cpu_grouped = (
+            xx.device.type == "cpu"
+            and bool(bucketed and sparse)
+            and indices.ndim == 3
+            and indices.shape[2] > 0
+            and kk_flat.shape[0] % (indices.shape[2] * unit_width) == 0
+        )
+        ctx.grouped = bool(cpu_grouped or ((bucketed or not sparse) and grouped_supported(xx, sparse, online)))
         if ctx.grouped:
             # Grouped path reads bucket IDs directly from unit indices: never
             # allocate a B*T*(A*W) int64 channel-index tensor.
             chan_indices = indices
-            if ctx.operand_mode:
+            if ctx.operand_mode and x.is_cuda:
                 # Autocast operands stay 16-bit: the input as given, the row
                 # tables cast once per call and reused by backward.
                 xx = x.contiguous()
@@ -426,8 +481,9 @@ class _CapacityScan(torch.autograd.Function):
         else:
             gfinal_flat = gfinal.reshape(x.shape[0], key.shape[0]) if not ctx.online else gfinal
         if ctx.grouped and not ctx.online:
+            gout_in = gout.contiguous() if x.is_cuda else gout.to(states.dtype).contiguous()
             grads = _grouped_backward(x, key, logit, value, gain, unit_indices, acts, old, states,
-                                      gout.contiguous(), gfinal_flat.to(states.dtype).contiguous(),
+                                      gout_in, gfinal_flat.to(states.dtype).contiguous(),
                                       ctx.sparse, ctx.operand_mode, ctx.unit_width)
             dtypes = ctx.original_dtypes
             return (grads[0].to(dtypes[0]),
@@ -447,20 +503,28 @@ class _CapacityScan(torch.autograd.Function):
                 erc_flat = erc.reshape(x.shape[0], key.shape[0])
             else:
                 ekc_flat, ebc_flat, erc_flat = ekc, ebc, erc
-            grads = list(_grouped_online_backward(x, key, logit, value, gain, unit_indices, acts, old,
-                                                  states, gout.contiguous(), ekc_flat, ebc_flat,
-                                                  erc_flat, ctx.sparse, ctx.operand_mode,
-                                                  ctx.unit_width))
-            grads.append(states.new_empty(0))
-            grads[1:5] = [g.reshape(shape) for g, shape in zip(grads[1:5], shapes)]
+            gout_in = gout.contiguous() if x.is_cuda else gout.to(states.dtype).contiguous()
             row_totals = bool(ctx.sparse and ctx.defer_rows)
             # Canonical routes select whole buckets: one base unit per token
             # identifies every selected unit, so uniqueness is over B*T bases.
             rows = unit_indices[..., 0].reshape(-1) if ctx.sparse else unit_indices
             bucket_width = unit_indices.shape[-1] if ctx.sparse else 0
-            if ctx.sparse and not ctx.defer_rows:
-                rows = _bucket_rows(torch.unique(rows, sorted=True), bucket_width)
-                grads[1:5] = [g.index_select(0, rows) for g in grads[1:5]]
+            cpu_compact = bool(x.device.type == "cpu" and ctx.sparse and not ctx.defer_rows)
+            unique_bases = torch.unique(rows, sorted=True) if cpu_compact else None
+            grads = list(_grouped_online_backward(x, key, logit, value, gain, unit_indices, acts, old,
+                                                  states, gout_in, ekc_flat, ebc_flat,
+                                                  erc_flat, ctx.sparse, ctx.operand_mode,
+                                                  ctx.unit_width, unique_bases, cpu_compact))
+            grads.append(states.new_empty(0))
+            if cpu_compact:
+                assert unique_bases is not None
+                rows = _bucket_rows(unique_bases, bucket_width)
+                grads[1:5] = [g.reshape(rows.numel(), *shape[1:]) for g, shape in zip(grads[1:5], shapes)]
+            else:
+                grads[1:5] = [g.reshape(shape) for g, shape in zip(grads[1:5], shapes)]
+                if ctx.sparse and not ctx.defer_rows:
+                    rows = _bucket_rows(torch.unique(rows, sorted=True), bucket_width)
+                    grads[1:5] = [g.index_select(0, rows) for g in grads[1:5]]
         else:
             bucket_width = 0
             row_totals = (ctx.sparse and (ctx.defer_rows or not ctx.online)
@@ -661,9 +725,14 @@ def _grouped_gated_forward(x: Tensor, key: Tensor, gate: Tensor, bias: Tensor, l
                            value: Tensor, gain: Tensor, features: Tensor, indices: Tensor,
                            sparse: bool, operand_mode: int, unit_width: int = 1,
                            act_mode: int = 1) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    _CALLS["cuda"] += 1
-    from .capacity_triton import grouped_gated_forward
-    with torch.autocast(device_type="cuda", enabled=False):
+    _CALLS[x.device.type] += 1
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        if x.device.type == "cpu":
+            return tuple(_load_cpu().grouped_gated_forward(
+                x, key, gate, bias, logit, value, gain, features, indices, sparse, operand_mode,
+                unit_width, act_mode
+            ))
+        from .capacity_triton import grouped_gated_forward
         return tuple(grouped_gated_forward(
             x, key, gate, bias, logit, value, gain, features, indices, sparse, operand_mode,
             unit_width=unit_width, act_mode=act_mode
@@ -684,8 +753,13 @@ def _grouped_gated_backward(x: Tensor, key: Tensor, gate: Tensor, logit: Tensor,
                             old: Tensor, states: Tensor, gout: Tensor, gfinal: Tensor,
                             sparse: bool, operand_mode: int, unit_width: int = 1,
                             act_mode: int = 1) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    from .capacity_triton import grouped_gated_backward
-    with torch.autocast(device_type="cuda", enabled=False):
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        if x.device.type == "cpu":
+            return tuple(_load_cpu().grouped_gated_backward(
+                x, key, gate, logit, value, gain, indices, us, gs, acts, old, states, gout, gfinal,
+                sparse, operand_mode, unit_width, act_mode
+            ))
+        from .capacity_triton import grouped_gated_backward
         return tuple(grouped_gated_backward(
             x, key, gate, logit, value, gain, indices, us, gs, acts, old, states, gout, gfinal,
             sparse, operand_mode, unit_width=unit_width, act_mode=act_mode
@@ -706,9 +780,17 @@ def _grouped_gated_online_backward(x: Tensor, key: Tensor, gate: Tensor, logit: 
                                    gain: Tensor, indices: Tensor, us: Tensor, gs: Tensor, acts: Tensor,
                                    old: Tensor, states: Tensor, gout: Tensor, ek: Tensor, eg: Tensor,
                                    eb: Tensor, er: Tensor, sparse: bool, operand_mode: int,
-                                   unit_width: int = 1, act_mode: int = 1) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    from .capacity_triton import grouped_gated_online_backward
-    with torch.autocast(device_type="cuda", enabled=False):
+                                   unit_width: int = 1, act_mode: int = 1,
+                                   unique_bases: Tensor | None = None,
+                                   compact: bool = False) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        if x.device.type == "cpu":
+            bases = indices.new_empty((0,)) if unique_bases is None else unique_bases
+            return tuple(_load_cpu().grouped_gated_online_backward(
+                x, key, gate, logit, value, gain, indices, us, gs, acts, old, states, gout,
+                ek, eg, eb, er, sparse, operand_mode, unit_width, act_mode, bases, compact
+            ))
+        from .capacity_triton import grouped_gated_online_backward
         return tuple(grouped_gated_online_backward(
             x, key, gate, logit, value, gain, indices, us, gs, acts, old, states, gout,
             ek, eg, eb, er, sparse, operand_mode, unit_width=unit_width, act_mode=act_mode
@@ -718,8 +800,8 @@ def _grouped_gated_online_backward(x: Tensor, key: Tensor, gate: Tensor, logit: 
 @_grouped_gated_online_backward.register_fake
 def _grouped_gated_online_backward_fake(x, key, gate, logit, value, gain, indices, us, gs, acts,
                                         old, states, gout, ek, eg, eb, er, sparse, operand_mode,
-                                        unit_width=1, act_mode=1):
-    c = key.shape[0]
+                                        unit_width=1, act_mode=1, unique_bases=None, compact=False):
+    c = (unique_bases.shape[0] * acts.shape[2]) if (compact and unique_bases is not None) else key.shape[0]
     return (states.new_empty(x.shape), states.new_empty((c, key.shape[1])),
             states.new_empty((c, gate.shape[1])), states.new_empty((c,)), states.new_empty((c,)),
             states.new_empty((c, value.shape[1])), states.new_empty(()))
@@ -759,10 +841,17 @@ class _GatedCapacityScan(torch.autograd.Function):
         else:
             kk_flat, gt_flat, bb_flat, rr_flat, vv_flat, zz_flat = kk, gt, bb, rr, vv, zz
         from .capacity_triton import grouped_supported
-        ctx.grouped = bool((bucketed or not sparse) and grouped_supported(xx, sparse, online))
+        cpu_grouped = (
+            xx.device.type == "cpu"
+            and bool(bucketed and sparse)
+            and indices.ndim == 3
+            and indices.shape[2] > 0
+            and kk_flat.shape[0] % (indices.shape[2] * unit_width) == 0
+        )
+        ctx.grouped = bool(cpu_grouped or ((bucketed or not sparse) and grouped_supported(xx, sparse, online)))
         if ctx.grouped:
             chan_indices = indices
-            if ctx.operand_mode:
+            if ctx.operand_mode and x.is_cuda:
                 xx = x.contiguous()
                 kk_flat = kk_flat.to(x.dtype).contiguous()
                 gt_flat = gt_flat.to(x.dtype).contiguous()
@@ -814,9 +903,10 @@ class _GatedCapacityScan(torch.autograd.Function):
         else:
             gfinal_flat = gfinal.reshape(x.shape[0], key.shape[0]) if not ctx.online else gfinal
         if ctx.grouped and not ctx.online:
+            gout_in = gout.contiguous() if x.is_cuda else gout.to(states.dtype).contiguous()
             grads = _grouped_gated_backward(
                 x, key, gate, logit, value, gain, unit_indices, us, gs, acts, old, states,
-                gout.contiguous(), gfinal_flat.to(states.dtype).contiguous(),
+                gout_in, gfinal_flat.to(states.dtype).contiguous(),
                 ctx.sparse, ctx.operand_mode, ctx.unit_width, ctx.act_mode
             )
             dtypes = ctx.original_dtypes
@@ -838,19 +928,28 @@ class _GatedCapacityScan(torch.autograd.Function):
                 erc_flat = erc.reshape(x.shape[0], key.shape[0])
             else:
                 ekc_flat, egc_flat, ebc_flat, erc_flat = ekc, egc, ebc, erc
-            grads = list(_grouped_gated_online_backward(
-                x, key, gate, logit, value, gain, unit_indices, us, gs, acts, old, states,
-                gout.contiguous(), ekc_flat, egc_flat, ebc_flat, erc_flat,
-                ctx.sparse, ctx.operand_mode, ctx.unit_width, ctx.act_mode
-            ))
-            grads.append(states.new_empty(0))
-            grads[1:6] = [g.reshape(shape) for g, shape in zip(grads[1:6], shapes)]
+            gout_in = gout.contiguous() if x.is_cuda else gout.to(states.dtype).contiguous()
             row_totals = bool(ctx.sparse and ctx.defer_rows)
             rows = unit_indices[..., 0].reshape(-1) if ctx.sparse else unit_indices
             bucket_width = unit_indices.shape[-1] if ctx.sparse else 0
-            if ctx.sparse and not ctx.defer_rows:
-                rows = _bucket_rows(torch.unique(rows, sorted=True), bucket_width)
-                grads[1:6] = [g.index_select(0, rows) for g in grads[1:6]]
+            cpu_compact = bool(x.device.type == "cpu" and ctx.sparse and not ctx.defer_rows)
+            unique_bases = torch.unique(rows, sorted=True) if cpu_compact else None
+            grads = list(_grouped_gated_online_backward(
+                x, key, gate, logit, value, gain, unit_indices, us, gs, acts, old, states,
+                gout_in, ekc_flat, egc_flat, ebc_flat, erc_flat,
+                ctx.sparse, ctx.operand_mode, ctx.unit_width, ctx.act_mode,
+                unique_bases, cpu_compact
+            ))
+            grads.append(states.new_empty(0))
+            if cpu_compact:
+                assert unique_bases is not None
+                rows = _bucket_rows(unique_bases, bucket_width)
+                grads[1:6] = [g.reshape(rows.numel(), *shape[1:]) for g, shape in zip(grads[1:6], shapes)]
+            else:
+                grads[1:6] = [g.reshape(shape) for g, shape in zip(grads[1:6], shapes)]
+                if ctx.sparse and not ctx.defer_rows:
+                    rows = _bucket_rows(torch.unique(rows, sorted=True), bucket_width)
+                    grads[1:6] = [g.index_select(0, rows) for g in grads[1:6]]
         else:
             bucket_width = 0
             row_totals = (ctx.sparse and (ctx.defer_rows or not ctx.online)

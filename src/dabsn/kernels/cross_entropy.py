@@ -45,8 +45,7 @@ if _HAS_TRITON:
         lse = top + tl.log(total)
         tgt = tl.load(TGT + row)
         valid = tgt != ignore
-        safe_tgt = tl.where(valid, tgt, 0)
-        picked = tl.load(base + safe_tgt).to(tl.float32)
+        picked = tl.load(base + tgt, valid & (tgt >= 0) & (tgt < V), 0).to(tl.float32)
         tl.store(LSE + row, lse)
         tl.store(LOSS + row, tl.where(valid, lse - picked, 0.0))
 
@@ -57,11 +56,11 @@ if _HAS_TRITON:
         cm = cols < V
         tgt = tl.load(TGT + row)
         valid = tgt != ignore
-        scale = tl.load(SCALE) * valid.to(tl.float32)
+        scale = tl.load(SCALE)
         lse = tl.load(LSE + row)
         x = tl.load(X + row * stride + cols, cm, 0.0).to(tl.float32)
         g = (tl.exp(x - lse) - (cols == tgt).to(tl.float32)) * scale
-        tl.store(G + row * gstride + cols, g.to(G.dtype.element_ty), cm)
+        tl.store(G + row * gstride + cols, tl.where(valid, g, 0.0), cm)
 
 
 def fused_ce_supported(logits: Tensor) -> bool:
@@ -69,8 +68,37 @@ def fused_ce_supported(logits: Tensor) -> bool:
 
     return (_HAS_TRITON and logits.is_cuda and logits.dim() == 2
             and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
-            and logits.stride(1) == 1
+            and logits.stride(1) == 1 and logits.shape[0] > 0 and logits.shape[1] > 0
             and os.environ.get("DABSN_FUSED_CE", "1") == "1")
+
+
+def check_targets(targets: Tensor, vocab: int, ignore_index: int) -> None:
+    torch._assert_async(
+        ((targets == ignore_index) | ((targets >= 0) & (targets < vocab))).all(),
+        "cross entropy target is out of bounds",
+    )
+
+
+def ce_rows(logits: Tensor, targets: Tensor, ignore_index: int) -> tuple[Tensor, Tensor]:
+    rows, vocab = logits.shape
+    lse = logits.new_empty((rows,), dtype=torch.float32)
+    loss = torch.empty_like(lse)
+    with torch.cuda.device(logits.device):
+        _ce_fwd[(rows,)](logits, targets, lse, loss, vocab, logits.stride(0), ignore_index,
+                         BLOCK=_BLOCK, num_warps=8)
+    return loss, lse
+
+
+def ce_grad(logits: Tensor, targets: Tensor, lse: Tensor, scale: Tensor,
+            ignore_index: int, dtype: torch.dtype) -> Tensor:
+    rows, vocab = logits.shape
+    grad = logits.new_empty(logits.shape, dtype=dtype)
+    with torch.cuda.device(logits.device):
+        _ce_bwd[(rows, triton.cdiv(vocab, _BLOCK))](
+            logits, targets, lse, scale, grad, vocab, logits.stride(0), grad.stride(0),
+            ignore_index, BLOCK=_BLOCK, num_warps=8,
+        )
+    return grad
 
 
 class FusedLogitsCrossEntropy(torch.autograd.Function):
@@ -78,13 +106,9 @@ class FusedLogitsCrossEntropy(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, logits: Tensor, targets: Tensor, ignore_index: int):
-        n, v = logits.shape
         targets = targets.contiguous()
-        lse = torch.empty((n,), device=logits.device, dtype=torch.float32)
-        loss = torch.empty((n,), device=logits.device, dtype=torch.float32)
-        with torch.cuda.device(logits.device):
-            _ce_fwd[(n,)](logits, targets, lse, loss, v, logits.stride(0), int(ignore_index),
-                          BLOCK=_BLOCK, num_warps=8)
+        check_targets(targets, logits.shape[1], ignore_index)
+        loss, lse = ce_rows(logits, targets, ignore_index)
         count = (targets != ignore_index).sum().to(torch.float32).clamp_min(1.0)
         ctx.save_for_backward(logits, targets, lse, count)
         ctx.ignore_index = int(ignore_index)
@@ -93,13 +117,8 @@ class FusedLogitsCrossEntropy(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         logits, targets, lse, count = ctx.saved_tensors
-        n, v = logits.shape
         scale = (grad_output.to(torch.float32) / count).reshape(1)
-        grad = torch.empty_like(logits)
-        with torch.cuda.device(logits.device):
-            _ce_bwd[(n, triton.cdiv(v, _BLOCK))](logits, targets, lse, scale, grad, v,
-                                                  logits.stride(0), grad.stride(0),
-                                                  ctx.ignore_index, BLOCK=_BLOCK, num_warps=8)
+        grad = ce_grad(logits, targets, lse, scale, ctx.ignore_index, logits.dtype)
         return grad, None, None
 
 

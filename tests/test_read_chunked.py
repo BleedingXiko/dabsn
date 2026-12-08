@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from dabsn.kernels.compact_admitted import dense_bmm_three_way_read_exact
-from dabsn.kernels.read_chunked import _ChunkedRead, _INVALID
+from dabsn.kernels.read_chunked import _chunked_read_op, _INVALID
 
 
 def _case(seed=0, B=2, T=11, N=9, H=6):
@@ -48,7 +48,7 @@ def _fp64(q, k, v, vn, cq, ck, kb, idx, valid, scal, mode):
     s = scale * torch.einsum("bth,bnh->btn", q, k) + kb.unsqueeze(1)
     p = s + cg * torch.einsum("btc,bnc->btn", cq, ck)
     if mode == "seq":
-        t = torch.arange(T).view(1, T, 1)
+        t = torch.arange(T, device=q.device).view(1, T, 1)
         allow = valid.unsqueeze(1) & (idx.unsqueeze(1) <= t)
         induct = valid.unsqueeze(1) & (idx.unsqueeze(1) < t)
     else:
@@ -64,7 +64,7 @@ def _fp64(q, k, v, vn, cq, ck, kb, idx, valid, scal, mode):
 
 def _chunked(q, k, v, vn, cq, ck, kb, idx, valid, scal, mode):
     pos = torch.where(valid, idx, torch.full_like(idx, _INVALID))
-    return _ChunkedRead.apply(q, k, v, vn, cq, ck, kb, pos, scal, mode == "seq")
+    return _chunked_read_op(q, k, v, vn, cq, ck, kb, pos, scal, mode == "seq")[0]
 
 
 @pytest.mark.parametrize("mode", ["seq", "field"])
@@ -98,7 +98,7 @@ def test_chunked_read_gradcheck(mode, monkeypatch):
     pos = torch.where(valid, idx, torch.full_like(idx, _INVALID))
 
     def fn(q, k, v, vn, cq, ck, kb, scal):
-        return _ChunkedRead.apply(q, k, v, vn, cq, ck, kb, pos, scal, mode == "seq")
+        return _chunked_read_op(q, k, v, vn, cq, ck, kb, pos, scal, mode == "seq")[0]
 
     inputs = tuple(t.clone().requires_grad_() for t in (q, k, v, vn, cq, ck, kb, scal))
     assert torch.autograd.gradcheck(fn, inputs, eps=1e-6, atol=1e-9, rtol=1e-7)
@@ -109,6 +109,31 @@ def test_chunked_read_negative_control():
     seq = _chunked(q, k, v, vn, cq, ck, kb, idx, valid, scal, "seq")
     wrong = _fp64(q, k, v, vn, cq, ck, kb, idx, valid, scal, "field")
     assert not torch.allclose(seq, wrong, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")),
+])
+def test_public_chunked_read_preserves_double_precision_under_compile(device):
+    from dabsn.kernels.read_chunked import admitted_three_way_read_chunked
+
+    q, k, v, vn, cq, ck, kb, idx, valid, scal = (t.to(device) for t in _case())
+    inputs = tuple(t.requires_grad_() for t in (q, k, v, vn, cq, ck, kb, scal))
+
+    def run(q, k, v, vn, cq, ck, kb, scal):
+        return admitted_three_way_read_chunked(
+            q, k, v, vn, cq, ck, kb, torch.zeros_like(kb), scal[0], idx, valid, mode="seq",
+            short_gain=scal[1], pad_gain=scal[2], induct_gain=scal[3], cocktail_gain=scal[4],
+        )
+
+    expected = _fp64(q, k, v, vn, cq, ck, kb, idx, valid, scal, "seq")
+    actual = torch.compile(run, backend="aot_eager", fullgraph=True)(*inputs)
+    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-10)
+    expected_grads = torch.autograd.grad(expected.square().sum(), inputs)
+    actual_grads = torch.autograd.grad(actual.square().sum(), inputs)
+    for got, want in zip(actual_grads, expected_grads):
+        torch.testing.assert_close(got, want, atol=1e-10, rtol=1e-9)
 
 
 def _bank_case(seed=7, B=2, T=13, carried=17, H=5):
@@ -169,7 +194,7 @@ def test_chunked_bank_read_matches_fp64_reference(partial, monkeypatch):
 
 
 def test_chunked_bank_read_gradcheck(monkeypatch):
-    from dabsn.kernels.read_chunked import _ChunkedBankRead
+    from dabsn.kernels.read_chunked import _chunked_bank_op
 
     monkeypatch.setenv("DABSN_READ_CHUNK_SCORES", "1")
     monkeypatch.setenv("DABSN_READ_CHUNK_MIN_ROWS", "4")
@@ -177,7 +202,36 @@ def test_chunked_bank_read_gradcheck(monkeypatch):
     pos = torch.where(valid, pos, torch.full_like(pos, _INVALID))
 
     def fn(x, w, cq, ckb, kba, scal):
-        return _ChunkedBankRead.apply(x, w, cq, ckb, kba, order, pos, scal, None, False)
+        return _chunked_bank_op(x, w, cq, ckb, kba, order, pos, scal, 0, False, False)[0]
 
     inputs = tuple(t.clone().requires_grad_() for t in (x, w, cq, ckb, kba, scal))
     assert torch.autograd.gradcheck(fn, inputs, eps=1e-6, atol=1e-9, rtol=1e-7)
+
+
+@pytest.mark.parametrize("kind", ["tokens", "bank"])
+def test_raw_chunked_reads_compile_forward_and_backward(kind):
+    from dabsn.kernels.read_chunked import (
+        admitted_three_way_read_chunked_bank,
+        admitted_three_way_read_chunked_tokens,
+    )
+
+    x, w, cq, _, kba, order, pos, valid, scal = _bank_case(T=9, carried=0)
+    inputs = [t.float().requires_grad_() for t in (x, w, cq, kba, scal)]
+
+    def read(x, w, cocktail, bias, gains):
+        kw = dict(short_gain=gains[1], pad_gain=gains[2], induct_gain=gains[3],
+                  cocktail_gain=gains[4])
+        if kind == "tokens":
+            return admitted_three_way_read_chunked_tokens(
+                x, w, cocktail, bias, gains[0], order, valid, mode="seq", **kw,
+            )
+        return admitted_three_way_read_chunked_bank(
+            x, w, cocktail, cocktail, bias, gains[0], order, pos, valid, **kw,
+        )
+
+    expected = read(*inputs)
+    actual = torch.compile(read, backend="aot_eager", fullgraph=True)(*inputs)
+    torch.testing.assert_close(actual, expected)
+    for got, want in zip(torch.autograd.grad(actual.square().sum(), inputs),
+                         torch.autograd.grad(expected.square().sum(), inputs)):
+        torch.testing.assert_close(got, want)

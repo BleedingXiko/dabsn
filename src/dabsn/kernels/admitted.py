@@ -309,18 +309,24 @@ def _admitted_three_way_read_backward(
     induct_gain_compute = induct_gain.to(compute_dtype)
     cocktail_gain_compute = cocktail_gain.to(compute_dtype)
 
-    short_read = torch.bmm(short_weights, bank_writes_compute)
-    permanent_read = torch.bmm(permanent_weights, bank_writes_compute)
-    induct_read = torch.bmm(induct_weights, next_writes_compute)
-    grad_short = (
-        torch.bmm(grad_output_compute, bank_writes_compute.transpose(1, 2)) * short_gain_compute
-    )
-    grad_permanent = (
-        torch.bmm(grad_output_compute, bank_writes_compute.transpose(1, 2)) * pad_gain_compute
-    )
-    grad_induct = (
-        torch.bmm(grad_output_compute, next_writes_compute.transpose(1, 2)) * induct_gain_compute
-    )
+    cpu = query.device.type == "cpu"
+    grad_shared = torch.bmm(grad_output_compute, bank_writes_compute.transpose(1, 2))
+    grad_successor = torch.bmm(grad_output_compute, next_writes_compute.transpose(1, 2))
+    if cpu:
+        grad_short_gain = (grad_shared * short_weights).sum().reshape_as(short_gain)
+        grad_pad_gain = (grad_shared * permanent_weights).sum().reshape_as(pad_gain)
+        grad_induct_gain = (grad_successor * induct_weights).sum().reshape_as(induct_gain)
+    else:
+        short_read = torch.bmm(short_weights, bank_writes_compute)
+        permanent_read = torch.bmm(permanent_weights, bank_writes_compute)
+        induct_read = torch.bmm(induct_weights, next_writes_compute)
+        grad_short_gain = (grad_output_compute * short_read).sum().reshape_as(short_gain)
+        grad_pad_gain = (grad_output_compute * permanent_read).sum().reshape_as(pad_gain)
+        grad_induct_gain = (grad_output_compute * induct_read).sum().reshape_as(induct_gain)
+
+    grad_short = grad_shared * short_gain_compute
+    grad_permanent = grad_shared * pad_gain_compute
+    grad_induct = grad_successor * induct_gain_compute
     if grad_short_weights is not None:
         grad_short = grad_short + grad_short_weights
     if grad_permanent_weights is not None:
@@ -336,28 +342,34 @@ def _admitted_three_way_read_backward(
     grad_content = grad_short_scores + grad_permanent_scores + grad_induct_scores
     grad_cocktail_scores = grad_permanent_scores
 
-    grad_query = torch.bmm(grad_content, bank_keys_compute) * scale_compute
+    unscaled_grad_query = torch.bmm(grad_content, bank_keys_compute)
+    grad_query = unscaled_grad_query * scale_compute
     grad_bank_keys = torch.bmm(grad_content.transpose(1, 2), query_compute) * scale_compute
-    raw_compatibility = torch.bmm(query_compute, bank_keys_compute.transpose(1, 2))
-    grad_scale = (grad_content * raw_compatibility).sum().reshape_as(scale)
-    grad_cocktail = torch.bmm(grad_cocktail_scores, bank_cocktail_compute) * cocktail_gain_compute
+
+    unscaled_grad_cocktail = torch.bmm(grad_cocktail_scores, bank_cocktail_compute)
+    grad_cocktail = unscaled_grad_cocktail * cocktail_gain_compute
     grad_bank_cocktail = (
         torch.bmm(grad_cocktail_scores.transpose(1, 2), cocktail_compute) * cocktail_gain_compute
     )
-    raw_cocktail = torch.bmm(cocktail_compute, bank_cocktail_compute.transpose(1, 2))
-    grad_cocktail_gain = (grad_cocktail_scores * raw_cocktail).sum().reshape_as(cocktail_gain)
-    grad_bank_writes = (
-        torch.bmm(short_weights.transpose(1, 2), grad_output_compute) * short_gain_compute
-        + torch.bmm(permanent_weights.transpose(1, 2), grad_output_compute) * pad_gain_compute
-    )
+    if cpu:
+        grad_scale = (unscaled_grad_query * query_compute).sum().reshape_as(scale)
+        grad_cocktail_gain = (unscaled_grad_cocktail * cocktail_compute).sum().reshape_as(cocktail_gain)
+        combined_write_weights = short_weights * short_gain_compute + permanent_weights * pad_gain_compute
+        grad_bank_writes = torch.bmm(combined_write_weights.transpose(1, 2), grad_output_compute)
+    else:
+        raw_compatibility = torch.bmm(query_compute, bank_keys_compute.transpose(1, 2))
+        grad_scale = (grad_content * raw_compatibility).sum().reshape_as(scale)
+        raw_cocktail = torch.bmm(cocktail_compute, bank_cocktail_compute.transpose(1, 2))
+        grad_cocktail_gain = (grad_cocktail_scores * raw_cocktail).sum().reshape_as(cocktail_gain)
+        grad_bank_writes = (
+            torch.bmm(short_weights.transpose(1, 2), grad_output_compute) * short_gain_compute
+            + torch.bmm(permanent_weights.transpose(1, 2), grad_output_compute) * pad_gain_compute
+        )
     grad_next_writes = (
         torch.bmm(induct_weights.transpose(1, 2), grad_output_compute) * induct_gain_compute
     )
     grad_bias = grad_content.sum(dim=1)
-    grad_admission = grad_content.sum(dim=1)
-    grad_short_gain = (grad_output_compute * short_read).sum().reshape_as(short_gain)
-    grad_pad_gain = (grad_output_compute * permanent_read).sum().reshape_as(pad_gain)
-    grad_induct_gain = (grad_output_compute * induct_read).sum().reshape_as(induct_gain)
+    grad_admission = grad_bias.clone()
     return (
         grad_query.to(query.dtype),
         grad_bank_keys.to(bank_keys.dtype),
@@ -440,6 +452,13 @@ def admitted_three_way_read(
     )[0]
 
 
+def _materialize_read_mask(mask: Tensor, bank_keys: Tensor) -> Tensor:
+    if mask.dtype == torch.bool:
+        return mask
+    bank_slots = torch.arange(bank_keys.shape[1], device=mask.device)
+    return bank_slots < mask.unsqueeze(-1)
+
+
 def _native_backward_reference(
     grad_output: Tensor,
     query: Tensor,
@@ -460,6 +479,8 @@ def _native_backward_reference(
     induct_gain: Tensor,
     cocktail_gain: Tensor,
 ) -> tuple[Tensor, ...]:
+    allow = _materialize_read_mask(allow, bank_keys)
+    induct_allow = _materialize_read_mask(induct_allow, bank_keys)
     outputs = _admitted_three_way_read_op(
         query,
         bank_keys,
@@ -675,8 +696,8 @@ def _admitted_three_way_read_native_op(
         bank_key_bias,
         bank_admission,
         scale,
-        allow,
-        induct_allow,
+        _materialize_read_mask(allow, bank_keys),
+        _materialize_read_mask(induct_allow, bank_keys),
         eligible,
         induct_eligible,
         short_gain,

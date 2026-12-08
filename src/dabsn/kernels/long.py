@@ -38,15 +38,20 @@ def _linrec_reference(a: Tensor, g: Tensor, y_init: Tensor) -> Tensor:
 # ---------------------------------------------------------------------------
 def _linrec_forward(a: Tensor, g: Tensor, y_init: Tensor) -> Tensor:
     """Run the forward scan without building an autograd graph."""
-    if (not a.is_cuda) and a.dtype in (torch.float32, torch.float16, torch.bfloat16):
-        try:
-            from .cpu import _load_ext
+    if a.device.type == "cpu" and a.is_floating_point():
+        from .cpu import _load_ext
 
-            ext = _load_ext()
-            if ext is not None and hasattr(ext, "linrec_forward_cpu"):
-                return ext.linrec_forward_cpu(a, g, y_init)
-        except Exception:
-            pass
+        ext = _load_ext()
+        if ext is not None:
+            product_dtype = torch.promote_types(a.dtype, y_init.dtype)
+            dtype = torch.promote_types(product_dtype, g.dtype)
+            if product_dtype == dtype or a.shape[1] == 0:
+                return ext.linrec_forward_cpu(a.to(dtype), g.to(dtype), y_init.to(dtype))
+            # The first multiply may round in the initial state's dtype before
+            # adding a wider drive. The remaining carry already has that dtype.
+            first = a[:, 0] * y_init + g[:, 0]
+            tail = ext.linrec_forward_cpu(a[:, 1:].to(dtype), g[:, 1:].to(dtype), first)
+            return torch.cat((first.unsqueeze(1), tail), dim=1)
     b, t, h = a.shape
     y = y_init
     outs: List[Tensor] = []
@@ -68,16 +73,26 @@ def _linrec_backward(
         dy_init  = a_0 * c_0
     Recomputes the y_{t-1} stack forward (O(T*h) transient, freed at return).
     """
-    if (not a.is_cuda) and a.dtype in (torch.float32, torch.float16, torch.bfloat16):
-        try:
-            from .cpu import _load_ext
+    if a.device.type == "cpu" and a.is_floating_point():
+        from .cpu import _load_ext
 
-            ext = _load_ext()
-            if ext is not None and hasattr(ext, "linrec_backward_cpu"):
-                da, dg, dy_init = ext.linrec_backward_cpu(a, g, y_init, gy)
-                return da, dg, dy_init
-        except Exception:
-            pass
+        ext = _load_ext()
+        if ext is not None:
+            product_dtype = torch.promote_types(a.dtype, y_init.dtype)
+            dtype = torch.promote_types(product_dtype, g.dtype)
+            if product_dtype == dtype or a.shape[1] == 0:
+                da, dg, dy_init = ext.linrec_backward_cpu(a.to(dtype), g.to(dtype), y_init.to(dtype), gy.to(dtype))
+            else:
+                first = a[:, 0] * y_init + g[:, 0]
+                da_tail, dg_tail, dfirst = ext.linrec_backward_cpu(
+                    a[:, 1:].to(dtype), g[:, 1:].to(dtype), first, gy[:, 1:].to(dtype),
+                )
+                dfirst = dfirst + gy[:, 0]
+                dproduct = dfirst.to(product_dtype)
+                da = torch.cat(((dproduct * y_init).to(dtype).unsqueeze(1), da_tail), dim=1)
+                dg = torch.cat((dfirst.unsqueeze(1), dg_tail), dim=1)
+                dy_init = dproduct * a[:, 0]
+            return da.to(a.dtype), dg.to(g.dtype), dy_init.to(y_init.dtype)
     b, t, h = a.shape
     y_prev: List[Tensor] = []  # y_{t-1} for each t (y_{-1}=y_init)
     y = y_init
@@ -403,6 +418,9 @@ def _linear_recurrence_op(a: Tensor, g: Tensor, y_init: Tensor) -> Tensor:
 def _linear_recurrence_fake(a: Tensor, g: Tensor, y_init: Tensor) -> Tensor:
     if a.dim() != 3 or g.shape != a.shape or y_init.shape != (a.shape[0], a.shape[2]):
         raise ValueError("expected a/g [B,T,H] and y_init [B,H]")
+    if a.device.type == "cpu":
+        dtype = torch.promote_types(torch.promote_types(a.dtype, y_init.dtype), g.dtype)
+        return torch.empty_like(g, dtype=dtype)
     return torch.empty_like(g)
 
 
@@ -492,12 +510,62 @@ def fused_long_scan(
     )
 
 
+class _CPULongFusedFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, write, plasticity, l0, e0, r0, lr, le, ld, ls):
+        from .cpu import _load_ext
+
+        ext = _load_ext(required=True)
+        scalars = (
+            float(torch.sigmoid(lr)),
+            float(torch.sigmoid(le)),
+            float(torch.sigmoid(ld)),
+            float(torch.sigmoid(ls)),
+        )
+        wf = write.float().contiguous()
+        pf = plasticity.expand_as(write).float().contiguous()
+        l0f, e0f, r0f = l0.float().contiguous(), e0.float().contiguous(), r0.float().contiguous()
+        out, lf, ef, rf, ckpt = ext.dabsn_long_scan_train_cpu(wf, pf, l0f, e0f, r0f, *scalars)
+        ctx.save_for_backward(wf, pf, ckpt)
+        ctx.scalars = scalars
+        ctx.dtypes = (write.dtype, plasticity.dtype, l0.dtype, e0.dtype, r0.dtype,
+                      lr.dtype, le.dtype, ld.dtype, ls.dtype)
+        ctx.shapes = (plasticity.shape, lr.shape, le.shape, ld.shape, ls.shape)
+        ctx.set_materialize_grads(False)
+        return out.to(write.dtype), lf.to(l0.dtype), ef.to(e0.dtype), rf.to(r0.dtype)
+
+    @staticmethod
+    def backward(ctx, gout, glf, gef, grf):
+        from .cpu import _load_ext
+
+        wf, pf, ckpt = ctx.saved_tensors
+        B, T, H = wf.shape
+        gout_f = wf.new_zeros((B, T, H)) if gout is None else gout.float().contiguous()
+        glf_f = wf.new_zeros((B, H)) if glf is None else glf.float().contiguous()
+        gef_f = wf.new_zeros((B, H)) if gef is None else gef.float().contiguous()
+        grf_f = wf.new_zeros((B, H)) if grf is None else grf.float().contiguous()
+        ext = _load_ext(required=True)
+        dw, dp, dl0, de0, dr0, dpar = ext.dabsn_long_scan_bwd_cpu(
+            wf, pf, ckpt, gout_f, glf_f, gef_f, grf_f, *ctx.scalars
+        )
+        p_shape, lr_s, le_s, ld_s, ls_s = ctx.shapes
+        dtypes = ctx.dtypes
+        return (
+            dw.to(dtypes[0]),
+            dp.sum_to_size(p_shape).to(dtypes[1]),
+            dl0.to(dtypes[2]),
+            de0.to(dtypes[3]),
+            dr0.to(dtypes[4]),
+            dpar[0:1].reshape(lr_s).to(dtypes[5]),
+            dpar[1:2].reshape(le_s).to(dtypes[6]),
+            dpar[2:3].reshape(ld_s).to(dtypes[7]),
+            dpar[3:4].reshape(ls_s).to(dtypes[8]),
+        )
+
+
 def _native_cpu_long(read, write: Tensor, plasticity: Tensor):
-    """CPU FP32 inference: the four LONG recurrences in one native pass
-    (``dabsn_long_scan_infer_cpu``; same elementwise operations and order).
-    Only with the native CPU kernels enabled; ``DABSN_CPU_LONG_NATIVE=0`` keeps
-    the PyTorch scan. Returns a runner or None."""
-    if (write.is_cuda or torch.is_grad_enabled() or write.dtype != torch.float32
+    """CPU FP32 inference and training: the four LONG recurrences in one native pass."""
+    if (write.device.type != "cpu" or write.dtype != torch.float32
             or plasticity.dtype != torch.float32 or torch.compiler.is_compiling()
             or _os.environ.get("DABSN_CPU_LONG_NATIVE", "1") != "1"
             or not bool(getattr(type(read), "_cpu_native_read_enabled", False))):
@@ -513,17 +581,25 @@ def _native_cpu_long(read, write: Tensor, plasticity: Tensor):
         return None
     params = (read.logit_retain, read.logit_expect_retain, read.logit_retention_decay,
               read.logit_retention_strength)
-    stamp = tuple((p.data_ptr(), p._version) for p in params)
-    cached = read.__dict__.get("_cpu_long_scalar_cache")
-    if cached is None or cached[0] != stamp:
-        cached = (stamp, tuple(float(torch.sigmoid(p)) for p in params))
-        read.__dict__["_cpu_long_scalar_cache"] = cached
-    scalars = cached[1]
-
+    has_train = hasattr(ext, "dabsn_long_scan_train_cpu")
+    if torch.is_grad_enabled() and not has_train:
+        return None
     def run(l0: Tensor, e0: Tensor, r0: Tensor):
+        if torch.is_grad_enabled() and any(
+            t.requires_grad for t in (write, plasticity, l0, e0, r0, *params)
+        ):
+            out, lf, ef, rf = _CPULongFusedFn.apply(
+                write, plasticity, l0, e0, r0, *params
+            )
+            return out, (lf, ef, rf), "cpu_native_cpp"
+        stamp = tuple((p.data_ptr(), p._version) for p in params)
+        cached = read.__dict__.get("_cpu_long_scalar_cache")
+        if cached is None or cached[0] != stamp:
+            cached = (stamp, tuple(float(torch.sigmoid(p.detach())) for p in params))
+            read.__dict__["_cpu_long_scalar_cache"] = cached
         out, lf, ef, rf = ext.dabsn_long_scan_infer_cpu(
-            write, plasticity.expand_as(write), l0, e0, r0, *scalars)
-        return out, (lf, ef, rf)
+            write, plasticity.expand_as(write), l0, e0, r0, *cached[1])
+        return out, (lf, ef, rf), "cpu_native_cpp_infer"
 
     return run
 
@@ -569,8 +645,10 @@ def fused_long_scan_from_state(
             raise ValueError(f"initial long-scan state must have shape {expected_shape}")
     native = _native_cpu_long(read, write, plasticity)
     if native is not None:
-        long_sequence, finals = native(long_initial, expected_initial, retention_initial)
-        read._last_long_backend = "cpu_native_cpp_infer"
+        long_sequence, finals, backend_name = native(
+            long_initial, expected_initial, retention_initial
+        )
+        read._last_long_backend = backend_name
         return (long_sequence, finals) if return_final_state else long_sequence
     retain = torch.sigmoid(read.logit_retain)
 

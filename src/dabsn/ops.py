@@ -8,14 +8,20 @@ from torch import Tensor
 from ._torch_compat import register_custom_op_autocast
 
 
+def expert_counts(indices: Tensor, experts: int) -> Tensor:
+    flat = indices.reshape(-1).to(torch.int64)
+    return flat.new_zeros((experts,), dtype=torch.int64).scatter_add_(
+        0, flat, torch.ones_like(flat)
+    )
+
+
 @torch.library.custom_op("dabsn::stable_expert_permutation", mutates_args=())
 def stable_expert_permutation(
     expert_indices: Tensor, experts: int
 ) -> tuple[Tensor, Tensor, Tensor]:
     flat = expert_indices.reshape(-1)
     order = torch.argsort(flat, stable=True)
-    sorted_experts = flat.index_select(0, order)
-    counts = torch.bincount(sorted_experts, minlength=int(experts))
+    counts = expert_counts(flat, experts)
     offsets = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
     return order, counts, offsets
 

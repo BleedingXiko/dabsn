@@ -95,6 +95,30 @@ def test_native_address_ties_choose_first_bucket(address):
                                torch.tensor([0, 1]).expand(2, 3, 2))
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_native_address_preserves_scalar_order_near_cancellation(dtype):
+    from dabsn.kernels.capacity import capacity_address, enable_capacity
+
+    enable_capacity("cpu", required=True)
+    generator = torch.Generator().manual_seed(9)
+    x = torch.randn(2, 65, 96, generator=generator, dtype=dtype)
+    x[:, :10] = 1
+    projection = torch.randn(2, 4, 96, generator=generator, dtype=dtype)
+    large = 2 ** (25 if dtype == torch.float32 else 54)
+    projection[0].zero_()
+    projection[0, 0, :3] = torch.tensor([large, 1, -large], dtype=dtype)
+    projection[0, 1, :3] = torch.tensor([large, -large, 1], dtype=dtype)
+    projection[0, 2, :3] = torch.finfo(dtype).tiny
+
+    scores = x.new_zeros((2, 65, 2, 4))
+    for d in range(x.shape[-1]):
+        scores += x[..., d, None, None] * projection[..., d]
+    digits = scores.argmax(dim=-1)
+    bases = (digits[..., 0] * 4 + digits[..., 1]) * 3
+    expected = bases.unsqueeze(-1) + torch.arange(3)
+    torch.testing.assert_close(capacity_address(x, projection, 3), expected)
+
+
 @pytest.mark.parametrize("mode", ["dense", "sparse"])
 def test_native_compiled_bptt_preserves_parameter_learning(mode):
     from dabsn.kernels.capacity import enable_capacity

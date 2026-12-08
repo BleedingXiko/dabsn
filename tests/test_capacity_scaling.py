@@ -23,9 +23,10 @@ def dense(tensor):
 
 
 def spy_backward(monkeypatch):
-    """Record the gradient-table row count each native backward requests."""
+    """Record how many gradient slots the arbitrary-route backward requests."""
     calls = []
     real = native._backward
+    scan = native.capacity_scan
 
     def wrapped(*args):
         x, indices, rows = args[0], args[5], args[7]
@@ -34,6 +35,14 @@ def spy_backward(monkeypatch):
         return real(*args)
 
     monkeypatch.setattr(native, "_backward", wrapped)
+
+    def arbitrary_route(*args, **kwargs):
+        # Bucketed CPU execution has its own grouped backward and no slot
+        # table argument. Use the same indices through the arbitrary-route ABI.
+        kwargs["bucketed"] = False
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(native, "capacity_scan", arbitrary_route)
     return calls
 
 

@@ -185,6 +185,39 @@ online credit on the reference, C++ CPU, and Triton CUDA paths. Use
 everything else AdamW. See the [Capacity API and state contract](docs/capacity.md)
 for addressing, custom AMP and clipping loops, and checkpoint contents.
 
+## Engram token lookup
+
+An Engram can replace Capacity in `DABSNSequenceLM`. It reads learned rows
+from hashed token n-grams and gates their contribution with the current DABSN
+hidden state. The lookup tables and gate have their own dimensions. [DeepSeek Engram](https://arxiv.org/abs/2601.07372)
+
+```python
+from dabsn import DABSNSequenceLM, EngramConfig
+
+model = DABSNSequenceLM(
+    vocab=50_257,
+    hidden_dim=512,
+    temporal_credit="online",
+    engram=EngramConfig(
+        ngram_orders=(2, 3),
+        heads_per_order=2,
+        rows_per_head=(4099, 4111, 4127, 4129),
+        embedding_dim=32,
+        gate_dim=128,
+    ),
+)
+```
+
+Each token reads one row from each table. A tokenizer-derived ID mapping can
+be supplied with `model.engram.set_token_map(mapping)`. BPTT and online credit
+train the lookup weights. Online chunks and streaming inference carry only
+the preceding `max(ngram_orders) - 1` token IDs per lane for Engram. The
+table gradients contain only retrieved rows. `build_training_optimizer`
+uses SparseAdam for those rows and AdamW for the rest of the model. DDP
+synchronizes touched rows between replicas. FSDP divides the table by row
+and fetches the requested rows across ranks. SparseAdam keeps moment buffers
+for the full local table shard.
+
 ## Training: BPTT or online credit
 
 `temporal_credit="bptt"` is the default. `temporal_credit="online"` carries
@@ -246,32 +279,8 @@ routes exist for a shape, the faster one is measured on first use and cached
 per GPU; nothing needs to be configured. Kernel coverage, precision, and the
 override variables are in the [runtime contract](ARCHITECTURE.md#runtime-contract).
 
-Component measurements on an **NVIDIA A40**, forward + backward without an
-optimizer update, under BF16 autocast (online core operands remain FP32):
-
-| Component | Shape | Tokens/s | Reference at the same shape |
-| --- | --- | ---: | ---: |
-| Core, BPTT | H=768, B=16, T=2048 | 800,577 | cuDNN LSTM: 560,831 |
-| Core, online credit | H=768, B=16, T=2048 | 576,030 | — |
-| Core, BPTT | H=256, B=64, T=512 | 4,134,689 | cuDNN LSTM: 1,668,203 |
-| Capacity, BPTT | B=8, T=2048, C=32768, A=1024, D=S=2048 | 919,418 | MLP: 2,811,733 |
-| Capacity, online credit | Same | 476,457 | — |
-
-Here `H` is core width, `B` batch, and `T` sequence length. Capacity has
-`C` rows, `A` active rows, input/output width `D`, and state width `S`;
-the reference MLP is 2048 → 1024 → 2048. The LSTM performs roughly twice the
-recurrent work, so its comparison is per layer, not per FLOP.
-
-At B=1, T=16,384, H=128 in BF16 on the same A40, admitted-read forward takes
-about 4 ms against about 1 ms for PyTorch fused causal attention. The read
-performs three reads with two value tensors. On an AMD EPYC 7713 allocation
-with 8 vCPUs, PyTorch 2.8, and FP32, a full sequence-geometry layer reaches
-11,698 tokens/s for inference at H=256, B=1, T=1024, and 9,763 tokens/s for
-forward + backward at H=256, B=8, T=128.
-
-These are component and layer measurements, not full-model training rates.
-The recurrent core advances sequentially; batch supplies device parallelism,
-while admission determines the separate read cost.
+See [throughput benchmarks](docs/THROUGHPUT.md) for full language-model training,
+Core and Read timings, and the Capacity, MoE, MLP, and Engram comparisons.
 
 ## Checkpoints and distributed execution
 
@@ -288,11 +297,12 @@ carried training state are stored separately.
 
 Distributed support includes DDP, FSDP and FSDP2 sharding at the DABSN block, tensor
 parallelism over recurrent state units, and expert parallelism. Pipeline and
-context parallelism do not ship. `setup_distributed` runs one tiny all-reduce
-across the workers before training. If they cannot reach each other, it raises
-`DistributedPreflightError` (within 120 seconds by default) instead of hanging.
-On cloud PCIe GPUs the fix it names is usually `NCCL_P2P_DISABLE=1`; leave
-peer-to-peer on for NVLink nodes.
+context parallelism do not ship. DABSN runs a one-element all-reduce before
+building the topology, including when wrapping an externally initialized
+process group. A stuck collective raises `DistributedPreflightError` after the
+startup deadline (120 seconds by default). On a cloud PCIe host with a broken
+peer-to-peer path, `NCCL_P2P_DISABLE=1` can restore communication. Keep
+peer-to-peer enabled on NVLink nodes.
 
 Use the Python APIs in the [training guide](docs/training.md) for training and
 the [persistence contract](ARCHITECTURE.md#persistence-contract) for checkpoint

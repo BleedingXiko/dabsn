@@ -78,6 +78,38 @@ def test_cuda_bmm_matches_reference_forward_backward_and_step(dtype):
     assert bmm.w1.dtype == torch.float32 and bmm.w2.dtype == torch.float32
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cuda_triton_grouped_compile_preserves_bmm_rounding_and_gradients(dtype, monkeypatch):
+    from dabsn.kernels.grouped_gemm import triton_grouped_mm_supported
+
+    torch.manual_seed(31)
+    experts, hidden, inner = 4, 67, 73
+    group = ReLU2MLPExpertGroup(experts, hidden, inner, backend="bmm").cuda()
+    x = torch.randn(75, hidden, device="cuda", requires_grad=True)
+    offsets = torch.tensor([0, 69, 69, 73, 75], device=x.device)
+    monkeypatch.setenv("DABSN_MOE_TRITON", "1")
+    monkeypatch.setenv("DABSN_AUTOTUNE", "0")
+    if not triton_grouped_mm_supported(x, dtype):
+        pytest.skip("Triton grouped GEMM dtype unsupported")
+
+    def run(forward):
+        with torch.autocast("cuda", dtype=dtype):
+            out = forward(x, offsets)
+        return out, torch.autograd.grad(out.float().sum(), (x, group.w1, group.w2))
+
+    expected, expected_grads = run(torch.compile(group.forward_bmm, backend="aot_eager", fullgraph=True))
+    actual, actual_grads = run(group.forward_bmm)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    monkeypatch.setenv("DABSN_MOE_TRITON", "0")
+    baseline, baseline_grads = run(group.forward_bmm)
+    torch.testing.assert_close(actual, baseline, atol=0.012, rtol=0.02)
+    for eager, compiled, ordinary in zip(actual_grads, expected_grads, baseline_grads):
+        torch.testing.assert_close(eager, compiled, atol=0, rtol=0)
+        torch.testing.assert_close(eager, ordinary, atol=0.045, rtol=0.03)
+    assert torch.count_nonzero(actual_grads[1][1]) == 0
+    assert torch.count_nonzero(actual_grads[2][1]) == 0
+
+
 def test_cuda_auto_and_explicit_grouped_respect_device_capability():
     device = torch.device("cuda")
     group_auto = ReLU2MLPExpertGroup(8, 64, 128, backend="auto").to(device)
@@ -138,3 +170,25 @@ def test_cuda_moe_checkpoint_roundtrip(tmp_path):
     loaded = load_dabsn(path, map_location=device)
     actual = loaded(tokens)
     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_cuda_mlp_fused_norm_forward_and_backward(dtype, monkeypatch):
+    from dabsn.model import MLPRMSNorm
+
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    module = MLPRMSNorm(137).cuda()
+    with torch.no_grad():
+        module.weight.uniform_(0.5, 1.5)
+    x = torch.randn(2, 55, 137, device="cuda", dtype=dtype).requires_grad_()
+    dy = torch.randn(x.shape, device="cuda")
+
+    def run(flag):
+        monkeypatch.setenv("DABSN_MLP_FUSED_NORM", flag)
+        y = module(x)
+        return y.detach(), *torch.autograd.grad(y, (x, module.weight), dy)
+
+    expected = run("0")
+    actual = run("1")
+    tol = {torch.float32: 2e-5, torch.float16: 5e-3, torch.bfloat16: 3e-2}[dtype]
+    for value, reference in zip(actual, expected):
+        torch.testing.assert_close(value, reference, atol=tol, rtol=tol)

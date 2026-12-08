@@ -94,7 +94,7 @@ def persistent_core_supported(Wx: Tensor) -> bool:
         return False
     if Wx.dtype not in (torch.float32, torch.float16, torch.bfloat16):
         return False
-    return Wx.shape[1] >= 1 and Wx.shape[-1] >= 1
+    return all(size > 0 for size in Wx.shape)
 
 
 _RECURRENT: dict = {}
@@ -155,6 +155,8 @@ def cached_recurrent_operands() -> list[Tensor]:
 
 
 _FORCED_ROUTE: str | None = None
+_STEPWISE_TUNED_TILES = {"stepwise_16": (16, 64, 8), "stepwise_channels_32": (32, 32, 8)}
+_STEPWISE_ROUTES = ("stepwise", "stepwise_cpp", *_STEPWISE_TUNED_TILES)
 
 
 def _core_route_key(Wx: Tensor) -> str:
@@ -162,7 +164,10 @@ def _core_route_key(Wx: Tensor) -> str:
 
     B, T, H = (int(v) for v in Wx.shape)
     prec = str(Wx.dtype) if Wx.dtype != torch.float32 else torch.get_float32_matmul_precision()
-    return f"core|{prec}|H{H}|B{autotune.bucket(B)}|T{autotune.bucket(T)}"
+    step = "fused" if _fused_stepwise_enabled() else os.environ.get("DABSN_STEPWISE_CPP", "auto")
+    ws = os.environ.get("DABSN_CORE_WS", "auto")
+    wmma = os.environ.get("DABSN_CORE_WS_TENSOR_CORES", "1")
+    return f"core|v6|{prec}|H{H}|B{autotune.bucket(B)}|T{autotune.bucket(T)}|{step}|ws={ws}/{wmma}"
 
 
 def online_forward_route(Wx: Tensor, recurrent: Tensor, params) -> str | None:
@@ -174,13 +179,13 @@ def online_forward_route(Wx: Tensor, recurrent: Tensor, params) -> str | None:
     Both layouts compute the same FP32 values up to summation order."""
     from . import autotune
 
-    if _FORCED_ROUTE in ("persistent", "stepwise"):
+    if _FORCED_ROUTE in ("persistent", "stepwise", "weight_stationary"):
         return _FORCED_ROUTE
     if not Wx.is_cuda or not autotune.enabled():
         return None
     B, T, H = (int(v) for v in Wx.shape)
-    key = (f"core_online|{Wx.dtype}|{recurrent.dtype}|{torch.get_float32_matmul_precision()}|H{H}"
-           f"|B{autotune.bucket(B)}|T{autotune.bucket(T)}")
+    key = ("core_online_v2", _core_route_key(Wx), str(recurrent.dtype),
+           torch.get_float32_matmul_precision())
     hit = autotune.cached(key, Wx.device)
     if hit is not None or not autotune.measurable(Wx.device):
         return hit
@@ -198,8 +203,12 @@ def online_forward_route(Wx: Tensor, recurrent: Tensor, params) -> str | None:
                                          route=route)
         return go
 
-    return autotune.choose(key, Wx.device, {"persistent": run("persistent"),
-                                             "stepwise": run("stepwise")})
+    candidates = {"stepwise": run("stepwise")}
+    if _persistent_grid_allowed(Wx):
+        candidates["persistent"] = run("persistent")
+    if _ws_supported(B, H, recurrent.dtype, Wx.device):
+        candidates["weight_stationary"] = run("weight_stationary")
+    return autotune.choose(key, Wx.device, candidates)
 
 
 def measure_core_route(core, inputs: Tensor) -> None:
@@ -213,6 +222,7 @@ def measure_core_route(core, inputs: Tensor) -> None:
     from . import autotune
 
     if (_FORCED_ROUTE is not None or not inputs.is_cuda
+            or os.environ.get("DABSN_CORE_STEPWISE") == "1"
             or "DABSN_CORE_PERSISTENT_MAX_BATCH" in os.environ
             or "DABSN_CORE_PERSISTENT_FP32_MAX_H" in os.environ
             or os.environ.get("DABSN_CORE_PERSISTENT", "1") != "1"):
@@ -235,31 +245,98 @@ def measure_core_route(core, inputs: Tensor) -> None:
             _FORCED_ROUTE = route
             try:
                 with torch.enable_grad():
+                    twin.zero_grad(set_to_none=True)
                     xi = x.detach().requires_grad_()
-                    out = twin(xi)
-                    out = out[0] if isinstance(out, tuple) else out
-                    out.float().sum().backward()
+                    tapes = twin(xi, return_writes=True, return_cocktail=True)
+                    sum(tape.sum(dtype=torch.float32) for tape in tapes).backward()
             finally:
                 _FORCED_ROUTE = None
         return run
 
-    candidates = {"persistent": runner("persistent"), "batched": runner("batched")}
-    if inputs.shape[0] >= 32:  # the per-step GEMM needs rows to be efficient
+    candidates = {"batched": runner("batched")}
+    within_limits = _persistent_grid_allowed(probe)
+    if within_limits:
+        candidates["persistent"] = runner("persistent")
+    if inputs.shape[0] >= 8 or core.hidden_dim >= 512 or not within_limits:
         candidates["stepwise"] = runner("stepwise")
+    if (op_dtype == torch.bfloat16 and core.hidden_dim >= 1024 and 16 <= inputs.shape[0] <= 128
+            and not _fused_stepwise_enabled() and os.environ.get("DABSN_STEPWISE_CPP") != "1"):
+        candidates.update({route: runner(route) for route in _STEPWISE_TUNED_TILES})
+    if (core.hidden_dim >= 2048 and not _fused_stepwise_enabled()
+            and os.environ.get("DABSN_STEPWISE_CPP", "auto") == "auto"):
+        from .cuda_ext import load_cuda_ext
+
+        ext = load_cuda_ext(inputs.device)
+        if ext is not None and all(hasattr(ext, f"launch_core_stepwise_{direction}{suffix}")
+                                   for direction in ("fwd", "bwd")
+                                   for suffix in ("_cuda", "_tab_cuda")):
+            candidates["stepwise_cpp"] = runner("stepwise_cpp")
+    if _ws_supported(int(inputs.shape[0]), int(core.hidden_dim), op_dtype, inputs.device):
+        candidates["weight_stationary"] = runner("weight_stationary")
     autotune.choose(key, inputs.device, candidates)
 
 
-def persistent_core_preferred(Wx: Tensor) -> bool:
-    """Supported AND the faster BPTT route at this execution shape.
+def _ws_supported(B: int, H: int, op_dtype: torch.dtype, device: torch.device) -> bool:
+    setting = os.environ.get("DABSN_CORE_WS", "auto")
+    if B < 1 or B > 16 or H < 16 or setting not in ("auto", "1"):
+        return False
+    if setting == "auto":
+        if (H < 128 or H % 16 or op_dtype not in (torch.float16, torch.bfloat16)
+                or os.environ.get("DABSN_CORE_WS_TENSOR_CORES", "1") not in ("1", "required")):
+            return False
+        if torch.cuda.get_device_capability(device)[0] < 8:
+            return False
+    if op_dtype == torch.float32 and torch.get_float32_matmul_precision() != "highest":
+        if B > 4:
+            return False
+    from .cuda_ext import load_cuda_ext
 
-    Measured (L40, Core fwd+bwd, persistent vs batched GEMM scan): persistent
-    wins 1.3-7.6x across B 1..256 and H 256..1024 in FP32 and bf16, but the
-    batched scan wins at B >= 1024 (1.36x FP32, 1.18x bf16) and, with FP32
-    operands, at H >= 2048 (1.10x at B=8, 1.51x at B=64)."""
+    ext = load_cuda_ext(device)
+    if ext is None:
+        return False
+    idx = torch.cuda.current_device() if device.index is None else device.index
+    return bool(ext.core_ws_supported_cuda(int(B), int(H), op_dtype, int(idx)))
+
+
+def _ws_selected(shape_like: Tensor) -> bool:
+    if _FORCED_ROUTE is not None:
+        return _FORCED_ROUTE == "weight_stationary"
+    if os.environ.get("DABSN_CORE_WS_FORCE") == "1":
+        return True
+    if not shape_like.is_cuda or torch.compiler.is_compiling():
+        return False
+    from . import autotune
+
+    try:
+        return autotune.cached(_core_route_key(shape_like), shape_like.device) == "weight_stationary"
+    except Exception:
+        return False
+
+
+def _uniform_3d(x: Tensor) -> tuple[Tensor, int]:
+    """Return (tensor, stride_t) without copying when rows are unit-strided and
+    batch stride == T * stride_t (e.g. [B, T, H] views of a [B, T, 2*H] projection)."""
+    if x.stride(-1) == 1 and (x.shape[0] <= 1 or x.stride(0) == x.shape[1] * x.stride(1)):
+        return x, int(x.stride(1))
+    x = x.contiguous()
+    return x, int(x.shape[-1])
+
+
+def _persistent_grid_allowed(Wx: Tensor) -> bool:
+    batch, hidden = int(Wx.shape[0]), int(Wx.shape[-1])
+    max_batch = int(os.environ.get("DABSN_CORE_PERSISTENT_MAX_BATCH", "1024"))
+    max_fp32_hidden = int(os.environ.get("DABSN_CORE_PERSISTENT_FP32_MAX_H", "2048"))
+    return batch < max_batch and (Wx.dtype != torch.float32 or hidden < max_fp32_hidden)
+
+
+def persistent_core_preferred(Wx: Tensor) -> bool:
+    """Supported AND the faster BPTT route at this execution shape."""
     if not persistent_core_supported(Wx):
         return False
     if _FORCED_ROUTE is not None:
-        return _FORCED_ROUTE in ("persistent", "stepwise")
+        return _FORCED_ROUTE in ("persistent", "weight_stationary", *_STEPWISE_ROUTES)
+    if os.environ.get("DABSN_CORE_STEPWISE") == "1":
+        return True
     if Wx.is_cuda and not torch.compiler.is_compiling():
         from . import autotune
 
@@ -267,13 +344,9 @@ def persistent_core_preferred(Wx: Tensor) -> bool:
             hit = autotune.cached(_core_route_key(Wx), Wx.device)
         except Exception:
             hit = None
-        if hit is not None:
-            return hit in ("persistent", "stepwise")
-    batch, hidden = int(Wx.shape[0]), int(Wx.shape[-1])
-    if batch >= int(os.environ.get("DABSN_CORE_PERSISTENT_MAX_BATCH", "1024")):
-        return False
-    fp32_max_h = int(os.environ.get("DABSN_CORE_PERSISTENT_FP32_MAX_H", "2048"))
-    return not (Wx.dtype == torch.float32 and hidden >= fp32_max_h)
+        if hit is not None and (hit != "persistent" or _persistent_grid_allowed(Wx)):
+            return hit in ("persistent", "weight_stationary", *_STEPWISE_ROUTES)
+    return True  # _stepwise_selected handles shapes outside the cooperative-grid limits.
 
 
 def _tune() -> dict:
@@ -457,9 +530,9 @@ if _HAS_TRITON:
             ya = tl.load(YBuf + cur + m[:, None] * H + k[None, :],
                          mask=mmask[:, None] & kmask[None, :], other=0.0, cache_modifier=".cg")
             wg = tl.load(W + n[:, None] * H + k[None, :],
-                         mask=nmask[:, None] & kmask[None, :], other=0.0)
+                         mask=nmask[:, None] & kmask[None, :], other=0.0, cache_modifier=".ca")
             wa = tl.load(W + (H + n[:, None]) * H + k[None, :],
-                         mask=nmask[:, None] & kmask[None, :], other=0.0)
+                         mask=nmask[:, None] & kmask[None, :], other=0.0, cache_modifier=".ca")
             acc_g = tl.dot(ya, tl.trans(wg), acc_g, input_precision=IP)
             acc_e = tl.dot(ya, tl.trans(wa), acc_e, input_precision=IP)
         return acc_g, acc_e
@@ -477,7 +550,7 @@ if _HAS_TRITON:
             d = tl.load(DBuf + dcur + m[:, None] * (2 * H) + k[None, :],
                         mask=mmask[:, None] & kmask[None, :], other=0.0, cache_modifier=".cg")
             wt = tl.load(Wt + n[:, None] * (2 * H) + k[None, :],
-                         mask=nmask[:, None] & kmask[None, :], other=0.0)
+                         mask=nmask[:, None] & kmask[None, :], other=0.0, cache_modifier=".ca")
             adj = tl.dot(d, tl.trans(wt), adj, input_precision=IP)
         return adj
 
@@ -495,16 +568,16 @@ if _HAS_TRITON:
         uidx = (m[:, None] * T + ts) * (2 * H) + n[None, :]
         later = valid & (t > 0)
         first = valid & (t == 0)
-        y = tl.load(U + uidx, mask=valid, other=0.0).to(tl.float32)
-        b_prev = tl.where(t > 0, tl.load(U + uidx - H, mask=later, other=0.0).to(tl.float32),
+        y = tl.load(U + uidx, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        b_prev = tl.where(t > 0, tl.load(U + uidx - H, mask=later, other=0.0, eviction_policy="evict_first").to(tl.float32),
                           tl.load(B0 + sidx, mask=first, other=0.0))
-        c_prev = tl.where(t > 0, tl.load(CTape + tidx - H, mask=later, other=0.0).to(tl.float32),
+        c_prev = tl.where(t > 0, tl.load(CTape + tidx - H, mask=later, other=0.0, eviction_policy="evict_first").to(tl.float32),
                           tl.load(C0 + sidx, mask=first, other=0.0))
-        e_prev = tl.load(ETape + tidx, mask=valid, other=0.0).to(tl.float32)
-        gate = tl.load(GTape + tidx, mask=valid, other=0.0).to(tl.float32)
-        p = tl.load(Plas + tidx, mask=valid, other=0.0).to(tl.float32)
-        ay = tl.load(Expr + tidx, mask=valid, other=0.0).to(tl.float32)
-        c_t = tl.load(CTape + tidx, mask=valid, other=0.0).to(tl.float32)
+        e_prev = tl.load(ETape + tidx, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        gate = tl.load(GTape + tidx, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        p = tl.load(Plas + tidx, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        ay = tl.load(Expr + tidx, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        c_t = tl.load(CTape + tidx, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
         zero = tl.zeros((BM, BN), dtype=tl.float32)
         if HAS_GU:
             gy0 = tl.load(GU + uidx, mask=valid, other=0.0).to(tl.float32)
@@ -526,7 +599,7 @@ if _HAS_TRITON:
         Wx, Wgx, W, Params, B0, E0, C0, YBuf, Counter,
         U, Nov, Plas, Expr, Write, ETape, CTape, GTape, FB, FE, FC,
         BPrev, CPrev, GPre, NEff, WCost, Recov,
-        B, T, H, P, N_UNITS,
+        B, T, H, P, N_UNITS, wx_st, wgx_st,
         EXTRA: tl.constexpr,
         BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, IP: tl.constexpr,
     ):
@@ -543,16 +616,16 @@ if _HAS_TRITON:
         e = tl.load(E0 + sidx, mask=mask, other=0.0)
         c = tl.load(C0 + sidx, mask=mask, other=0.0)
         row = m[:, None] * T
-        wx = tl.load(Wx + row * H + n[None, :], mask=mask, other=0.0).to(tl.float32)
-        wgx = tl.load(Wgx + row * H + n[None, :], mask=mask, other=0.0).to(tl.float32)
+        wx = tl.load(Wx + row * wx_st + n[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        wgx = tl.load(Wgx + row * wgx_st + n[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         y = _tanh(wx + b)
         tl.store(YBuf + sidx, y.to(OPT), mask=mask)
         _grid_barrier(Counter, P)
         for t in range(0, T):
             tidx = (row + t) * H + n[None, :]
             ahead = mask & (t + 1 < T)
-            wx_n = tl.load(Wx + tidx + H, mask=ahead, other=0.0).to(tl.float32)
-            wgx_n = tl.load(Wgx + tidx + H, mask=ahead, other=0.0).to(tl.float32)
+            wx_n = tl.load(Wx + (row + t + 1) * wx_st + n[None, :], mask=ahead, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            wgx_n = tl.load(Wgx + (row + t + 1) * wgx_st + n[None, :], mask=ahead, other=0.0, eviction_policy="evict_first").to(tl.float32)
             acc_g, expression = _fwd_product(YBuf, (t % 2) * B * H, W, m, n, B, H, BM, BN, BK, IP)
             c_prev = c
             gate, novelty, c, plast, write, nb, ne, neff, write_cost, recovery = _fwd_math(
@@ -562,15 +635,15 @@ if _HAS_TRITON:
             y_n = _tanh(wx_n + nb)
             tl.store(YBuf + ((t + 1) % 2) * B * H + sidx, y_n.to(OPT), mask=ahead)
             uidx = (row + t) * (2 * H) + n[None, :]
-            tl.store(U + uidx, y.to(TT), mask=mask)
-            tl.store(U + uidx + H, nb.to(TT), mask=mask)
-            tl.store(Nov + tidx, novelty.to(TT), mask=mask)
-            tl.store(Plas + tidx, plast.to(TT), mask=mask)
-            tl.store(Expr + tidx, expression.to(TT), mask=mask)
-            tl.store(Write + tidx, write.to(TT), mask=mask)
-            tl.store(ETape + tidx, e.to(TT), mask=mask)
-            tl.store(CTape + tidx, c.to(TT), mask=mask)
-            tl.store(GTape + tidx, gate.to(TT), mask=mask)
+            tl.store(U + uidx, y.to(TT), mask=mask, eviction_policy="evict_first")
+            tl.store(U + uidx + H, nb.to(TT), mask=mask, eviction_policy="evict_first")
+            tl.store(Nov + tidx, novelty.to(TT), mask=mask, eviction_policy="evict_first")
+            tl.store(Plas + tidx, plast.to(TT), mask=mask, eviction_policy="evict_first")
+            tl.store(Expr + tidx, expression.to(TT), mask=mask, eviction_policy="evict_first")
+            tl.store(Write + tidx, write.to(TT), mask=mask, eviction_policy="evict_first")
+            tl.store(ETape + tidx, e.to(TT), mask=mask, eviction_policy="evict_first")
+            tl.store(CTape + tidx, c.to(TT), mask=mask, eviction_policy="evict_first")
+            tl.store(GTape + tidx, gate.to(TT), mask=mask, eviction_policy="evict_first")
             if EXTRA:
                 tl.store(BPrev + tidx, b, mask=mask)
                 tl.store(CPrev + tidx, c_prev, mask=mask)
@@ -594,7 +667,7 @@ if _HAS_TRITON:
         Wx, Wgx, W, Params, Bst, Est, Cst, YBuf, Counter,
         U, Nov, Plas, Expr, Write, ETape, CTape, GTape,
         BPrev, CPrev, GPre, NEff, WCost, Recov,
-        B, T, H, P, N_UNITS, N_BATCH,
+        B, T, H, P, N_UNITS, N_BATCH, wx_st, wgx_st,
         EXTRA: tl.constexpr,
         BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, IP: tl.constexpr,
     ):
@@ -608,7 +681,7 @@ if _HAS_TRITON:
                 mask = (m[:, None] < B) & (n[None, :] < H)
                 sidx = m[:, None] * H + n[None, :]
                 b = tl.load(Bst + sidx, mask=mask, other=0.0)
-                wx = tl.load(Wx + (m[:, None] * T) * H + n[None, :], mask=mask, other=0.0).to(tl.float32)
+                wx = tl.load(Wx + (m[:, None] * T) * wx_st + n[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 tl.store(YBuf + sidx, _tanh(wx + b).to(OPT), mask=mask)
         _grid_barrier(Counter, P)
         for t in range(0, T):
@@ -621,28 +694,29 @@ if _HAS_TRITON:
                     mask = (m[:, None] < B) & (n[None, :] < H)
                     ahead = mask & (t + 1 < T)
                     sidx = m[:, None] * H + n[None, :]
-                    tidx = (m[:, None] * T + t) * H + n[None, :]
+                    row_t = m[:, None] * T + t
+                    tidx = row_t * H + n[None, :]
                     acc_g, expression = _fwd_product(YBuf, (t % 2) * B * H, W, m, n, B, H, BM, BN, BK, IP)
                     b = tl.load(Bst + sidx, mask=mask, other=0.0)
                     e = tl.load(Est + sidx, mask=mask, other=0.0)
                     c = tl.load(Cst + sidx, mask=mask, other=0.0)
-                    y = _tanh(tl.load(Wx + tidx, mask=mask, other=0.0).to(tl.float32) + b)
-                    wgx = tl.load(Wgx + tidx, mask=mask, other=0.0).to(tl.float32)
+                    y = _tanh(tl.load(Wx + row_t * wx_st + n[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32) + b)
+                    wgx = tl.load(Wgx + row_t * wgx_st + n[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                     c_prev = c
                     gate, novelty, c, plast, write, nb, ne, neff, write_cost, recovery = _fwd_math(
                         y, acc_g, expression, b, e, c, wgx,
                         beta, kappa, recover, ks, ky, kb, kn, kbias, rs, ry, rb, rn, rbias,
                         decay, kc, rc, alpha, lam, suppress)
-                    uidx = (m[:, None] * T + t) * (2 * H) + n[None, :]
-                    tl.store(U + uidx, y.to(TT), mask=mask)
-                    tl.store(U + uidx + H, nb.to(TT), mask=mask)
-                    tl.store(Nov + tidx, novelty.to(TT), mask=mask)
-                    tl.store(Plas + tidx, plast.to(TT), mask=mask)
-                    tl.store(Expr + tidx, expression.to(TT), mask=mask)
-                    tl.store(Write + tidx, write.to(TT), mask=mask)
-                    tl.store(ETape + tidx, e.to(TT), mask=mask)
-                    tl.store(CTape + tidx, c.to(TT), mask=mask)
-                    tl.store(GTape + tidx, gate.to(TT), mask=mask)
+                    uidx = row_t * (2 * H) + n[None, :]
+                    tl.store(U + uidx, y.to(TT), mask=mask, eviction_policy="evict_first")
+                    tl.store(U + uidx + H, nb.to(TT), mask=mask, eviction_policy="evict_first")
+                    tl.store(Nov + tidx, novelty.to(TT), mask=mask, eviction_policy="evict_first")
+                    tl.store(Plas + tidx, plast.to(TT), mask=mask, eviction_policy="evict_first")
+                    tl.store(Expr + tidx, expression.to(TT), mask=mask, eviction_policy="evict_first")
+                    tl.store(Write + tidx, write.to(TT), mask=mask, eviction_policy="evict_first")
+                    tl.store(ETape + tidx, e.to(TT), mask=mask, eviction_policy="evict_first")
+                    tl.store(CTape + tidx, c.to(TT), mask=mask, eviction_policy="evict_first")
+                    tl.store(GTape + tidx, gate.to(TT), mask=mask, eviction_policy="evict_first")
                     if EXTRA:
                         tl.store(BPrev + tidx, b, mask=mask)
                         tl.store(CPrev + tidx, c_prev, mask=mask)
@@ -653,7 +727,7 @@ if _HAS_TRITON:
                     tl.store(Bst + sidx, nb, mask=mask)
                     tl.store(Est + sidx, ne, mask=mask)
                     tl.store(Cst + sidx, c, mask=mask)
-                    wx1 = tl.load(Wx + tidx + H, mask=ahead, other=0.0).to(tl.float32)
+                    wx1 = tl.load(Wx + (row_t + 1) * wx_st + n[None, :], mask=ahead, other=0.0, eviction_policy="evict_first").to(tl.float32)
                     tl.store(YBuf + ((t + 1) % 2) * B * H + sidx, _tanh(wx1 + nb).to(OPT), mask=ahead)
             if t + 1 < T:
                 _grid_barrier(Counter, (t + 2) * P)
@@ -665,7 +739,7 @@ if _HAS_TRITON:
         GU, GNov, GP, GAy, GWr, GEo, GCo,
         Wt, Params, GB, GE, GC, DBuf, Counter,
         GWx, GWgx, Day, PPart, SPart,
-        B, T, H, P, N_UNITS,
+        B, T, H, P, N_UNITS, gua_st,
         HAS_GU: tl.constexpr, HAS_GNOV: tl.constexpr, HAS_GP: tl.constexpr,
         HAS_GAY: tl.constexpr, HAS_GWR: tl.constexpr, HAS_GEO: tl.constexpr,
         HAS_GCO: tl.constexpr,
@@ -722,8 +796,9 @@ if _HAS_TRITON:
                 decay, kc, rc, alpha, lam, sig_lam, suppress, sig_lk)
             tl.store(DBuf + dcur + didx, dgate_pre.to(OPT), mask=mask)
             tl.store(DBuf + dcur + didx + H, d_expr.to(OPT), mask=mask)
-            tl.store(GWgx + tidx, dgate_pre.to(GT), mask=mask)
-            tl.store(Day + tidx, d_expr.to(GT), mask=mask)
+            gidx = (m[:, None] * T + t) * gua_st + n[None, :]
+            tl.store(GWgx + gidx, dgate_pre.to(GT), mask=mask, eviction_policy="evict_first")
+            tl.store(Day + gidx, d_expr.to(GT), mask=mask, eviction_policy="evict_first")
             a0 += p0 * fm
             a1 += p1 * fm
             a2 += p2 * fm
@@ -752,7 +827,7 @@ if _HAS_TRITON:
             adj = _bwd_product(DBuf, dcur, Wt, m, n, B, H, BM, BN, BK, IP)
             gpre = (gyp + adj) * (1.0 - y_t * y_t)
             gb = gbp + gpre
-            tl.store(GWx + tidx, gpre.to(GT), mask=mask)
+            tl.store(GWx + tidx, gpre.to(GT), mask=mask, eviction_policy="evict_first")
         tl.store(GB + sidx, gb, mask=mask)
         tl.store(GE + sidx, ge, mask=mask)
         tl.store(GC + sidx, gc, mask=mask)
@@ -785,7 +860,7 @@ if _HAS_TRITON:
         GU, GNov, GP, GAy, GWr, GEo, GCo,
         Wt, Params, GB, GE, GC, GYP, GBP, DBuf, Counter,
         GWx, GWgx, Day, PAcc, SPart,
-        B, T, H, P, N_UNITS, N_BATCH,
+        B, T, H, P, N_UNITS, N_BATCH, gua_st,
         HAS_GU: tl.constexpr, HAS_GNOV: tl.constexpr, HAS_GP: tl.constexpr,
         HAS_GAY: tl.constexpr, HAS_GWR: tl.constexpr, HAS_GEO: tl.constexpr,
         HAS_GCO: tl.constexpr,
@@ -845,8 +920,9 @@ if _HAS_TRITON:
                         decay, kc, rc, alpha, lam, sig_lam, suppress, sig_lk)
                     tl.store(DBuf + dcur + didx, dgate_pre.to(OPT), mask=mask)
                     tl.store(DBuf + dcur + didx + H, d_expr.to(OPT), mask=mask)
-                    tl.store(GWgx + tidx, dgate_pre.to(GT), mask=mask)
-                    tl.store(Day + tidx, d_expr.to(GT), mask=mask)
+                    gidx = (m[:, None] * T + t) * gua_st + n[None, :]
+                    tl.store(GWgx + gidx, dgate_pre.to(GT), mask=mask, eviction_policy="evict_first")
+                    tl.store(Day + gidx, d_expr.to(GT), mask=mask, eviction_policy="evict_first")
                     tl.store(GYP + sidx, gyp, mask=mask)
                     tl.store(GBP + sidx, gbp, mask=mask)
                     tl.store(GE + sidx, ge, mask=mask)
@@ -900,7 +976,7 @@ if _HAS_TRITON:
                                 other=0.0).to(tl.float32)
                     gpre = (tl.load(GYP + sidx, mask=mask, other=0.0) + adj) * (1.0 - y * y)
                     tl.store(GB + sidx, tl.load(GBP + sidx, mask=mask, other=0.0) + gpre, mask=mask)
-                    tl.store(GWx + tidx, gpre.to(GT), mask=mask)
+                    tl.store(GWx + tidx, gpre.to(GT), mask=mask, eviction_policy="evict_first")
         tl.store(SPart + pid * 3 + 0, s_alpha)
         tl.store(SPart + pid * 3 + 1, s_lam)
         tl.store(SPart + pid * 3 + 2, s_sup)
@@ -921,33 +997,38 @@ if _HAS_TRITON:
         G, Wx, Wgx, Params, Bst, Est, Cst, YNext,
         U, Nov, Plas, Expr, Write, ETape, CTape, GTape,
         BPrev, CPrev, GPre, NEff, WCost, Recov,
-        B, T, H, t,
+        B, T, H, t, wx_st, wgx_st,
         EXTRA: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+        YCurrent=None, W=None, BK: tl.constexpr = 0, IP: tl.constexpr = "ieee",
     ):
-        m = tl.program_id(0) * BM + tl.arange(0, BM)
+        m = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
         n = tl.program_id(1) * BN + tl.arange(0, BN)
         OPT = YNext.dtype.element_ty
         TT = U.dtype.element_ty
         mask = (m[:, None] < B) & (n[None, :] < H)
         ahead = mask & (t + 1 < T)
         sidx = m[:, None] * H + n[None, :]
-        tidx = (m[:, None] * T + t) * H + n[None, :]
+        row_t = m[:, None] * T + t
+        tidx = row_t * H + n[None, :]
         gidx = m[:, None] * (2 * H) + n[None, :]
         (beta, kappa, recover, ks, ky, kb, kn, kbias, rs, ry, rb, rn, rbias,
          decay, kc, rc, alpha, lam, sig_lam, suppress, sig_lk) = _load_params(Params, n, H)
-        acc_g = tl.load(G + gidx, mask=mask, other=0.0)
-        expression = tl.load(G + gidx + H, mask=mask, other=0.0)
+        if BK:
+            acc_g, expression = _fwd_product(YCurrent, 0, W, m, n, B, H, BM, BN, BK, IP)
+        else:
+            acc_g = tl.load(G + gidx, mask=mask, other=0.0)
+            expression = tl.load(G + gidx + H, mask=mask, other=0.0)
         b = tl.load(Bst + sidx, mask=mask, other=0.0)
         e = tl.load(Est + sidx, mask=mask, other=0.0)
         c = tl.load(Cst + sidx, mask=mask, other=0.0)
-        y = _tanh(tl.load(Wx + tidx, mask=mask, other=0.0).to(tl.float32) + b)
-        wgx = tl.load(Wgx + tidx, mask=mask, other=0.0).to(tl.float32)
+        y = _tanh(tl.load(Wx + row_t * wx_st + n[None, :], mask=mask, other=0.0).to(tl.float32) + b)
+        wgx = tl.load(Wgx + row_t * wgx_st + n[None, :], mask=mask, other=0.0).to(tl.float32)
         c_prev = c
         gate, novelty, c, plast, write, nb, ne, neff, write_cost, recovery = _fwd_math(
             y, acc_g, expression, b, e, c, wgx,
             beta, kappa, recover, ks, ky, kb, kn, kbias, rs, ry, rb, rn, rbias,
             decay, kc, rc, alpha, lam, suppress)
-        uidx = (m[:, None] * T + t) * (2 * H) + n[None, :]
+        uidx = row_t * (2 * H) + n[None, :]
         tl.store(U + uidx, y.to(TT), mask=mask)
         tl.store(U + uidx + H, nb.to(TT), mask=mask)
         tl.store(Nov + tidx, novelty.to(TT), mask=mask)
@@ -967,7 +1048,7 @@ if _HAS_TRITON:
         tl.store(Bst + sidx, nb, mask=mask)
         tl.store(Est + sidx, ne, mask=mask)
         tl.store(Cst + sidx, c, mask=mask)
-        wx1 = tl.load(Wx + tidx + H, mask=ahead, other=0.0).to(tl.float32)
+        wx1 = tl.load(Wx + (row_t + 1) * wx_st + n[None, :], mask=ahead, other=0.0).to(tl.float32)
         tl.store(YNext + sidx, _tanh(wx1 + nb).to(OPT), mask=ahead)
 
     @triton.jit(do_not_specialize=["t"])
@@ -976,15 +1057,16 @@ if _HAS_TRITON:
         GU, GNov, GP, GAy, GWr, GEo, GCo,
         Params, GB, GE, GC, GYP, GBP, Adj, DOut,
         GWx, GWgx, Day, PPart, SPart,
-        B, T, H, t, N_UNITS,
+        B, T, H, t, N_UNITS, gua_st,
         HAS_GU: tl.constexpr, HAS_GNOV: tl.constexpr, HAS_GP: tl.constexpr,
         HAS_GAY: tl.constexpr, HAS_GWR: tl.constexpr, HAS_GEO: tl.constexpr,
         HAS_GCO: tl.constexpr, FINISH: tl.constexpr,
         BM: tl.constexpr, BN: tl.constexpr,
+        DIn=None, Wt=None, BK: tl.constexpr = 0, IP: tl.constexpr = "ieee",
     ):
         pm = tl.program_id(0)
         pn = tl.program_id(1)
-        m = pm * BM + tl.arange(0, BM)
+        m = (pm * BM + tl.arange(0, BM)).to(tl.int64)
         n = pn * BN + tl.arange(0, BN)
         OPT = DOut.dtype.element_ty
         GT = GWx.dtype.element_ty
@@ -994,10 +1076,13 @@ if _HAS_TRITON:
         sidx = m[:, None] * H + n[None, :]
         # Finish step t+1 (its recurrent adjoint Adj = DOut_{t+1} @ [Ug; A]).
         if FINISH:
+            if BK:
+                adj = _bwd_product(DIn, 0, Wt, m, n, B, H, BM, BN, BK, IP)
+            else:
+                adj = tl.load(Adj + sidx, mask=mask, other=0.0)
             y1 = tl.load(U + (m[:, None] * T + t + 1) * (2 * H) + n[None, :], mask=mask,
                          other=0.0).to(tl.float32)
-            gpre = (tl.load(GYP + sidx, mask=mask, other=0.0)
-                    + tl.load(Adj + sidx, mask=mask, other=0.0)) * (1.0 - y1 * y1)
+            gpre = (tl.load(GYP + sidx, mask=mask, other=0.0) + adj) * (1.0 - y1 * y1)
             gb = tl.load(GBP + sidx, mask=mask, other=0.0) + gpre
             tl.store(GWx + (m[:, None] * T + t + 1) * H + n[None, :], gpre.to(GT), mask=mask)
         else:
@@ -1018,12 +1103,12 @@ if _HAS_TRITON:
             gy0, gbo + gb, ge, gc + gco, gnov0, gp0, gay0, gwrite, ge_out,
             beta, kappa, recover, ks, ky, kb, kn, kbias, rs, ry, rb, rn, rbias,
             decay, kc, rc, alpha, lam, sig_lam, suppress, sig_lk)
-        tidx = (m[:, None] * T + t) * H + n[None, :]
+        gidx = (m[:, None] * T + t) * gua_st + n[None, :]
         didx = m[:, None] * (2 * H) + n[None, :]
         tl.store(DOut + didx, dgate_pre.to(OPT), mask=mask)
         tl.store(DOut + didx + H, d_expr.to(OPT), mask=mask)
-        tl.store(GWgx + tidx, dgate_pre.to(GT), mask=mask)
-        tl.store(Day + tidx, d_expr.to(GT), mask=mask)
+        tl.store(GWgx + gidx, dgate_pre.to(GT), mask=mask)
+        tl.store(Day + gidx, d_expr.to(GT), mask=mask)
         tl.store(GYP + sidx, gyp, mask=mask)
         tl.store(GBP + sidx, gbp, mask=mask)
         tl.store(GE + sidx, ge, mask=mask)
@@ -1055,14 +1140,18 @@ if _HAS_TRITON:
     # aligned, checked on the host), so one captured graph serves every call
     # of its shape -- the call rewrites the table and replays.
     @triton.jit
-    def _tab(Tab, i, DT: tl.constexpr):
-        return tl.multiple_of(tl.load(Tab + i).to(tl.pointer_type(DT)), 16)
+    def _tab(Tab, i, DT: tl.constexpr, ALIGNED: tl.constexpr = True):
+        pointer = tl.load(Tab + i).to(tl.pointer_type(DT))
+        if ALIGNED:
+            return tl.multiple_of(pointer, 16)
+        return pointer
 
     @triton.jit(do_not_specialize=["t"])
     def _step_fwd_tab(
-        Tab, G, Params, Bst, Est, Cst, YNext, B, T, H, t,
+        Tab, Step, G, Params, Bst, Est, Cst, YNext, B, T, H, t, wx_st, wgx_st,
         XT: tl.constexpr, TT: tl.constexpr, EXTRA: tl.constexpr,
         BM: tl.constexpr, BN: tl.constexpr,
+        YCurrent=None, W=None, BK: tl.constexpr = 0, IP: tl.constexpr = "ieee",
     ):
         _step_fwd(
             G, _tab(Tab, 0, XT), _tab(Tab, 1, XT), Params, Bst, Est, Cst, YNext,
@@ -1070,12 +1159,12 @@ if _HAS_TRITON:
             _tab(Tab, 6, TT), _tab(Tab, 7, TT), _tab(Tab, 8, TT), _tab(Tab, 9, TT),
             _tab(Tab, 10, tl.float32), _tab(Tab, 11, tl.float32), _tab(Tab, 12, tl.float32),
             _tab(Tab, 13, tl.float32), _tab(Tab, 14, tl.float32), _tab(Tab, 15, tl.float32),
-            B, T, H, t, EXTRA, BM, BN)
+            B, T, H, t + tl.load(Step), wx_st, wgx_st, EXTRA, BM, BN, YCurrent, W, BK, IP)
 
-    @triton.jit(do_not_specialize=["t"])
+    @triton.jit(do_not_specialize=["i"])
     def _step_bwd_tab(
-        Tab, Params, GB, GE, GC, GYP, GBP, Adj, DOut, PPart, SPart,
-        B, T, H, t, N_UNITS,
+        Tab, Step, Params, GB, GE, GC, GYP, GBP, Adj, DOut, PPart, SPart,
+        B, T, H, i, N_UNITS, gua_st,
         TT: tl.constexpr, GT: tl.constexpr,
         D0: tl.constexpr, D1: tl.constexpr, D2: tl.constexpr, D3: tl.constexpr,
         D4: tl.constexpr, D5: tl.constexpr, D6: tl.constexpr,
@@ -1083,6 +1172,7 @@ if _HAS_TRITON:
         HAS_GAY: tl.constexpr, HAS_GWR: tl.constexpr, HAS_GEO: tl.constexpr,
         HAS_GCO: tl.constexpr, FINISH: tl.constexpr,
         BM: tl.constexpr, BN: tl.constexpr,
+        DIn=None, Wt=None, BK: tl.constexpr = 0, IP: tl.constexpr = "ieee",
     ):
         _step_bwd(
             _tab(Tab, 0, TT), _tab(Tab, 1, TT), _tab(Tab, 2, TT), _tab(Tab, 3, TT),
@@ -1091,9 +1181,10 @@ if _HAS_TRITON:
             _tab(Tab, 8, D0), _tab(Tab, 9, D1), _tab(Tab, 10, D2), _tab(Tab, 11, D3),
             _tab(Tab, 12, D4), _tab(Tab, 13, D5), _tab(Tab, 14, D6),
             Params, GB, GE, GC, GYP, GBP, Adj, DOut,
-            _tab(Tab, 15, GT), _tab(Tab, 16, GT), _tab(Tab, 17, GT), PPart, SPart,
-            B, T, H, t, N_UNITS, HAS_GU, HAS_GNOV, HAS_GP, HAS_GAY, HAS_GWR, HAS_GEO,
-            HAS_GCO, FINISH, BM, BN)
+            _tab(Tab, 15, GT), _tab(Tab, 16, GT), _tab(Tab, 17, GT, ALIGNED=False), PPart, SPart,
+            B, T, H, T - 1 - (i + tl.load(Step)), N_UNITS, gua_st,
+            HAS_GU, HAS_GNOV, HAS_GP, HAS_GAY, HAS_GWR, HAS_GEO,
+            HAS_GCO, FINISH, BM, BN, DIn, Wt, BK, IP)
 
 
 def _mm32(a: Tensor, b: Tensor) -> Tensor:
@@ -1113,22 +1204,69 @@ _STEP_BM, _STEP_BN = 32, 64
 # (rows, units, warps) per program of the stepwise forward / reverse kernels.
 _STEP_FWD = (_STEP_BM, _STEP_BN, 8)  # 4 warps: 30 spills; 8: none (sm_89)
 _STEP_BWD = (_STEP_BM, _STEP_BN, 8)  # 4 warps: 418 spills (2.5x slower, launch OOM); 8: 12
+_STEP_FUSED_TILE = (16, 32, 4)
+
+
+def _fused_stepwise_enabled() -> bool:
+    return os.environ.get("DABSN_STEPWISE_FUSED", "0") == "1"
+
+
+def _tuned_stepwise_route(shape_like: Tensor) -> str | None:
+    if os.environ.get("DABSN_CORE_STEPWISE") == "1":
+        return None
+    if _FORCED_ROUTE is not None:
+        return _FORCED_ROUTE
+    if not shape_like.is_cuda or torch.compiler.is_compiling():
+        return None
+    from . import autotune
+
+    try:
+        return autotune.cached(_core_route_key(shape_like), shape_like.device)
+    except Exception:
+        return None
+
+
+def _native_stepwise_selected(shape_like: Tensor, *, tuned: bool = True) -> bool:
+    mode = os.environ.get("DABSN_STEPWISE_CPP", "auto")
+    if mode != "auto":
+        return mode == "1"
+    return tuned and _tuned_stepwise_route(shape_like) == "stepwise_cpp"
+
+
+def _stepwise_tile(shape_like: Tensor, default, *, tuned: bool = True):
+    if _fused_stepwise_enabled():
+        return _STEP_FUSED_TILE
+    route = _tuned_stepwise_route(shape_like) if tuned else None
+    return _STEPWISE_TUNED_TILES.get(route, default)
 
 
 def _stepwise_selected(shape_like: Tensor) -> bool:
-    """The stepwise layout is taken when forced (tests) or measured fastest."""
+    """The stepwise layout is taken when forced (tests), measured fastest, or
+    at unmeasured large-batch shapes (e.g. under torch.distributed)."""
     if _FORCED_ROUTE is not None:
-        return _FORCED_ROUTE == "stepwise"
+        return _FORCED_ROUTE in _STEPWISE_ROUTES or (
+            _FORCED_ROUTE == "weight_stationary" and not _persistent_grid_allowed(shape_like)
+        )
     if os.environ.get("DABSN_CORE_STEPWISE") == "1":
         return True
     if not shape_like.is_cuda or torch.compiler.is_compiling():
         return False
+    if not _persistent_grid_allowed(shape_like):
+        return True
     from . import autotune
 
     try:
-        return autotune.cached(_core_route_key(shape_like), shape_like.device) == "stepwise"
+        hit = autotune.cached(_core_route_key(shape_like), shape_like.device)
     except Exception:
-        return False
+        hit = None
+    if hit is not None:
+        return hit in _STEPWISE_ROUTES
+    B, H = int(shape_like.shape[0]), int(shape_like.shape[-1])
+    # Very wide operands are streamed repeatedly by the cooperative grid.
+    # Measured 8K/16K BF16 scans favored one GEMM per step even at eight lanes.
+    if H >= 8192 and B >= 8:
+        return True
+    return B >= 64 and B * H >= 32768
 
 
 def _mm32_into(a: Tensor, b: Tensor, out: Tensor) -> None:
@@ -1148,6 +1286,7 @@ if _HAS_TRITON:
                   torch.float16: tl.float16}
 _STEP_GRAPHS: dict = {}
 _STEP_GRAPH_LIMIT = 8
+_STEP_GRAPH_CHUNK = 256  # Even so forward ping-pong buffers keep their phase.
 # Per device: the recurrent-operand copies the captured GEMMs read (shared by
 # every captured shape of that width and dtype) and an event ordering all
 # calls that touch the captured loops' static buffers, whatever their stream.
@@ -1223,113 +1362,202 @@ def _capture(run):
     return graph
 
 
-def _stepwise_forward_graphed(Wx, Wgx, recurrent, packed, b0, e0, c0, U, tapes, extras,
+def _replay_step_chunks(entry, begin, steps, run):
+    """Record at most one full chunk and one tail for a sequence shape."""
+    graphs = entry["graphs"]
+    for start in range(begin, steps, _STEP_GRAPH_CHUNK):
+        count = min(_STEP_GRAPH_CHUNK, steps - start)
+        entry["step"].fill_(start)
+        if count not in graphs:
+            run(count)
+            graphs[count] = _capture(lambda: run(count))
+        elif graphs[count] is not None:
+            graphs[count].replay()
+        else:
+            run(count)
+
+
+def _stepwise_forward_graphed(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0, c0, U, tapes, extras,
                               online_extras):
     B, T, H = Wx.shape
     dev = Wx.device
     rdt = recurrent.dtype
-    key = ("fwd", dev.index, B, T, H, Wx.dtype, U.dtype, rdt, bool(online_extras), _STEP_FWD)
+    from .cuda_ext import load_cuda_ext
+
+    fused = _fused_stepwise_enabled()
+    ext = load_cuda_ext(dev) if not fused and _native_stepwise_selected(Wx, tuned=not online_extras) else None
+    use_cpp = ext is not None and hasattr(ext, "launch_core_stepwise_fwd_tab_cuda")
+    allow_tf32 = torch.get_float32_matmul_precision() != "highest"
+    tile = _stepwise_tile(Wx, _STEP_FWD, tuned=not online_extras and not use_cpp)
+    key = ("fwd", dev.index, B, T, H, wx_st, wgx_st, Wx.dtype, U.dtype, rdt, bool(online_extras),
+           "cpp" if use_cpp else ("fused" if fused else "gemm", tile),
+           allow_tf32 if rdt == torch.float32 else True)
     entry = _STEP_GRAPHS.get(key)
     fresh = entry is None
     if fresh:
         f32 = dict(device=dev, dtype=torch.float32)
         entry = {
-            # FP32: a contiguous [H, 2H] operand (as the eager loop); 16-bit:
-            # the transposed view of a [2H, H] copy (as the eager loop).
-            "rec": _shared_operand(
-                dev, recurrent.t().shape if rdt == torch.float32 else recurrent.shape, rdt),
+            "rec": _shared_operand(dev, recurrent.shape, rdt),
             "params": torch.empty_like(packed),
             "st": [torch.empty((B, H), **f32) for _ in range(3)],
             "ybuf": [torch.empty((B, H), device=dev, dtype=rdt) for _ in range(2)],
-            "g": torch.empty((B, 2 * H), **f32),
+            "g": None if fused else torch.empty((B, 2 * H), **f32),
             "tab": torch.empty(16, device=dev, dtype=torch.int64),
-            "graph": None,
+            "step": torch.empty((), device=dev, dtype=torch.int32),
+            "graphs": {},
         }
     rec, st, ybuf, g, tab = entry["rec"], entry["st"], entry["ybuf"], entry["g"], entry["tab"]
     _serialize_begin(dev)
-    rec.copy_(recurrent.t() if rdt == torch.float32 else recurrent)
-    rt = rec if rdt == torch.float32 else rec.t()
+    rec.copy_(recurrent)
+    if not use_cpp and not fused:
+        rt = rec.t()
     entry["params"].copy_(packed)
     for buf, value in zip(st, (b0, e0, c0)):
         buf.copy_(value)
     ybuf[0].copy_(torch.tanh(Wx[:, 0].float() + st[0]))
     _point_table(tab, (Wx, Wgx, U, *tapes, *extras))
-    bm, bn, warps = _STEP_FWD
-    grid = (triton.cdiv(B, bm), triton.cdiv(H, bn))
-    meta = dict(XT=_TL_DTYPES[Wx.dtype], TT=_TL_DTYPES[U.dtype], EXTRA=bool(online_extras),
-                BM=bm, BN=bn, num_warps=warps)
+    if use_cpp:
+        def loop(count):
+            if not ext.launch_core_stepwise_fwd_tab_cuda(
+                tab, entry["step"], g, entry["params"], st, ybuf, rec,
+                int(B), int(T), int(H), int(count), int(wx_st), int(wgx_st),
+                Wx.dtype, U.dtype, bool(online_extras), bool(allow_tf32),
+            ):
+                raise RuntimeError("C++ stepwise forward chunk launch failed")
+    else:
+        bm, bn, warps = tile
+        grid = (triton.cdiv(B, bm), triton.cdiv(H, bn))
+        meta = dict(XT=_TL_DTYPES[Wx.dtype], TT=_TL_DTYPES[U.dtype], EXTRA=bool(online_extras),
+                    BM=bm, BN=bn, num_warps=warps)
 
-    def loop():
-        for t in range(T):
-            _mm32_into(ybuf[t % 2], rt, g)
-            _step_fwd_tab[grid](tab, g, entry["params"], *st, ybuf[(t + 1) % 2],
-                                B, T, H, t, **meta)
+        def loop(count):
+            for t in range(count):
+                if not fused:
+                    _mm32_into(ybuf[t % 2], rt, g)
+                _step_fwd_tab[grid](tab, entry["step"], g, entry["params"], *st, ybuf[(t + 1) % 2],
+                                    B, T, H, t, wx_st, wgx_st,
+                                    YCurrent=ybuf[t % 2] if fused else None, W=rec if fused else None,
+                                    BK=32 if fused else 0, IP=_input_precision(rdt), **meta)
 
     with torch.cuda.device(dev):
-        if fresh or entry["graph"] is None:
-            loop()  # this call's result; compiles every step specialization
-        else:
-            entry["graph"].replay()
+        _replay_step_chunks(entry, 0, T, loop)
         final = [value.clone() for value in st]
         _serialize_end(dev)
         if fresh:
-            entry["graph"] = _capture(loop)
             _remember_graph(key, entry)
     return final
 
 
-def _stepwise_forward(Wx, Wgx, recurrent, packed, b0, e0, c0, U, tapes, extras, online_extras):
+def _stepwise_forward(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0, c0, U, tapes, extras, online_extras):
+    if Wgx.data_ptr() % 16 != 0:
+        Wgx = Wgx.contiguous()
+        wgx_st = int(Wgx.shape[-1])
+    if Wx.data_ptr() % 16 != 0:
+        Wx = Wx.contiguous()
+        wx_st = int(Wx.shape[-1])
     if _step_graph_usable(Wx, Wgx, U, *tapes, *extras):
-        return _stepwise_forward_graphed(Wx, Wgx, recurrent, packed, b0, e0, c0, U, tapes,
+        return _stepwise_forward_graphed(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0, c0, U, tapes,
                                          extras, online_extras)
     B, T, H = Wx.shape
+    fused = _fused_stepwise_enabled()
+    if not fused and Wx.is_cuda and _native_stepwise_selected(Wx, tuned=not online_extras):
+        from .cuda_ext import load_cuda_ext
+
+        ext = load_cuda_ext(Wx.device)
+        if ext is not None and hasattr(ext, "launch_core_stepwise_fwd_cuda"):
+            finals = [torch.empty((B, H), device=Wx.device, dtype=torch.float32) for _ in range(3)]
+            allow_tf32 = torch.get_float32_matmul_precision() != "highest"
+            if ext.launch_core_stepwise_fwd_cuda(
+                Wx, Wgx, int(wx_st), int(wgx_st), recurrent, packed, b0, e0, c0,
+                U, list(tapes), finals, list(extras), bool(online_extras), bool(allow_tf32),
+            ):
+                return finals
     st = [b0.clone(), e0.clone(), c0.clone()]
-    rt = recurrent.t().contiguous() if recurrent.dtype == torch.float32 else recurrent.t()
+    # Keep the recurrent weight in the same layout as the native GEMM. A
+    # materialized FP32 transpose can round a preactivation to a gate boundary.
+    rt = None if fused else recurrent.t()
     ybuf = [torch.empty((B, H), device=Wx.device, dtype=recurrent.dtype) for _ in range(2)]
     ybuf[0].copy_(torch.tanh(Wx[:, 0].float() + st[0]))
-    bm, bn, warps = _STEP_FWD
+    bm, bn, warps = _stepwise_tile(Wx, _STEP_FWD, tuned=not online_extras)
+    precision = _input_precision(recurrent.dtype)
     grid = (triton.cdiv(B, bm), triton.cdiv(H, bn))
     with torch.cuda.device(Wx.device):
         for t in range(T):
-            g = _mm32(ybuf[t % 2], rt)
+            g = None if fused else _mm32(ybuf[t % 2], rt)
             _step_fwd[grid](g, Wx, Wgx, packed, *st, ybuf[(t + 1) % 2], U, *tapes, *extras,
-                            B, T, H, t, EXTRA=bool(online_extras), BM=bm, BN=bn,
-                            num_warps=warps)
+                            B, T, H, t, wx_st, wgx_st, EXTRA=bool(online_extras), BM=bm, BN=bn,
+                            YCurrent=ybuf[t % 2] if fused else None, W=recurrent if fused else None,
+                            BK=32 if fused else 0, IP=precision, num_warps=warps)
     return st
+
+
+def _dtype_code(dt: torch.dtype) -> int:
+    if dt == torch.float32:
+        return 0
+    if dt == torch.bfloat16:
+        return 1
+    if dt == torch.float16:
+        return 2
+    return -1
 
 
 def _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression, initial_b,
                                initial_c, gptrs, flags, recurrent, packed, gb, ge, gc, gWx,
-                               gWgx, day):
+                               gWgx, day, gua_st):
     B, T, H = plasticity.shape
     dev = U.device
-    bm, bn, warps = _STEP_BWD
-    nb, nu = triton.cdiv(B, bm), triton.cdiv(H, bn)
+    fused = _fused_stepwise_enabled()
     gdt = tuple(value.dtype for value in gptrs)
-    key = ("bwd", dev.index, B, T, H, U.dtype, gWx.dtype, recurrent.dtype, gdt, tuple(flags),
-           _STEP_BWD)
+    rdt = recurrent.dtype
+    from .cuda_ext import load_cuda_ext
+
+    ext = load_cuda_ext(dev) if not fused and _native_stepwise_selected(plasticity) else None
+    grad_codes = [(_dtype_code(dt) if fl else -1) for dt, fl in zip(gdt, flags)]
+    use_cpp = (
+        ext is not None
+        and hasattr(ext, "launch_core_stepwise_bwd_tab_cuda")
+        and all((not fl) or code >= 0 for fl, code in zip(flags, grad_codes))
+    )
+    tile = _stepwise_tile(plasticity, _STEP_BWD, tuned=not use_cpp)
+    bm, bn, warps = tile
+    nb, nu = triton.cdiv(B, bm), triton.cdiv(H, bn)
+    allow_tf32 = torch.get_float32_matmul_precision() != "highest"
+    key = ("bwd", dev.index, B, T, H, gua_st, U.dtype, gWx.dtype, rdt, gdt, tuple(flags),
+           "cpp" if use_cpp else ("fused" if fused else "gemm", tile),
+           allow_tf32 if rdt == torch.float32 else True)
     entry = _STEP_GRAPHS.get(key)
     fresh = entry is None
     if fresh:
         f32 = dict(device=dev, dtype=torch.float32)
+        rec_shape = recurrent.t().shape if fused else (
+            recurrent.shape if use_cpp or rdt == torch.float32 else recurrent.t().shape
+        )
         entry = {
-            "rec": _shared_operand(dev, recurrent.shape, recurrent.dtype),
+            "rec": _shared_operand(dev, rec_shape, rdt),
             "params": torch.empty_like(packed),
             "g3": [torch.empty((B, H), **f32) for _ in range(3)],
             "gyp": torch.empty((B, H), **f32),
             "gbp": torch.empty((B, H), **f32),
             "adj": torch.empty((B, H), **f32),
             "dout": torch.empty((B, 2 * H), device=dev, dtype=recurrent.dtype),
+            "dout_next": torch.empty((B, 2 * H), device=dev, dtype=recurrent.dtype) if fused else None,
             "ppart": torch.empty((nb, 16, H), **f32),
             "spart": torch.empty((nb * nu, 3), **f32),
             "tab": torch.empty(18, device=dev, dtype=torch.int64),
-            "graph": None,
+            "step": torch.empty((), device=dev, dtype=torch.int32),
+            "graphs": {},
         }
     rec, g3, tab = entry["rec"], entry["g3"], entry["tab"]
     gyp, gbp, adj, dout = entry["gyp"], entry["gbp"], entry["adj"], entry["dout"]
     ppart, spart = entry["ppart"], entry["spart"]
     _serialize_begin(dev)
-    rec.copy_(recurrent)
+    if fused:
+        rec.copy_(recurrent.t())
+    elif use_cpp:
+        rec.copy_(recurrent)
+    else:
+        rec.copy_(recurrent if rdt == torch.float32 else recurrent.t())
+        rec_mm = rec if rdt == torch.float32 else rec.t()
     entry["params"].copy_(packed)
     for buf, value in zip(g3, (gb, ge, gc)):
         buf.copy_(value)
@@ -1337,24 +1565,57 @@ def _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression
         buf.zero_()
     _point_table(tab, (U, e_tape, c_tape, s_tape, plasticity, expression, initial_b, initial_c,
                        *gptrs, gWx, gWgx, day))
-    meta = dict(TT=_TL_DTYPES[U.dtype], GT=_TL_DTYPES[gWx.dtype],
-                **{f"D{i}": _TL_DTYPES[d] for i, d in enumerate(gdt)},
-                HAS_GU=flags[0], HAS_GNOV=flags[1], HAS_GP=flags[2], HAS_GAY=flags[3],
-                HAS_GWR=flags[4], HAS_GEO=flags[5], HAS_GCO=flags[6],
-                BM=bm, BN=bn, num_warps=warps)
+    if use_cpp:
+        def step0():
+            if not ext.launch_core_stepwise_bwd_tab_cuda(
+                tab, entry["step"], entry["params"], g3, gyp, gbp, adj, dout, ppart, spart, rec,
+                int(B), int(T), int(H), 1, int(nu), int(gua_st),
+                U.dtype, gWx.dtype, grad_codes, False, bool(allow_tf32),
+            ):
+                raise RuntimeError("C++ stepwise backward initial step failed")
 
-    def loop():
-        for i in range(T):
-            _step_bwd_tab[(nb, nu)](tab, entry["params"], *g3, gyp, gbp, adj, dout, ppart, spart,
-                                    B, T, H, T - 1 - i, nu, FINISH=i > 0, **meta)
-            _mm32_into(dout, rec, adj)
+        def loop(count):
+            if not ext.launch_core_stepwise_bwd_tab_cuda(
+                tab, entry["step"], entry["params"], g3, gyp, gbp, adj, dout, ppart, spart, rec,
+                int(B), int(T), int(H), int(count), int(nu), int(gua_st),
+                U.dtype, gWx.dtype, grad_codes, True, bool(allow_tf32),
+            ):
+                raise RuntimeError("C++ stepwise backward chunk launch failed")
+    else:
+        meta = dict(TT=_TL_DTYPES[U.dtype], GT=_TL_DTYPES[gWx.dtype],
+                    **{f"D{i}": _TL_DTYPES[d] for i, d in enumerate(gdt)},
+                    HAS_GU=flags[0], HAS_GNOV=flags[1], HAS_GP=flags[2], HAS_GAY=flags[3],
+                    HAS_GWR=flags[4], HAS_GEO=flags[5], HAS_GCO=flags[6],
+                    BM=bm, BN=bn, num_warps=warps)
+
+        buffers = (dout, entry["dout_next"])
+        precision = _input_precision(rdt)
+
+        def step(i, finish):
+            inbound = buffers[i % 2] if fused and finish else None
+            outbound = buffers[(i + 1) % 2] if fused and finish else dout
+            _step_bwd_tab[(nb, nu)](
+                tab, entry["step"], entry["params"], *g3, gyp, gbp, adj, outbound, ppart, spart,
+                B, T, H, i, nu, gua_st, FINISH=finish, DIn=inbound, Wt=rec if fused else None,
+                BK=32 if fused else 0, IP=precision, **meta,
+            )
+            if not fused:
+                _mm32_into(dout, rec_mm, adj)
+
+        def step0():
+            step(0, False)
+
+        def loop(count):
+            for i in range(count):
+                step(i, True)
 
     with torch.cuda.device(dev):
-        if fresh or entry["graph"] is None:
-            loop()
-        else:
-            entry["graph"].replay()
-        # Finish step 0: its adjoint feeds the initial-budget gradient.
+        # The first reverse step has no previous output gradient to finish.
+        entry["step"].zero_()
+        step0()
+        _replay_step_chunks(entry, 1, T, loop)
+        if fused:
+            _mm32_into(buffers[(T - 1) % 2], rec.t(), adj)
         y0 = U[:, 0, :H].float()
         gpre = (gyp + adj) * (1.0 - y0 * y0)
         gb.copy_(gbp + gpre)
@@ -1364,37 +1625,61 @@ def _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression
         result = ppart.sum(0), spart.sum(0)
         _serialize_end(dev)
         if fresh:
-            entry["graph"] = _capture(loop)
             _remember_graph(key, entry)
     return result
 
 
 def _stepwise_backward(U, e_tape, c_tape, s_tape, plasticity, expression, initial_b, initial_c,
-                       gptrs, flags, recurrent, packed, gb, ge, gc, gWx, gWgx, day):
+                       gptrs, flags, recurrent, packed, gb, ge, gc, gWx, gWgx, day, gua_st):
     if _step_graph_usable(U, e_tape, c_tape, s_tape, plasticity, expression, initial_b,
-                          initial_c, *gptrs, gWx, gWgx, day):
+                          initial_c, *gptrs, gWx, gWgx):
         return _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression,
                                           initial_b, initial_c, gptrs, flags, recurrent, packed,
-                                          gb, ge, gc, gWx, gWgx, day)
+                                          gb, ge, gc, gWx, gWgx, day, gua_st)
     B, T, H = plasticity.shape
     dev = U.device
-    bm, bn, warps = _STEP_BWD
+    fused = _fused_stepwise_enabled()
+    if not fused and U.is_cuda and _native_stepwise_selected(plasticity):
+        from .cuda_ext import load_cuda_ext
+
+        ext = load_cuda_ext(dev)
+        if ext is not None and hasattr(ext, "launch_core_stepwise_bwd_cuda"):
+            pacc_out = torch.empty((16, H), device=dev, dtype=torch.float32)
+            ssum_out = torch.empty((3,), device=dev, dtype=torch.float32)
+            allow_tf32 = torch.get_float32_matmul_precision() != "highest"
+            if ext.launch_core_stepwise_bwd_cuda(
+                U, e_tape, c_tape, s_tape, plasticity, expression, initial_b, initial_c,
+                list(gptrs), [bool(f) for f in flags], recurrent, packed,
+                gb, ge, gc, gWx, gWgx, day, pacc_out, ssum_out,
+                int(gua_st), bool(allow_tf32),
+            ):
+                return pacc_out, ssum_out
+    bm, bn, warps = _stepwise_tile(plasticity, _STEP_BWD)
     nb, nu = triton.cdiv(B, bm), triton.cdiv(H, bn)
     gyp = torch.zeros((B, H), device=dev, dtype=torch.float32)
     gbp = torch.zeros_like(gyp)
-    adj = torch.zeros_like(gyp)
+    adj = None
     dout = torch.empty((B, 2 * H), device=dev, dtype=recurrent.dtype)
+    buffers = (dout, torch.empty_like(dout) if fused else dout)
+    wt = recurrent.t().contiguous() if fused or recurrent.dtype != torch.float32 else None
+    rec_mm = recurrent if wt is None else wt.t()
+    precision = _input_precision(recurrent.dtype)
     ppart = torch.zeros((nb, 16, H), device=dev, dtype=torch.float32)
     spart = torch.zeros((nb * nu, 3), device=dev, dtype=torch.float32)
     with torch.cuda.device(dev):
         for i in range(T):
             t = T - 1 - i
             _step_bwd[(nb, nu)](U, e_tape, c_tape, s_tape, plasticity, expression, initial_b,
-                                initial_c, *gptrs, packed, gb, ge, gc, gyp, gbp, adj, dout,
-                                gWx, gWgx, day, ppart, spart, B, T, H, t, nu, *flags,
-                                FINISH=i > 0, BM=bm, BN=bn, num_warps=warps)
-            adj = _mm32(dout, recurrent)
-    # Finish step 0: its adjoint feeds the initial-budget gradient.
+                                initial_c, *gptrs, packed, gb, ge, gc, gyp, gbp, adj, buffers[i % 2],
+                                gWx, gWgx, day, ppart, spart, B, T, H, t, nu, gua_st, *flags,
+                                FINISH=i > 0, BM=bm, BN=bn,
+                                DIn=buffers[(i - 1) % 2] if fused and i > 0 else None,
+                                Wt=wt if fused else None, BK=32 if fused else 0, IP=precision,
+                                num_warps=warps)
+            if not fused:
+                adj = _mm32(dout, rec_mm)
+        if fused:
+            adj = _mm32(buffers[(T - 1) % 2], rec_mm)
     y0 = U[:, 0, :H].float()
     gpre = (gyp + adj) * (1.0 - y0 * y0)
     gb.copy_(gbp + gpre)
@@ -1437,26 +1722,42 @@ def persistent_forward_tapes(
     """
     B, T, H = Wx.shape
     dev = Wx.device
-    Wx = Wx.contiguous()
-    Wgx = Wgx.contiguous()
+    Wx, wx_st = _uniform_3d(Wx)
+    Wgx, wgx_st = _uniform_3d(Wgx)
     recurrent = recurrent.contiguous()
     packed = pack_core_params(params)
     b0, e0, c0 = (value.to(device=dev, dtype=torch.float32).contiguous() for value in state)
     U = torch.empty((B, T, 2 * H), device=dev, dtype=tape_dtype)
     tapes = [torch.empty((B, T, H), device=dev, dtype=tape_dtype) for _ in range(7)]
     ybuf = torch.empty((2, B, H), device=dev, dtype=recurrent.dtype)
-    counter = torch.zeros(1, device=dev, dtype=torch.int32)
     if online_extras:
         extras = [torch.empty((B, T, H), device=dev, dtype=torch.float32) for _ in range(6)]
     else:
         extras = [ybuf] * 6  # never touched: EXTRA is a constexpr
-    stepwise = _stepwise_selected(Wx) if route is None else route == "stepwise"
+    use_ws = _ws_selected(Wx) if route is None else route == "weight_stationary"
+    if use_ws and Wx.dtype == tape_dtype and Wgx.dtype == tape_dtype:
+        from .cuda_ext import load_cuda_ext
+
+        ext = load_cuda_ext(dev)
+        if ext is not None:
+            final = [torch.empty((B, H), device=dev, dtype=torch.float32) for _ in range(3)]
+            if ext.launch_core_ws_fwd_cuda(
+                Wx, Wgx, recurrent, packed, b0, e0, c0, ybuf, U, tapes, final, extras,
+                bool(online_extras)
+            ):
+                if online_extras:
+                    return (U, *tapes, *final, *extras)
+                return (U, *tapes, *final)
+    stepwise = _stepwise_selected(Wx) if route is None else (
+        route == "stepwise" or (use_ws and not _persistent_grid_allowed(Wx))
+    )
     if stepwise:
-        final = _stepwise_forward(Wx, Wgx, recurrent, packed, b0, e0, c0, U, tapes, extras,
+        final = _stepwise_forward(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0, c0, U, tapes, extras,
                                   online_extras)
         if online_extras:
             return (U, *tapes, *final, *extras)
         return (U, *tapes, *final)
+    counter = torch.zeros(1, device=dev, dtype=torch.int32)
     cfg = _layout(B, H, dev, recurrent.dtype)
     meta = dict(BM=cfg["BM"], BN=cfg["BN"], BK=cfg["BK"], IP=_input_precision(recurrent.dtype),
                 EXTRA=bool(online_extras), num_warps=cfg["W"], num_stages=cfg["S"])
@@ -1465,14 +1766,14 @@ def persistent_forward_tapes(
         _core_fwd_single[(cfg["P"],)](
             Wx, Wgx, recurrent, packed, b0, e0, c0, ybuf, counter,
             U, *tapes, *final, *extras,
-            B, T, H, cfg["P"], cfg["n_units"], **meta,
+            B, T, H, cfg["P"], cfg["n_units"], wx_st, wgx_st, **meta,
         )
     else:
         final = [b0.clone(), e0.clone(), c0.clone()]
         _core_fwd_general[(cfg["P"],)](
             Wx, Wgx, recurrent, packed, *final, ybuf, counter,
             U, *tapes, *extras,
-            B, T, H, cfg["P"], cfg["n_units"], cfg["n_batch"], **meta,
+            B, T, H, cfg["P"], cfg["n_units"], cfg["n_batch"], wx_st, wgx_st, **meta,
         )
     if online_extras:
         return (U, *tapes, *final, *extras)
@@ -1502,21 +1803,39 @@ def persistent_backward(
         gptrs.append(dummy if value is None else value.contiguous())
     packed = pack_core_params(params)
     gb, ge, gc = (value.to(device=dev, dtype=torch.float32).contiguous().clone() for value in final_grads)
+    gWx = torch.empty((B, T, H), device=dev, dtype=out_dtype)
+    gua = torch.empty((B, T, 2 * H), device=dev, dtype=out_dtype)
+    gWgx = gua[:, :, :H]
+    day = gua[:, :, H:]
+    gua_st = 2 * H
+    if _ws_selected(plasticity):
+        from .cuda_ext import load_cuda_ext
+
+        ext = load_cuda_ext(dev)
+        if ext is not None:
+            recurrent_t = recurrent.t().contiguous()
+            dbuf = torch.empty((2, B, 2 * H), device=dev, dtype=recurrent.dtype)
+            pacc = torch.zeros((16, H), device=dev, dtype=torch.float32)
+            ssum = torch.zeros((3,), device=dev, dtype=torch.float32)
+            grads_f32 = [
+                dummy if not f else g.to(torch.float32).contiguous()
+                for f, g in zip(flags, gptrs)
+            ]
+            if ext.launch_core_ws_bwd_cuda(
+                U, e_tape, c_tape, s_tape, plasticity, expression,
+                initial_b, initial_c, grads_f32, flags, recurrent_t, packed,
+                gb, ge, gc, dbuf, gWx, gua, pacc, ssum
+            ):
+                return gWx, gWgx, day, pacc, ssum, gb, ge, gc
     if _stepwise_selected(plasticity):
-        gWx = torch.empty((B, T, H), device=dev, dtype=out_dtype)
-        gWgx = torch.empty_like(gWx)
-        day = torch.empty_like(gWx)
         pacc, ssum = _stepwise_backward(U, e_tape, c_tape, s_tape, plasticity, expression,
                                         initial_b, initial_c, gptrs, flags,
                                         recurrent.contiguous(), packed, gb, ge, gc, gWx, gWgx,
-                                        day)
+                                        day, gua_st)
         return gWx, gWgx, day, pacc, ssum, gb, ge, gc
     recurrent_t = recurrent.t().contiguous()  # [H, 2H]: contiguous K for the reverse product
     dbuf = torch.empty((2, B, 2 * H), device=dev, dtype=recurrent.dtype)
     counter = torch.zeros(1, device=dev, dtype=torch.int32)
-    gWx = torch.empty((B, T, H), device=dev, dtype=out_dtype)
-    gWgx = torch.empty_like(gWx)
-    day = torch.empty_like(gWx)
     cfg = _layout(B, H, dev, recurrent.dtype)
     meta = dict(BM=cfg["BM"], BN=cfg["BN"], BK=cfg["BK"], IP=_input_precision(recurrent.dtype),
                 num_warps=cfg["W"], num_stages=cfg["S"])
@@ -1527,7 +1846,7 @@ def persistent_backward(
             U, e_tape, c_tape, s_tape, plasticity, expression, initial_b, initial_c,
             *gptrs, recurrent_t, packed, gb, ge, gc, dbuf, counter,
             gWx, gWgx, day, ppart, spart,
-            B, T, H, cfg["P"], cfg["n_units"], *flags, **meta,
+            B, T, H, cfg["P"], cfg["n_units"], gua_st, *flags, **meta,
         )
         pacc = ppart.sum(0)
     else:
@@ -1538,6 +1857,6 @@ def persistent_backward(
             U, e_tape, c_tape, s_tape, plasticity, expression, initial_b, initial_c,
             *gptrs, recurrent_t, packed, gb, ge, gc, gyp, gbp, dbuf, counter,
             gWx, gWgx, day, pacc, spart,
-            B, T, H, cfg["P"], cfg["n_units"], cfg["n_batch"], *flags, **meta,
+            B, T, H, cfg["P"], cfg["n_units"], cfg["n_batch"], gua_st, *flags, **meta,
         )
     return gWx, gWgx, day, pacc, spart.sum(0), gb, ge, gc

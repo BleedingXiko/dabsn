@@ -9,10 +9,9 @@ candidate once on synthetic inputs of that bucket's shape, dtype and precision
 fastest, and caches the choice in memory and on disk
 (``~/.cache/dabsn/autotune.json``, keyed by GPU, torch and Triton versions).
 
-Never measures while a CUDA graph captures, under ``torch.compile``, or under
-``torch.distributed`` (every rank must take the same route; the measured
-thresholds apply there). ``DABSN_AUTOTUNE=0`` disables it; any explicit route
-variable still wins.
+Never measures while a CUDA graph captures, under ``torch.compile``, or in a
+distributed forward. Distributed jobs use the common defaults or a cache
+explicitly shared at a rendezvous before the model runs.
 """
 
 from __future__ import annotations
@@ -28,6 +27,15 @@ import torch
 _LOCK = threading.Lock()
 _CACHE: dict[str, str] | None = None
 _FAILED: set[str] = set()
+_DIST_CACHE: tuple[object, dict[str, str]] | None = None
+
+
+def _dist_active() -> bool:
+    return (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    )
 
 
 def enabled() -> bool:
@@ -66,37 +74,52 @@ def _save() -> None:
     try:
         path = _path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(_CACHE, sort_keys=True))
         tmp.replace(path)
     except Exception:  # read-only home etc.: in-memory cache only
         pass
 
 
+def synchronize_distributed_cache() -> None:
+    """Publish rank zero's measured choices once, before running the model.
+
+    All ranks in the default process group must call this at the same point.
+    A rank visiting a new shape in forward must never initiate a collective.
+    """
+    global _DIST_CACHE
+    if (not _dist_active() or not enabled()
+            or os.environ.get("DABSN_AUTOTUNE_DISTRIBUTED", "1") != "1"):
+        return
+    group = torch.distributed.group.WORLD
+    box = [dict(_load()) if torch.distributed.get_rank() == 0 else None]
+    torch.distributed.broadcast_object_list(box, src=0)
+    assert isinstance(box[0], dict)
+    _DIST_CACHE = (group, box[0])
+
+
 def measurable(device: torch.device) -> bool:
-    if not enabled() or device.type != "cuda":
+    if not enabled() or device.type != "cuda" or _dist_active():
         return False
     if torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
-        return False
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
         return False
     return True
 
 
-def cached(key: str, device: torch.device) -> str | None:
-    if not enabled():
+def cached(key: str | tuple, device: torch.device) -> str | None:
+    if not enabled() or device.type != "cuda":
         return None
-    return _load().get(f"{_environment(device)}|{key}")
-
-
-def choose(key: str, device: torch.device, candidates: dict[str, Callable[[], None]]) -> str | None:
-    """Fastest candidate name for ``key`` (cached), or None when it cannot be
-    measured now (capture, compile, distributed, a failure) and is not cached."""
     full = f"{_environment(device)}|{key}"
-    with _LOCK:
-        hit = _load().get(full)
-    if hit is not None or not measurable(device) or full in _FAILED:
-        return hit
+    if _dist_active():
+        shared = _DIST_CACHE
+        if (shared is None or shared[0] is not torch.distributed.group.WORLD
+                or os.environ.get("DABSN_AUTOTUNE_DISTRIBUTED", "1") != "1"):
+            return None
+        return shared[1].get(full)
+    return _load().get(full)
+
+
+def _measure_local(device: torch.device, candidates: dict[str, Callable[[], None]]) -> str | None:
     timings: dict[str, float] = {}
     stream = torch.cuda.current_stream(device)
     with torch.cuda.device(device):
@@ -118,9 +141,30 @@ def choose(key: str, device: torch.device, candidates: dict[str, Callable[[], No
                 torch.cuda.synchronize(device)
                 continue
     if not timings:
+        return None
+    return min(timings, key=timings.get)
+
+
+def choose(key: str | tuple, device: torch.device,
+           candidates: dict[str, Callable[[], None]]) -> str | None:
+    """Fastest candidate name for ``key`` (cached), or None when it cannot be
+    measured now (capture, compile, failure) and is not cached.
+
+    Distributed callers can read a cache published before forward."""
+    if not enabled() or device.type != "cuda":
+        return None
+    hit = cached(key, device)
+    if hit in candidates:
+        return hit
+    if not measurable(device):
+        return None
+    full = f"{_environment(device)}|{key}"
+    if full in _FAILED:
+        return None
+    winner = _measure_local(device, candidates)
+    if winner is None:
         _FAILED.add(full)
         return None
-    winner = min(timings, key=timings.get)
     with _LOCK:
         _load()[full] = winner
         _save()
@@ -135,9 +179,11 @@ def bucket(value: int) -> int:
 
 def reset() -> None:
     """Forget in-memory choices (tests)."""
-    global _CACHE
+    global _CACHE, _DIST_CACHE
     _CACHE = None
     _FAILED.clear()
+    _DIST_CACHE = None
 
 
-__all__ = ["bucket", "cached", "choose", "enabled", "measurable", "reset"]
+__all__ = ["bucket", "cached", "choose", "enabled", "measurable", "reset",
+           "synchronize_distributed_cache"]

@@ -458,7 +458,10 @@ def _online_layer_tensors(layer) -> list[Tensor]:
 
 
 def _online_state_tensors(state) -> list[Tensor]:
-    return [tensor for layer in state.layers for tensor in _online_layer_tensors(layer)]
+    tensors = [tensor for layer in state.layers for tensor in _online_layer_tensors(layer)]
+    if state.engram_suffix is not None:
+        tensors.append(state.engram_suffix)
+    return tensors
 
 
 def _online_state_from(template, tensors: Sequence[Tensor], **metadata):
@@ -487,12 +490,14 @@ def _online_state_from(template, tensors: Sequence[Tensor], **metadata):
             capacity_eligibility=capacity_eligibility,
             capacity_contract=layer.capacity_contract,
         ))
+    engram_suffix = None if template.engram_suffix is None else next(values)
     if next(values, None) is not None:
         raise RuntimeError("online static state has tensors the template does not hold")
     fields = dict(
         stream_policy=template.stream_policy,
         stream_ids=template.stream_ids,
         pending_reset_mask=template.pending_reset_mask,
+        engram_suffix=engram_suffix,
         chunk_position=template.chunk_position,
         accumulation_position=template.accumulation_position,
         temporal_chunk_size=template.temporal_chunk_size,
@@ -620,8 +625,8 @@ class GraphedOnlineStep:
         self._weight = torch.ones((), device=sample_inputs.device, dtype=torch.float32)
         self._loss_total = torch.zeros((), device=sample_inputs.device, dtype=torch.float32)
         self.parameters = [p for p in model.parameters() if p.requires_grad]
-        from .optimizer import capacity_sparse_parameters
-        sparse = set(capacity_sparse_parameters(model))
+        from .optimizer import sparse_training_parameters
+        sparse = set(sparse_training_parameters(model))
         self._dense = [p for p in self.parameters if p not in sparse]
         self._accumulators: dict[nn.Parameter, Tensor] = {}
         self._build(int(warmup_iters))

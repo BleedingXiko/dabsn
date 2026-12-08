@@ -65,7 +65,10 @@ packages = ["dabsn", "dabsn.kernels", "dabsn.reproductions", "dabsn.runtime"]
 version = {attr = "dabsn.__version__"}
 
 [tool.setuptools.package-data]
-dabsn = ["kernels/*.cpp"]
+dabsn = ["kernels/*.cpp", "kernels/*.cu"]
+
+[tool.setuptools.data-files]
+"share/doc/dabsn" = ["docs/THROUGHPUT.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

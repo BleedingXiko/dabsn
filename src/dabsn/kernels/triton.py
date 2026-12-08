@@ -165,11 +165,12 @@ def cuda_core_forward(
             return_cocktail=return_cocktail,
             return_final_state=return_final_state,
         )
+    from dabsn.core import project_core_inputs
+
     runtime = _runtime()
     hidden = int(core.hidden_dim)
     logit_saturation_decay = core.logit_saturation_decay.expand(hidden).contiguous()
-    projected = core.W(inputs).contiguous()
-    gate_projected = core.Wg(inputs).contiguous()
+    projected, gate_projected = project_core_inputs(core, inputs)
     requested_backend = os.environ.get("DABSN_CORE_BACKEND", "auto").lower()
     selected = select_core_backend(
         int(inputs.shape[0]),
@@ -279,12 +280,12 @@ def cuda_core_online_forward(core, inputs, initial_state, eligibility_state):
         raise TypeError("CUDA online core forward requires CUDA tensors")
     from dabsn.temporal_credit import CoreForwardResult, CoreOnlineTape
 
+    from dabsn.core import project_core_inputs
     from .online_forward import validate_online_forward_dtypes
 
     validate_online_forward_dtypes(core, inputs, initial_state)
     compute_dtype = torch.float32
-    projected = core.W(inputs).contiguous()
-    gate_projected = core.Wg(inputs).contiguous()
+    projected, gate_projected = project_core_inputs(core, inputs)
     selected = select_core_backend(
         int(inputs.shape[0]),
         int(core.hidden_dim),
@@ -496,8 +497,10 @@ def _registered_cuda_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
     # The pointer kernels address channel parameters with +h, not tensor strides.
     # In particular the public core passes logit_saturation_decay.expand(H),
     # whose zero stride must be materialized before the Triton launch.
-    inputs = tuple(value.contiguous() for value in inputs)
-    wx = inputs[0]
+    # Wx and Wgx may be strided [B, T, H] views of a fused [B, T, 2*H] projection;
+    # persistent_forward_tapes consumes their row stride directly without copying.
+    wx, wgx = inputs[0], inputs[1]
+    rest = tuple(value.contiguous() for value in inputs[2:])
     from .core_persistent import persistent_core_preferred, persistent_forward_tapes
 
     if persistent_core_preferred(wx):
@@ -506,11 +509,12 @@ def _registered_cuda_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
         # the activation dtype, FP32 state chain.
         from .core_persistent import recurrent_operand
 
-        recurrent = recurrent_operand(inputs[2], inputs[3], wx.dtype)
+        recurrent = recurrent_operand(rest[0], rest[1], wx.dtype)
         outputs = persistent_forward_tapes(
-            wx, inputs[1], recurrent, inputs[4:23], inputs[23:26], tape_dtype=wx.dtype
+            wx, wgx, recurrent, rest[2:21], rest[21:24], tape_dtype=wx.dtype
         )
         return (*outputs[:8], *(value.to(wx.dtype) for value in outputs[8:]))
+    inputs = (wx.contiguous(), wgx.contiguous(), *rest)
     requested = os.environ.get("DABSN_CORE_BACKEND", "auto").lower()
     selected = select_core_backend(
         int(wx.shape[0]),
@@ -529,7 +533,7 @@ def _registered_cuda_core_scan(*inputs: Tensor) -> tuple[Tensor, ...]:
         requested=requested,
         grad=bool(torch.is_grad_enabled()),
     )
-    if selected == "batched":
+    if selected == "batched" or wx.dtype == torch.float64:
         from .batched_runtime import _batched_forward_tapes
 
         return _batched_forward_tapes(*inputs)
@@ -583,7 +587,7 @@ def cuda_compact_three_way_read(
     # LSE-only saved state (see kernels/read_chunked.py). Same math and masks.
     from .read_chunked import admitted_three_way_read_chunked, chunked_read_supported
 
-    if chunked_read_supported(query, bank_keys):
+    if query.dtype == torch.float64 or chunked_read_supported(query, bank_keys):
         output = admitted_three_way_read_chunked(
             query,
             bank_keys,

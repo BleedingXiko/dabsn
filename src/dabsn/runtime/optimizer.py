@@ -1,4 +1,4 @@
-"""AdamW with a native SparseAdam boundary for Capacity row parameters."""
+"""AdamW with a native SparseAdam boundary for sparse row parameters."""
 from __future__ import annotations
 
 import weakref
@@ -67,12 +67,30 @@ def capacity_sparse_parameters(model: nn.Module) -> tuple[nn.Parameter, ...]:
     return tuple(result)
 
 
+def engram_sparse_parameters(model: nn.Module) -> tuple[nn.Parameter, ...]:
+    from ..engram import DABSNEngram
+
+    return tuple(module.table.weight for module in model.modules()
+                 if isinstance(module, DABSNEngram) and module.table.weight.requires_grad)
+
+
+def sparse_training_parameters(model: nn.Module) -> tuple[nn.Parameter, ...]:
+    return (*capacity_sparse_parameters(model), *engram_sparse_parameters(model))
+
+
+def empty_row_gradient(parameter: torch.Tensor) -> torch.Tensor:
+    return torch.sparse_coo_tensor(
+        parameter.new_empty((1, 0), dtype=torch.long), parameter.new_empty((0, *parameter.shape[1:])),
+        parameter.shape, is_coalesced=True, check_invariants=False,
+    )
+
+
 def as_row_sparse(gradient: torch.Tensor, touched_rows=None) -> torch.Tensor:
     """Coalesce COO rows or explicitly convert the ordinary BPTT dense result."""
     if gradient.is_sparse:
         result = gradient.coalesce()
         if result.sparse_dim() != 1:
-            raise ValueError("Capacity requires one sparse row dimension")
+            raise ValueError("sparse training requires one sparse row dimension")
         return result
     present = gradient.flatten(start_dim=1).ne(0).any(dim=1) if gradient.ndim > 1 else gradient.ne(0)
     if touched_rows is not None:
@@ -118,24 +136,50 @@ class CapacityTrainingOptimizer(torch.optim.Optimizer):
     def prepare_gradients(self):
         from ..kernels.capacity import finalize_capacity_gradients
         finalize_capacity_gradients(p for group in self.param_groups for p in group["params"])
+        model = self._model()
+        lookup_rows = set() if model is None else set(engram_sparse_parameters(model))
         for group in self.param_groups:
             if group["capacity_optimizer"] == "sparse_adam":
                 for parameter in group["params"]:
                     if parameter.grad is not None:
+                        if parameter in lookup_rows and not parameter.grad.is_sparse:
+                            raise RuntimeError("Engram requires sparse table gradients")
                         parameter.grad = as_row_sparse(parameter.grad, getattr(parameter, "_capacity_touched_rows", None))
-        model = self._model()
         if model is not None:
-            from ..capacity_distributed import synchronize_capacity_gradients
-            synchronize_capacity_gradients(model)
+            from ..capacity_distributed import synchronize_sparse_row_gradients
+            synchronize_sparse_row_gradients(model)
 
     def zero_grad(self, set_to_none=True):
         super().zero_grad(set_to_none=set_to_none)
         for group in self.param_groups:
             for parameter in group["params"]:
                 parameter.__dict__.pop("_capacity_synced_gradient", None)
+                parameter.__dict__.pop("_engram_synced_gradient", None)
                 touched = getattr(parameter, "_capacity_touched_rows", None)
                 if touched is not None:
                     touched.zero_()
+
+    @torch.no_grad()
+    def initialize_checkpoint_state(self) -> None:
+        """Allocate DCP's destination slots without a fake dense sparse-table gradient."""
+        if self.state or any(p.grad is not None for group in self.param_groups for p in group["params"]):
+            return
+        rates = [group["lr"] for group in self.param_groups]
+        try:
+            for group in self.param_groups:
+                lr = group["lr"]
+                group["lr"] = torch.zeros_like(lr) if isinstance(lr, torch.Tensor) else 0.0
+                sparse = group["capacity_optimizer"] == "sparse_adam"
+                for p in group["params"]:
+                    if p.requires_grad:
+                        p.grad = empty_row_gradient(p) if sparse else torch.zeros_like(p)
+            for child in (self.dense_optimizer, self.sparse_optimizer):
+                if child is not None:
+                    child.step()
+        finally:
+            for group, rate in zip(self.param_groups, rates):
+                group["lr"] = rate
+            self.zero_grad(set_to_none=True)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -167,7 +211,7 @@ def build_training_optimizer(
     (such as fused/foreach) apply only to the dense parameter groups.
     """
     parameters = model.parameters() if params is None else params
-    sparse_ids = {id(p) for p in capacity_sparse_parameters(model)}
+    sparse_ids = {id(p) for p in sparse_training_parameters(model)}
     if not sparse_ids:
         optimizer = torch.optim.AdamW(parameters, **adamw_options)
         from ..capacity_distributed import capacity_modules, synchronize_capacity_gradients

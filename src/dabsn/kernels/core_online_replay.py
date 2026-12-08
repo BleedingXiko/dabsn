@@ -65,7 +65,7 @@ def _vjp_a(
     SNb, SE, SX, SNov, SP, SNs, SW,
     r_nb, r_e, r_x, r_nov, r_p, r_ns, r_w,
     UgDiag, ADiag, Scalars,
-    GExpr, GGate, GBudget, Incoming, CoefW, CoefA, CoefG,
+    GUA, GWWg, GBudget, Incoming, CoefWG, CoefAU,
     ChanPart, ScalPart,
     R, H,
     HAS_NB: tl.constexpr, HAS_E: tl.constexpr, HAS_X: tl.constexpr, HAS_NOV: tl.constexpr,
@@ -120,8 +120,10 @@ def _vjp_a(
     g_gate_pre = g_gate * (open_ * hard_slope)
 
     idx = rows[:, None] * H + cols[None, :]
-    tl.store(GExpr + idx, g_expr, mask=mask)
-    tl.store(GGate + idx, g_gate_pre, mask=mask)
+    idx2 = rows[:, None] * (2 * H) + cols[None, :]
+    tl.store(GUA + idx2, g_gate_pre, mask=mask)
+    tl.store(GUA + idx2 + H, g_expr, mask=mask)
+    tl.store(GWWg + idx2 + H, g_gate_pre, mask=mask)
     tl.store(GBudget + idx, g_budget, mask=mask)
     tl.store(Incoming + idx * 3 + 1, g_energy, mask=mask)
     tl.store(Incoming + idx * 3 + 2, g_sat, mask=mask)
@@ -130,10 +132,13 @@ def _vjp_a(
     common = lam * energy
     ug_diag = tl.load(UgDiag + cols, mask=cols < H, other=0.0)[None, :]
     a_diag = tl.load(ADiag + cols, mask=cols < H, other=0.0)[None, :]
-    tl.store(CoefG + idx, common * expression * slope, mask=mask)
-    tl.store(CoefA + idx, common * gate, mask=mask)
-    tl.store(CoefW + idx, common * (1.0 - y * y) * (expression * slope * ug_diag + gate * a_diag),
-             mask=mask)
+    cg_val = common * expression * slope
+    ca_val = common * gate
+    cw_val = common * (1.0 - y * y) * (expression * slope * ug_diag + gate * a_diag)
+    tl.store(CoefWG + idx2, cw_val, mask=mask)
+    tl.store(CoefWG + idx2 + H, cg_val, mask=mask)
+    tl.store(CoefAU + idx2, ca_val, mask=mask)
+    tl.store(CoefAU + idx2 + H, cg_val, mask=mask)
 
     cmask = cols < H
     base = ChanPart + pr * 2 * H + cols
@@ -147,7 +152,7 @@ def _vjp_a(
 
 @triton.jit
 def _vjp_b(
-    Y, s_y, SY, r_y, Recurrent, GBudget, GYPre, Incoming,
+    Y, s_y, SY, r_y, Recurrent, GBudget, GWWg, Incoming,
     R, H,
     HAS_Y: tl.constexpr, BR: tl.constexpr, BC: tl.constexpr,
 ):
@@ -157,10 +162,11 @@ def _vjp_b(
     cols = pc * BC + tl.arange(0, BC)
     mask = (rows[:, None] < R) & (cols[None, :] < H)
     idx = rows[:, None] * H + cols[None, :]
+    idx2 = rows[:, None] * (2 * H) + cols[None, :]
     y = _ld(Y, rows, cols, s_y, mask, True)
     g_y = _ld(SY, rows, cols, r_y, mask, HAS_Y) + tl.load(Recurrent + idx, mask=mask, other=0.0)
     g_y_pre = g_y * (1.0 - y * y)
-    tl.store(GYPre + idx, g_y_pre, mask=mask)
+    tl.store(GWWg + idx2, g_y_pre, mask=mask)
     tl.store(Incoming + idx * 3, tl.load(GBudget + idx, mask=mask, other=0.0) + g_y_pre, mask=mask)
 
 
@@ -472,7 +478,16 @@ def _replay_mm(a: Tensor, b: Tensor, low: bool) -> Tensor:
     accumulation when ``low``."""
     if not low:
         return a @ b
-    return torch.mm(a.to(torch.bfloat16), b.to(torch.bfloat16), out_dtype=torch.float32)
+    ab = a.to(torch.bfloat16)
+    bb = b.to(torch.bfloat16)
+    if ab.is_cuda:
+        from .bmm16 import bmm16
+
+        return bmm16(ab.unsqueeze(0), bb.unsqueeze(0), op_dtype=torch.bfloat16).squeeze(0)
+    try:
+        return torch.mm(ab, bb, out_dtype=torch.float32)
+    except TypeError:
+        return torch.mm(ab.float(), bb.float())
 
 
 @torch.no_grad()
@@ -517,9 +532,11 @@ def core_online_replay_fused(core, tape, signal_grads: CoreSignalGrads, eligibil
     ug_diag = core.Ug.weight.detach().diagonal().float().contiguous()
     a_diag = core.A.weight.detach().diagonal().float().contiguous()
 
-    empty = lambda: torch.empty((batch, steps, H), device=dev, dtype=torch.float32)  # noqa: E731
-    g_expr, g_gate_pre, g_budget, g_y_pre = empty(), empty(), empty(), empty()
-    coef_w, coef_a, coef_g = empty(), empty(), empty()
+    g_ua = torch.empty((R, 2 * H), device=dev, dtype=torch.float32)
+    g_w_wg = torch.empty((R, 2 * H), device=dev, dtype=torch.float32)
+    g_budget = torch.empty((batch, steps, H), device=dev, dtype=torch.float32)
+    coef_wg = torch.empty((batch, steps, 2 * H), device=dev, dtype=torch.float32)
+    coef_au = torch.empty((batch, steps, 2 * H), device=dev, dtype=torch.float32)
     incoming = torch.empty((batch, steps, H, 3), device=dev, dtype=torch.float32)
     grid = (triton.cdiv(R, _ROWS), triton.cdiv(H, _COLS))
     chan_part = torch.empty((grid[0], 2, H), device=dev, dtype=torch.float32)
@@ -529,23 +546,18 @@ def core_online_replay_fused(core, tape, signal_grads: CoreSignalGrads, eligibil
         *(sig[n][0] for n in ("next_budget", "energy", "expression", "novelty", "plasticity", "saturation", "write")),
         *(sig[n][1] for n in ("next_budget", "energy", "expression", "novelty", "plasticity", "saturation", "write")),
         ug_diag, a_diag, scalars,
-        g_expr, g_gate_pre, g_budget, incoming, coef_w, coef_a, coef_g,
+        g_ua, g_w_wg, g_budget, incoming, coef_wg, coef_au,
         chan_part, scal_part,
         R, H,
         *(sig[n][2] for n in ("next_budget", "energy", "expression", "novelty", "plasticity", "saturation", "write")),
         BR=_ROWS, BC=_COLS, num_warps=4,
     )
-    flat = lambda value: value.reshape(R, H)  # noqa: E731
     low = online_operands() == "bf16"
-    if low:
-        recurrent = _replay_mm(flat(g_expr), core.A.weight.detach().float(), True)
-        recurrent.add_(_replay_mm(flat(g_gate_pre), core.Ug.weight.detach().float(), True))
-    else:
-        recurrent = torch.mm(flat(g_expr), core.A.weight.detach().float())
-        recurrent.addmm_(flat(g_gate_pre), core.Ug.weight.detach().float())
+    ua_cat = torch.cat((core.Ug.weight.detach().float(), core.A.weight.detach().float()), dim=0)
+    recurrent = _replay_mm(g_ua, ua_cat, low)
     y_rows, y_stride = tape_fields[3]
     _vjp_b[grid](
-        y_rows, y_stride, sig["y"][0], sig["y"][1], recurrent, g_budget, g_y_pre, incoming,
+        y_rows, y_stride, sig["y"][0], sig["y"][1], recurrent, g_budget, g_w_wg, incoming,
         R, H, HAS_Y=sig["y"][2], BR=_ROWS, BC=_COLS, num_warps=4,
     )
 
@@ -556,38 +568,50 @@ def core_online_replay_fused(core, tape, signal_grads: CoreSignalGrads, eligibil
     y = tape.y.to(dtype)
     x_flat = x.reshape(R, -1)
     y_flat = y.reshape(R, H)
+    w_wg_cat = torch.cat((core.W.weight.detach().float(), core.Wg.weight.detach().float()), dim=0)
+    d_w_wg = _replay_mm(g_w_wg.T, x_flat, low)
+    d_ug_a = _replay_mm(g_ua.T, y_flat, low)
     direct = {
         core.beta: chan[0],
         core.Wg.bias: chan[1],
         core.logit_alpha: scal[0].reshape_as(core.logit_alpha),
         core.log_lambda: scal[1].reshape_as(core.log_lambda),
         core.logit_saturation_decay: scal[2].reshape_as(core.logit_saturation_decay),
-        core.W.weight: _replay_mm(flat(g_y_pre).T, x_flat, low),
-        core.A.weight: _replay_mm(flat(g_expr).T, y_flat, low),
-        core.Wg.weight: _replay_mm(flat(g_gate_pre).T, x_flat, low),
-        core.Ug.weight: _replay_mm(flat(g_gate_pre).T, y_flat, low),
+        core.W.weight: d_w_wg[:H],
+        core.Wg.weight: d_w_wg[H:],
+        core.Ug.weight: d_ug_a[:H],
+        core.A.weight: d_ug_a[H:],
     }
-    if low:
-        input_gradient = _replay_mm(flat(g_y_pre), core.W.weight.detach().float(), True)
-        input_gradient.add_(_replay_mm(flat(g_gate_pre), core.Wg.weight.detach().float(), True))
-    else:
-        input_gradient = torch.mm(flat(g_y_pre), core.W.weight.detach().float())
-        input_gradient.addmm_(flat(g_gate_pre), core.Wg.weight.detach().float())
+    input_gradient = _replay_mm(g_w_wg, w_wg_cat, low)
 
     local, global_, local_gradient, global_gradient, jbb = core_trace_scan_analytic(
         core, tape, incoming, eligibility_state)
     weights = _budget_trace_weights(jbb, incoming[..., 0])
-    matrices = []
-    for parameter, initial, coefficient, inputs in (
-        (core.W.weight, eligibility_state.w_budget, coef_w, x),
-        (core.A.weight, eligibility_state.a_budget, coef_a, y),
-        (core.Wg.weight, eligibility_state.wg_budget, coef_g, x),
-        (core.Ug.weight, eligibility_state.ug_budget, coef_g, y),
-    ):
-        final, gradient = _contract_budget_trace(initial, coefficient, inputs, weights,
-                                                 low_operands=low)
-        matrices.append(final)
-        _add_gradient(gradients, parameter, gradient)
+    b_resp, f_mult, fut_resp, suf = weights
+    weights_2h = (
+        b_resp.repeat(1, 2),
+        f_mult.repeat(1, 2),
+        fut_resp.repeat(1, 1, 2),
+        suf.repeat(1, 1, 2),
+    )
+    w_wg_init = torch.cat((eligibility_state.w_budget, eligibility_state.wg_budget), dim=1)
+    a_ug_init = torch.cat((eligibility_state.a_budget, eligibility_state.ug_budget), dim=1)
+    w_wg_final, w_wg_grad = _contract_budget_trace(
+        w_wg_init, coef_wg, x, weights_2h, low_operands=low
+    )
+    a_ug_final, a_ug_grad = _contract_budget_trace(
+        a_ug_init, coef_au, y, weights_2h, low_operands=low
+    )
+    matrices = [
+        w_wg_final[:, :H].contiguous(),
+        a_ug_final[:, :H].contiguous(),
+        w_wg_final[:, H:].contiguous(),
+        a_ug_final[:, H:].contiguous(),
+    ]
+    _add_gradient(gradients, core.W.weight, w_wg_grad[:H])
+    _add_gradient(gradients, core.Wg.weight, w_wg_grad[H:])
+    _add_gradient(gradients, core.A.weight, a_ug_grad[:H])
+    _add_gradient(gradients, core.Ug.weight, a_ug_grad[H:])
     for index, name in enumerate(CORE_LOCAL_PARAMETER_NAMES):
         _add_gradient(gradients, core.get_parameter(name), local_gradient[:, index])
     for index, name in enumerate(CORE_GLOBAL_PARAMETER_NAMES):

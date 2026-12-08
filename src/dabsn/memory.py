@@ -160,6 +160,7 @@ class DABSNMemory:
     position: int = 0
     batch_size: int = 0
     fingerprint: dict[str, object] = field(default_factory=dict)
+    engram_suffix: Tensor | None = None
 
     @property
     def entries(self) -> int:
@@ -167,7 +168,10 @@ class DABSNMemory:
         return self.layers[0].entries if self.layers else 0
 
     def nbytes(self) -> int:
-        return sum(layer.nbytes() for layer in self.layers)
+        suffix = self.engram_suffix
+        return sum(layer.nbytes() for layer in self.layers) + (
+            0 if suffix is None else suffix.numel() * suffix.element_size()
+        )
 
     def to(self, device=None, dtype=None) -> "DABSNMemory":
         return DABSNMemory(
@@ -175,6 +179,7 @@ class DABSNMemory:
             position=self.position,
             batch_size=self.batch_size,
             fingerprint=dict(self.fingerprint),
+            engram_suffix=None if self.engram_suffix is None else self.engram_suffix.to(device=device),
         )
 
     def __repr__(self) -> str:  # pragma: no cover - display only
@@ -196,10 +201,11 @@ def fingerprint_of(model: DABSNSequenceLM) -> dict[str, object]:
         "residual": bool(model.residual),
         "mlp_ratio": model.mlp_ratio,
         "moe": model.backbone.moe_config,
+        **({"engram": model.engram.config.to_metadata()} if model.engram is not None else {}),
     }
 
 
-def _check_fingerprint(memory: DABSNMemory, model: DABSNSequenceLM) -> None:
+def _check_fingerprint(memory: DABSNMemory | PreparedDABSNMemory, model: DABSNSequenceLM) -> None:
     expected = fingerprint_of(model)
     if len(memory.layers) != 1:
         raise ValueError("memory must contain the state of one DABSN layer")
@@ -212,6 +218,10 @@ def _check_fingerprint(memory: DABSNMemory, model: DABSNSequenceLM) -> None:
         or features.shape != capacity.feature_shape(memory.batch_size)
     ):
         raise ValueError("Capacity memory features do not match the model")
+    if model.engram is not None:
+        model.engram.validate_suffix(memory.engram_suffix, memory.batch_size)
+    elif memory.engram_suffix is not None:
+        raise ValueError("memory contains an Engram suffix for a model without Engram")
     if not memory.fingerprint:
         return
     observed = dict(memory.fingerprint)
@@ -235,7 +245,7 @@ def _check_fingerprint(memory: DABSNMemory, model: DABSNSequenceLM) -> None:
 def _check_prepared_memory(memory: PreparedDABSNMemory, model: DABSNSequenceLM) -> None:
     if memory.format not in (PREPARED_FORMAT, PREPARED_CAPACITY_FORMAT):
         raise ValueError(f"unsupported prepared memory format {memory.format!r}")
-    _check_fingerprint(cast(DABSNMemory, memory), model)
+    _check_fingerprint(memory, model)
     identity = memory.layers[0].bank.identity.get("read_parameters")
     if identity != read_parameter_identity(model.backbone.layer.read):
         raise ValueError("prepared memory read parameters do not match the current model")
@@ -306,10 +316,52 @@ class _BankGrowth:
     def __init__(self, buffers: dict[str, Tensor], filled: int) -> None:
         self.buffers = buffers
         self.filled = int(filled)
+        self._decode_metadata: Tensor | None = None
+        self._decode_stamp: tuple[int, ...] = ()
+        self._decode_parameters: tuple[float, ...] = ()
+        self._decode_entries = 0
 
     @property
     def capacity(self) -> int:
         return int(self.buffers["write"].shape[1])
+
+    def append(self, chunk: dict[str, Tensor], steps: int, extend: bool) -> None:
+        if self._decode_metadata is not None and self._decode_stamp != self._versions():
+            self._decode_entries = 0
+        for key in BANK_FIELDS:
+            self.buffers[key][:, self.filled:self.filled + steps].copy_(chunk[key])
+        if extend:
+            self.filled += steps
+        if self._decode_metadata is not None:
+            self._decode_stamp = self._versions()
+
+    def _versions(self) -> tuple[int, ...]:
+        return tuple(self.buffers[key]._version for key in BANK_FIELDS)
+
+    def cpu_decode_metadata(self, extension, parameters: tuple[float, ...]) -> Tensor | None:
+        write = self.buffers["write"]
+        # Inference tensors have no version counter to detect caller edits.
+        if torch.is_inference(write):
+            return None
+        stamp = self._versions()
+        if self._decode_metadata is None:
+            self._decode_metadata = write.new_empty((*write.shape[:2], 7), dtype=torch.float32)
+        if self._decode_stamp != stamp or self._decode_parameters != parameters:
+            self._decode_entries = 0
+        if self._decode_entries < self.filled:
+            rows = slice(self._decode_entries, self.filled)
+            tags = torch.stack(
+                [self.buffers[f"{name}_mean"][:, rows].float()
+                 for name in ("energy", "saturation", "novelty", "plasticity")],
+                dim=-1,
+            )
+            extension.prepare_bank_decode_metadata_cpu(
+                write[:, rows], tags, self._decode_metadata[:, rows], parameters,
+            )
+            self._decode_entries = self.filled
+            self._decode_stamp = stamp
+            self._decode_parameters = parameters
+        return self._decode_metadata[:, :self.filled]
 
 
 def _append_bank(
@@ -329,10 +381,8 @@ def _append_bank(
     steps = int(chunk["write"].shape[1])
     growth = layer._growth
     if growth is not None and growth.filled == n and n + steps <= growth.capacity:
-        for key in BANK_FIELDS:
-            growth.buffers[key][:, n:n + steps].copy_(chunk[key])
+        growth.append(chunk, steps, extend)
         if extend:
-            growth.filled = n + steps
             return {key: buf[:, :n + steps] for key, buf in growth.buffers.items()}, growth
         return {key: buf[:, :n + steps] for key, buf in growth.buffers.items()}, None
     if not extend:
@@ -361,6 +411,7 @@ def _block_step(
     query_start: int | Tensor,
     bank_valid_mask: Tensor | None = None,
     static_width: bool = False,
+    cpu_decode_growth=None,
 ):
     """One block over ``inputs`` from carried state: core, read against the bank
     ``append(chunk)`` returns (carried entries then this chunk's), Capacity,
@@ -415,6 +466,11 @@ def _block_step(
         initial_long_state=long_state,
         return_long_state=True,
         _static_bank_width=static_width,
+        _cpu_decode_growth=None if cpu_decode_growth is None else cpu_decode_growth(),
+        _cpu_decode_query_means=None if cpu_decode_growth is None else (
+            chunk["energy_mean"], chunk["saturation_mean"],
+            chunk["novelty_mean"], chunk["plasticity_mean"],
+        ),
     )
     fused = y + block.read_gain * retrieved
     capacity = None
@@ -470,6 +526,7 @@ def _ingest_block(
         None if layer is None else layer.capacity,
         append,
         query_start=position,
+        cpu_decode_growth=(lambda: growth[0]) if inputs.device.type == "cpu" else None,
     )
     return hidden, LayerMemory(bank=bank, core=final_core, long=final_long, capacity=capacity,
                                _growth=growth[0])
@@ -551,12 +608,15 @@ def _run_prepared(
         )
     layer = memory.layers[0]
     position = memory.position
+    suffix = memory.engram_suffix
     outputs: list[Tensor] = []
     with torch.no_grad():
         for start, stop in _chunks(int(ids.shape[1]), chunk_size):
-            hidden = model.embed(ids[:, start:stop])
+            chunk = ids[:, start:stop]
+            hidden = model.embed(chunk)
             hidden, layer = _ingest_prepared_block(backbone.layer, hidden, layer, position)
             hidden = backbone._downstream(hidden, with_terms=False)
+            hidden, suffix = model._advance_engram(hidden, chunk, suffix)
             outputs.append(hidden)
             position += stop - start
     result = PreparedDABSNMemory(
@@ -565,6 +625,7 @@ def _run_prepared(
         batch_size=memory.batch_size,
         fingerprint=dict(memory.fingerprint),
         source_format=memory.source_format,
+        engram_suffix=suffix,
     )
     if not extend:
         result = memory
@@ -604,6 +665,7 @@ def _run(
         layer = memory.layers[0]
 
     position = memory.position
+    suffix = memory.engram_suffix
     outputs: list[Tensor] = []
     chunks = list(_chunks(int(ids.shape[1]), chunk_size))
     store = None
@@ -611,9 +673,11 @@ def _run(
         store = _BankStore((0 if layer is None else layer.entries) + int(ids.shape[1]))
     with torch.no_grad():
         for start, stop in chunks:
-            hidden = model.embed(ids[:, start:stop])
+            chunk = ids[:, start:stop]
+            hidden = model.embed(chunk)
             hidden, layer = _ingest_block(backbone.layer, hidden, layer, position, store, extend)
             hidden = backbone._downstream(hidden, with_terms=False)
+            hidden, suffix = model._advance_engram(hidden, chunk, suffix)
             outputs.append(hidden)
             position += stop - start
 
@@ -622,6 +686,7 @@ def _run(
         position=position,
         batch_size=int(ids.shape[0]),
         fingerprint=fingerprint_of(model),
+        engram_suffix=suffix,
     )
     if not extend and memory is not None:
         # Caller wanted a read-only query: hand back the memory they came in
@@ -724,6 +789,7 @@ class GraphedDecoder:
         self.long = [tuple(t.clone() for t in layer.long) for layer in memory.layers]
         self.caps = [None if layer.capacity is None else layer.capacity.clone()
                      for layer in memory.layers]
+        self.engram_suffix = None if memory.engram_suffix is None else memory.engram_suffix.clone()
         self.filled = torch.full((1,), entries, device=device, dtype=torch.int64)
         self.slots = torch.arange(self.capacity, device=device)
         self.ids = torch.zeros((self.batch, 1), device=device, dtype=torch.int64)
@@ -790,6 +856,8 @@ class GraphedDecoder:
             out.extend(long)
             if cap is not None:
                 out.append(cap)
+        if self.engram_suffix is not None:
+            out.append(self.engram_suffix)
         return out
 
     def _body(self) -> Tensor:
@@ -816,6 +884,9 @@ class GraphedDecoder:
         if cap is not None:
             cast(Tensor, self.caps[0]).copy_(cap)
         hidden = backbone._downstream(hidden, with_terms=False)
+        if self.engram_suffix is not None:
+            hidden, suffix = model._advance_engram(hidden, self.ids, self.engram_suffix)
+            self.engram_suffix.copy_(cast(Tensor, suffix))
         logits = model.project_sequence(hidden)
         self.filled.add_(1)
         return logits
@@ -846,7 +917,8 @@ class GraphedDecoder:
             for bufs, core, long, cap in zip(self.banks, self.core, self.long, self.caps)
         ]
         return DABSNMemory(layers=layers, position=n, batch_size=self.batch,
-                           fingerprint=dict(self.fingerprint))
+                           fingerprint=dict(self.fingerprint),
+                           engram_suffix=None if self.engram_suffix is None else self.engram_suffix.clone())
 
 
 def make_graphed_decoder(
@@ -913,13 +985,19 @@ class _BatchedDecodeState:
             None if layers[0].capacity is None else
             stack_field([cast(Tensor, layer.capacity) for layer in layers])
         )
+        self.engram_suffix = (None if model.engram is None else
+                              stack_field([cast(Tensor, memory.engram_suffix) for memory in memories]))
         self.filled = torch.tensor(self.lengths, device=self.device, dtype=torch.int64)
         self.slots = torch.arange(capacity, device=self.device)
 
     def tensors(self) -> tuple[Tensor, ...]:
         """State to restore after graph warmup and capture."""
         tensors = (self.filled, *self.core, *self.long)
-        return tensors if self.features is None else (*tensors, self.features)
+        if self.features is not None:
+            tensors = (*tensors, self.features)
+        if self.engram_suffix is not None:
+            tensors = (*tensors, self.engram_suffix)
+        return tensors
 
     def advance(self, ids: Tensor) -> Tensor:
         position = self.filled[:, None]
@@ -941,8 +1019,12 @@ class _BatchedDecodeState:
             destination.copy_(value)
         if self.features is not None:
             self.features.copy_(features)
+        hidden = backbone._downstream(hidden, with_terms=False)
+        if self.engram_suffix is not None:
+            hidden, suffix = self.model._advance_engram(hidden, ids, self.engram_suffix)
+            self.engram_suffix.copy_(cast(Tensor, suffix))
         self.filled.add_(1)
-        return self.model.project_sequence(backbone._downstream(hidden, with_terms=False))
+        return self.model.project_sequence(hidden)
 
     def unpack(self, steps: int) -> list[DABSNMemory]:
         memories = []
@@ -955,7 +1037,8 @@ class _BatchedDecodeState:
                 long=cast(tuple[Tensor, Tensor, Tensor], tuple(t[lane_slice].clone() for t in self.long)),
                 capacity=None if self.features is None else self.features[lane_slice].clone(),
             )
-            memories.append(DABSNMemory([layer], length, 1, dict(self.fingerprint)))
+            suffix = None if self.engram_suffix is None else self.engram_suffix[lane_slice].clone()
+            memories.append(DABSNMemory([layer], length, 1, dict(self.fingerprint), suffix))
         return memories
 
 
@@ -1093,6 +1176,7 @@ def _to_payload(memory: DABSNMemory) -> dict[str, object]:
         "position": int(memory.position),
         "batch_size": int(memory.batch_size),
         "fingerprint": memory.fingerprint,
+        **({"engram_suffix": _compact(memory.engram_suffix)} if memory.engram_suffix is not None else {}),
         "layers": [
             {
                 "bank": {k: _compact(v) for k, v in layer.bank.items()},
@@ -1155,11 +1239,15 @@ def _from_payload(payload: dict[str, object]) -> DABSNMemory:
     raw_fingerprint = payload.get("fingerprint") or {}
     if not isinstance(raw_fingerprint, Mapping):
         raise ValueError("memory payload fingerprint must be an object")
+    suffix = payload.get("engram_suffix")
+    if suffix is not None and (not isinstance(suffix, Tensor) or suffix.dtype != torch.long or suffix.ndim != 2):
+        raise ValueError("memory Engram suffix must be a two-dimensional int64 tensor")
     return DABSNMemory(
         layers=layers,
         position=int(cast(Any, payload["position"])),
         batch_size=int(cast(Any, payload["batch_size"])),
         fingerprint=dict(cast(Mapping[str, object], raw_fingerprint)),
+        engram_suffix=suffix,
     )
 
 
@@ -1222,6 +1310,7 @@ def prepare_for_inference(
         batch_size=memory.batch_size,
         fingerprint=dict(memory.fingerprint),
         source_format=CAPACITY_FORMAT if any(layer.capacity is not None for layer in memory.layers) else FORMAT,
+        engram_suffix=None if memory.engram_suffix is None else memory.engram_suffix.clone(),
     )
 
 

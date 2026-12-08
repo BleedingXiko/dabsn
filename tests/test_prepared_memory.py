@@ -253,6 +253,7 @@ def test_prepared_components_match_dense_equations_independently(active_componen
 
 
 def test_query_to_bank_content_score_runs_once_per_page(monkeypatch):
+    monkeypatch.setenv("DABSN_CPU_DECODE_READ", "0")
     model = _model()
     read = model.backbone.layer.read
     prepared = prepare_for_inference(model, ingest(model, _ids(10)), page_size=3)
@@ -289,9 +290,10 @@ def test_prepared_workspace_includes_simultaneously_live_accumulators():
     assert estimate["workspace_bytes_upper_bound"] >= 6 * 256 * 1024 * 4
 
 
-def test_prepared_read_does_not_score_unused_tail_capacity():
+def test_prepared_read_does_not_score_unused_tail_capacity(monkeypatch):
     from dabsn.prepared_memory import prepare_admitted_bank
 
+    monkeypatch.setenv("DABSN_CPU_DECODE_READ", "0")
     read = _model().backbone.layer.read
     raw = {"write": torch.randn(2, 17, 8)}
     for name in ("novelty_mean", "plasticity_mean", "energy_mean", "saturation_mean"):
@@ -422,6 +424,24 @@ def test_sparse_append_and_tiled_causal_queries_match_one_shot(page_size):
     torch.testing.assert_close(tiled, untiled, atol=2e-6, rtol=2e-5)
     assert bool(torch.isfinite(tiled).all())
     assert torch.equal(tiled[0, :2], torch.zeros_like(tiled[0, :2]))
+
+
+def test_paged_decode_rejects_converted_banks_with_double_norm_storage():
+    from dabsn.kernels.read_decode import paged_decode_layout_supported
+    from dabsn.prepared_memory import prepare_admitted_bank
+
+    raw = {"write": torch.randn(1, 33, 8, dtype=torch.float64)}
+    for name in ("novelty_mean", "plasticity_mean", "energy_mean", "saturation_mean"):
+        raw[name] = torch.rand(1, 33, dtype=torch.float64)
+    read = _model().double().backbone.layer.read
+    bank = prepare_admitted_bank(read, raw, page_size=16)
+    pages = tuple(page.to(dtype=torch.float32) for page in bank.pages)
+    assert pages[0].write.dtype == torch.float32
+    assert pages[0].inverse_write_norm.dtype == torch.float64
+    assert not paged_decode_layout_supported(pages)
+    for page in pages:
+        page.inverse_write_norm = page.inverse_write_norm.float()
+    assert paged_decode_layout_supported(pages)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA prepared-read parity gate")

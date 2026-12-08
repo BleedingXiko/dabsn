@@ -16,6 +16,67 @@ CapacityAddressMode: TypeAlias = Literal["auto", "flat", "product"]
 CapacityActivation: TypeAlias = Literal["tanh", "swiglu", "bounded_gate"]
 
 
+@dataclass(frozen=True)
+class EngramConfig:
+    """Size of the hashed n-gram tables and contextual gate for a sequence LM.
+
+    A table belongs to one head of one n-gram order. Supply one row count for
+    all tables, or one per table in order-major, head-minor order.
+    """
+
+    rows_per_head: int | tuple[int, ...]
+    embedding_dim: int
+    gate_dim: int
+    ngram_orders: tuple[int, ...] = (2, 3)
+    heads_per_order: int = 2
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        for name in ("embedding_dim", "gate_dim", "heads_per_order"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"engram.{name} must be a positive integer")
+        orders = tuple(self.ngram_orders)
+        if (not orders or any(type(order) is not int or order < 2 for order in orders)
+                or tuple(sorted(set(orders))) != orders):
+            raise ValueError("engram.ngram_orders must contain increasing, distinct orders of at least two")
+        object.__setattr__(self, "ngram_orders", orders)
+        rows = self.rows_per_head
+        if not isinstance(rows, int):
+            rows = tuple(rows)
+            object.__setattr__(self, "rows_per_head", rows)
+        sizes = self.table_sizes
+        if (len(sizes) != len(orders) * self.heads_per_order
+                or any(type(size) is not int or not 1 <= size <= 2**32 for size in sizes)):
+            raise ValueError("engram.rows_per_head must provide a valid row count for every table")
+        if type(self.seed) is not int or not 0 <= self.seed < 2**32:
+            raise ValueError("engram.seed must be an unsigned 32-bit integer")
+
+    @property
+    def table_sizes(self) -> tuple[int, ...]:
+        if isinstance(self.rows_per_head, int):
+            return (self.rows_per_head,) * (len(self.ngram_orders) * self.heads_per_order)
+        return self.rows_per_head
+
+    def to_metadata(self) -> dict[str, object]:
+        data = asdict(self)
+        data["ngram_orders"] = list(self.ngram_orders)
+        if isinstance(self.rows_per_head, tuple):
+            data["rows_per_head"] = list(self.rows_per_head)
+        return data
+
+
+EngramOption: TypeAlias = EngramConfig | Mapping[str, object] | None
+
+
+def coerce_engram_config(value: EngramOption) -> EngramConfig | None:
+    if value is None or isinstance(value, EngramConfig):
+        return value
+    if isinstance(value, Mapping):
+        return EngramConfig(**dict(value))
+    raise TypeError("engram must be None, an EngramConfig, or a configuration mapping")
+
+
 def _is_exact_power(n: int, base: int) -> bool:
     if n < 1:
         return False
@@ -304,9 +365,13 @@ class DABSNPretrainConfig:
     eligibility_lane_group_size: int | None = None
     capacity: CapacityOption = None
     tensor_parallel_axis: str | None = None
+    engram: EngramOption = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "capacity", coerce_capacity_config(self.capacity))
+        object.__setattr__(self, "engram", coerce_engram_config(self.engram))
+        if self.capacity is not None and self.engram is not None:
+            raise ValueError("choose either Capacity or Engram for the sequence LM")
         if bool(self.corpus_bin) == bool(self.corpus_text):
             raise ValueError("set exactly one of corpus_bin or corpus_text")
         if self.corpus_dtype not in {"uint8", "uint16", "uint32", "int32", "int64"}:
@@ -388,6 +453,10 @@ class DABSNPretrainConfig:
 
     def metadata(self) -> dict[str, object]:
         data = asdict(self)
+        if self.engram is None:
+            data.pop("engram")
+        elif isinstance(self.engram, EngramConfig):
+            data["engram"] = self.engram.to_metadata()
         data["eval_contexts"] = list(self.eval_contexts)
         data["parallel_axes"] = list(self.parallel_axes)
         data["objective"] = "next-token"

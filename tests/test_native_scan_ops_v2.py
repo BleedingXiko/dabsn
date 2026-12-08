@@ -619,6 +619,40 @@ def test_linear_recurrence_registered_op_matches_reference_and_gradcheck():
     assert torch.autograd.gradcheck(linear_recurrence, (a, g, initial), fast_mode=True)
 
 
+@pytest.mark.parametrize("dtypes", [
+    (torch.float32, torch.bfloat16, torch.bfloat16),
+    (torch.bfloat16, torch.float32, torch.bfloat16),
+    (torch.float64, torch.float32, torch.float32),
+])
+def test_cpu_linear_recurrence_preserves_mixed_precision(dtypes, monkeypatch):
+    from dabsn.kernels import cpu
+
+    extension = cpu._load_ext(required=True)
+    calls = []
+    for name in ("linrec_forward_cpu", "linrec_backward_cpu"):
+        original = getattr(extension, name)
+
+        def track(*args, name=name, original=original):
+            calls.append(name)
+            return original(*args)
+
+        monkeypatch.setattr(extension, name, track)
+
+    generator = torch.Generator().manual_seed(912)
+    shapes = ((2, 17, 5), (2, 17, 5), (2, 5))
+    inputs = tuple(torch.randn(shape, dtype=dtype, generator=generator).mul_(0.3).requires_grad_()
+                   for shape, dtype in zip(shapes, dtypes))
+    expected = _linrec_reference(*inputs)
+    actual = linear_recurrence(*inputs)
+    cotangent = torch.randn(actual.shape, dtype=expected.dtype, generator=generator)
+    expected_grads = torch.autograd.grad(expected, inputs, cotangent)
+    actual_grads = torch.autograd.grad(actual, inputs, cotangent)
+    assert calls == ["linrec_forward_cpu", "linrec_backward_cpu"]
+    torch.testing.assert_close(actual, expected)
+    for got, want in zip(actual_grads, expected_grads):
+        torch.testing.assert_close(got, want)
+
+
 def test_permanent_scan_registered_op_matches_reference_and_gradcheck():
     torch.manual_seed(91)
     key = torch.randn(1, 3, 2, dtype=torch.double, requires_grad=True)
@@ -697,6 +731,21 @@ def test_local_field_registered_op_opcheck_gradcheck_compile_and_vmap():
     )(batched, patch)
     expected = torch.stack([batched[index][:, patch] for index in range(3)])
     torch.testing.assert_close(vmapped, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_local_field_gather_supports_rectangular_patches():
+    pytest.importorskip("triton")
+    inputs = torch.randn(2, 7, 5, device="cuda", dtype=torch.float64, requires_grad=True)
+    patch = torch.tensor([[2, -1], [1, 2], [0, 4]], device="cuda", dtype=torch.int32)
+    actual, backend = local_field_gather(inputs, patch)
+    expected = inputs[:, patch]
+    assert backend == "triton_patch_gather_then_shared_core"
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    upstream = torch.randn_like(expected)
+    (got,) = torch.autograd.grad(actual, inputs, upstream)
+    (want,) = torch.autograd.grad(expected, inputs, upstream)
+    torch.testing.assert_close(got, want, atol=1e-14, rtol=1e-14)
 
 
 def test_every_registered_native_operator_supports_functionalization():

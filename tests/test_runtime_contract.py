@@ -203,6 +203,52 @@ def test_cli_infer_generates_with_prepared_memory(tmp_path, monkeypatch, capacit
     assert torch.equal(torch.load(output, weights_only=True), torch.full((2, 1), eos))
 
 
+def test_cli_infer_generates_with_native_cpu_prepared_pages(tmp_path):
+    torch.manual_seed(35)
+    model = DABSNSequenceLM(vocab=23, hidden_dim=19, state_dim=11).eval()
+    with torch.no_grad():
+        model.backbone.layer.read.admit_window.fill_(4.0)
+    prompt = torch.randint(0, model.vocab, (1, 261))
+    checkpoint = tmp_path / "lm.safetensors"
+    data = tmp_path / "prompt.pt"
+    output = tmp_path / "completion.pt"
+    save_dabsn(model, checkpoint)
+    torch.save({"inputs": prompt}, data)
+    program = """
+import sys
+import torch
+from dabsn import cli
+from dabsn.memory import PreparedDABSNMemory
+
+torch.set_num_threads(2)
+original = cli.forward_with_memory
+hits = []
+
+def record(model, ids, memory=None, **kwargs):
+    result = original(model, ids, memory, **kwargs)
+    if isinstance(memory, PreparedDABSNMemory):
+        assert len(memory.layers[0].bank.pages) > 1
+        read = model.backbone.layer.read
+        hits.append(read.last_read_contract["kernel_backend"])
+    return result
+
+cli.forward_with_memory = record
+assert cli.main(sys.argv[1:]) == 0
+assert hits == ["cpu_native_prepared_decode_read"] * 4
+"""
+    result = subprocess.run([
+        sys.executable, "-c", program, "infer", "--checkpoint", str(checkpoint),
+        "--data", str(data), "--output", str(output), "--device", "cpu", "--backend", "cpu",
+        "--max-new-tokens", "5",
+    ], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    generated = torch.load(output, weights_only=True)
+    assert generated.shape == (1, 5)
+    with torch.no_grad():
+        teacher_forced = model.forward_sequence(torch.cat((prompt, generated[:, :-1]), dim=1))
+    assert torch.equal(generated, teacher_forced[:, prompt.shape[1] - 1:].argmax(dim=-1))
+
+
 @pytest.mark.parametrize("mode", ["portable", "sharded"])
 def test_cli_evaluate_infer_export_lifecycle(tmp_path, mode):
     data_path = tmp_path / "data.pt"
@@ -221,7 +267,10 @@ def test_cli_evaluate_infer_export_lifecycle(tmp_path, mode):
         optimizer = build_training_optimizer(prepared, lr=1e-3)
         save_sharded_training_checkpoint(prepared, optimizer, checkpoint_path, state, step=0)
 
-    checkpoint = ("--checkpoint", str(checkpoint_path), "--checkpoint-mode", mode)
+    checkpoint = (
+        "--checkpoint", str(checkpoint_path), "--checkpoint-mode", mode,
+        "--device", "cpu", "--precision", "fp32",
+    )
     commands = [
         ("evaluate", *checkpoint, "--data", str(data_path)),
         ("infer", *checkpoint, "--data", str(data_path), "--output", str(inference_path)),

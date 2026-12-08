@@ -58,9 +58,11 @@ from .config import (
     CapacityAddressMode,
     DABSNPretrainConfig,
     EligibilityBatchMode,
+    EngramConfig,
     TemporalCreditMode,
     TemporalStreamPolicy,
 )
+from .engram import DABSNEngram
 from .conformance import ConformanceCheck, ConformanceReport, check_component
 from .core import DABSNCore
 from .events import (
@@ -171,6 +173,8 @@ __all__ = [
     "DABSNBlock",
     "DABSNLayerSpec",
     "CapacityConfig",
+    "EngramConfig",
+    "DABSNEngram",
     "CapacityMode",
     "CapacityAddressMode",
     "DABSNPretrainConfig",
@@ -276,6 +280,6 @@ __all__ = [
     "verify_gradients",
 ]
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 register_builtin_components()

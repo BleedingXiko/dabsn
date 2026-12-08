@@ -1424,14 +1424,6 @@ class DABSNCoreScanBatched(torch.autograd.Function):
         from .core_persistent import recurrent_operand
 
         recurrent_backward = recurrent_operand(Ug, A, Wx.dtype)
-        lk, lr = log_kappa.float(), logit_recover.float()
-        ks, ky, kb, kn, kbias = (x.float() for x in (k_s, k_y, k_b, k_n, k_bias))
-        rs, ry, rb, rn, rbias = (x.float() for x in (r_s, r_y, r_b, r_n, r_bias))
-        decay = torch.sigmoid(logit_c_decay.float())
-        kc, rc = k_c.float(), r_c.float()
-        alpha = torch.sigmoid(logit_alpha.float())
-        lam, sig_lam = F.softplus(log_lambda.float()), torch.sigmoid(log_lambda.float())
-        suppress = torch.sigmoid(logit_c_suppress.float())
 
         # Backward activation scratch. These three [B,T,H] tapes dominate the
         # reverse-pass working set, so they are allocated directly in the input
@@ -1483,9 +1475,19 @@ class DABSNCoreScanBatched(torch.autograd.Function):
                 initial_b, initial_e, initial_c,
             )
 
+        lk, lr = log_kappa.float(), logit_recover.float()
+        ks, ky, kb, kn, kbias = (x.float() for x in (k_s, k_y, k_b, k_n, k_bias))
+        rs, ry, rb, rn, rbias = (x.float() for x in (r_s, r_y, r_b, r_n, r_bias))
+        decay = torch.sigmoid(logit_c_decay.float())
+        kc, rc = k_c.float(), r_c.float()
+        alpha = torch.sigmoid(logit_alpha.float())
+        lam, sig_lam = F.softplus(log_lambda.float()), torch.sigmoid(log_lambda.float())
+        suppress = torch.sigmoid(logit_c_suppress.float())
+
         gWx = torch.empty((B, T, H), device=Wx.device, dtype=Wx.dtype)
-        gWgx = torch.empty_like(gWx)
-        day_tape = torch.empty_like(gWx)
+        gua = torch.empty((B, T, 2 * H), device=Wx.device, dtype=Wx.dtype)
+        gWgx = gua[:, :, :H]
+        day_tape = gua[:, :, H:]
         param_acc = [torch.zeros(H, device=Wx.device, dtype=torch.float32) for _ in range(16)]
         scalar_acc = [torch.zeros((), device=Wx.device, dtype=torch.float32) for _ in range(3)]
 
@@ -1542,13 +1544,24 @@ class DABSNCoreScanBatched(torch.autograd.Function):
     ):
         """Shared tail of both reverse scans: recurrent-matrix GEMM and packing."""
         B, T, H = gWx.shape
-        y_flat = U[:, :, :H].reshape(B * T, H).to(Wx.dtype)
-        # gWgx holds the gate-pre grad (dpre, the Ug half); day_tape holds the
-        # expression grad (d_ay, the A half). Both are already Wx.dtype, so the
-        # cat feeds the contraction with no extra cast.
-        grad_recurrent = (
-            torch.cat((gWgx, day_tape), dim=-1).reshape(B * T, 2 * H).T @ y_flat
-        ).float()
+        # Zero-copy 2D strided view of U[:, :, :H] (stride (2*H, 1)) instead of
+        # slicing 3D first which forced a full [B*T, H] contiguous copy!
+        y_view = U.reshape(B * T, 2 * H)[:, :H]
+        y_flat = y_view if y_view.dtype == Wx.dtype else y_view.to(Wx.dtype)
+        # Reuse unified [B, T, 2*H] GUA storage directly when gWgx and day_tape
+        # are adjacent views of the same buffer (zero torch.cat copy!).
+        if (
+            gWgx._base is not None
+            and gWgx._base is day_tape._base
+            and gWgx.stride(1) == 2 * H
+            and gWgx.stride(2) == 1
+            and day_tape.storage_offset() == gWgx.storage_offset() + H
+            and gWgx._base.numel() == B * T * 2 * H
+        ):
+            gua_flat = gWgx._base.reshape(B * T, 2 * H)
+        else:
+            gua_flat = torch.cat((gWgx, day_tape), dim=-1).reshape(B * T, 2 * H)
+        grad_recurrent = (gua_flat.T @ y_flat).float()
         grad_Ug, grad_A = grad_recurrent.split(H, dim=0)
         return (
             gWx.to(Wx.dtype),

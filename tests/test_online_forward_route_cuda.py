@@ -136,5 +136,5 @@ def test_online_route_measured_and_cached(tmp_path, monkeypatch):
     assert first in ("persistent", "stepwise")
     assert online_forward_route(wx, rec, params) == first
     saved = json.loads((tmp_path / "c.json").read_text())
-    assert any("|core_online|" in k for k in saved)
+    assert any("|('core_online_v2'," in key and route == first for key, route in saved.items())
     autotune.reset()

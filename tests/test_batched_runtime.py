@@ -11,6 +11,29 @@ from dabsn.kernels.batched_runtime import (
 from dabsn.read import DABSNRead
 
 
+@pytest.mark.parametrize("batch,hidden,dtype,stepwise", [
+    (1, 2048, torch.float32, True),
+    (1024, 64, torch.bfloat16, True),
+    (8, 8192, torch.bfloat16, True),
+    (32, 16384, torch.bfloat16, True),
+    (1, 512, torch.float32, False),
+])
+def test_core_route_keeps_fused_steps_outside_cooperative_grid(batch, hidden, dtype, stepwise,
+                                                            monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from dabsn.kernels import core_persistent as core
+
+    monkeypatch.setattr(core, "persistent_core_supported", lambda _: True)
+    monkeypatch.setattr(core, "_FORCED_ROUTE", None)
+    monkeypatch.setenv("DABSN_AUTOTUNE", "0")
+    monkeypatch.delenv("DABSN_CORE_STEPWISE", raising=False)
+    with FakeTensorMode():
+        projection = torch.empty(batch, 17, hidden, device="cuda", dtype=dtype)
+        assert core.persistent_core_preferred(projection)
+        assert core._stepwise_selected(projection) is stepwise
+
+
 def _scan(fn, core, inputs):
     hidden = core.hidden_dim
     return fn(

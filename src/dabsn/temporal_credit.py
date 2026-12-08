@@ -338,6 +338,7 @@ class OnlineTemporalState:
         repr=False,
     )
     schema_version: int = ONLINE_TEMPORAL_STATE_SCHEMA_VERSION
+    engram_suffix: Tensor | None = None
 
     def __post_init__(self) -> None:
         if int(self.schema_version) != ONLINE_TEMPORAL_STATE_SCHEMA_VERSION:
@@ -362,6 +363,13 @@ class OnlineTemporalState:
             raise ValueError("pending_reset_mask must be a contiguous bool tensor shaped [B]")
         if int(self.chunk_position) < 0 or int(self.accumulation_position) < 0:
             raise ValueError("chunk_position and accumulation_position must be non-negative")
+        suffix = self.engram_suffix
+        if suffix is not None and (
+            not isinstance(suffix, Tensor) or suffix.dtype != torch.long or suffix.ndim != 2
+            or suffix.shape[0] != batch or not suffix.is_contiguous()
+            or suffix.device != self.pending_reset_mask.device
+        ):
+            raise ValueError("online Engram suffix must be contiguous int64 [B, history] on the state device")
         if self.temporal_chunk_size is not None and int(self.temporal_chunk_size) <= 0:
             raise ValueError("temporal_chunk_size must be positive when bound")
         if self.eligibility_batch_mode not in {"vectorized", "lane_grouped"}:
@@ -380,9 +388,10 @@ class OnlineTemporalState:
         return self.layers[0].batch_size
 
     def nbytes(self) -> int:
+        suffix = self.engram_suffix
         return sum(layer.nbytes() for layer in self.layers) + (
             self.pending_reset_mask.numel() * self.pending_reset_mask.element_size()
-        )
+        ) + (0 if suffix is None else suffix.numel() * suffix.element_size())
 
     def assert_checkpointable(self) -> None:
         if any(frame.active or not frame.replayed for frame in self.active_frames):
@@ -1314,14 +1323,36 @@ def _contract_budget_trace(initial, coefficient, inputs, weights, *, low_operand
     # into the result before the same beta=1 GEMM, so this skips one full
     # read and write of the [B, S, I] trace with identical arithmetic.
     final = initial * final_multiplier.unsqueeze(-1)
-    gradient = torch.einsum("bs,bsi->si", boundary_response, initial)
+    gradient = torch.bmm(
+        boundary_response.transpose(0, 1).unsqueeze(1),
+        initial.transpose(0, 1),
+    ).squeeze(1)
     if low_operands:
         bf = torch.bfloat16
-        final.add_(torch.bmm((coefficient * suffix).transpose(1, 2).to(bf), inputs.to(bf),
-                             out_dtype=torch.float32))
-        gradient.add_(torch.mm((coefficient * future_response).reshape(batch * steps, state).T
-                               .to(bf), inputs.reshape(batch * steps, inputs.shape[-1]).to(bf),
-                               out_dtype=torch.float32))
+        a_final = (coefficient * suffix).transpose(1, 2).to(bf)
+        b_final = inputs.to(bf)
+        a_grad = (coefficient * future_response).reshape(batch * steps, state).T.to(bf)
+        b_grad = inputs.reshape(batch * steps, inputs.shape[-1]).to(bf)
+        if final.is_cuda:
+            from .kernels.bmm16 import bmm16
+
+            final = final.contiguous()
+            gradient = gradient.contiguous()
+            bmm16(a_final, b_final, op_dtype=bf, out=final, accumulate=True)
+            bmm16(
+                a_grad.unsqueeze(0),
+                b_grad.unsqueeze(0),
+                op_dtype=bf,
+                out=gradient.unsqueeze(0),
+                accumulate=True,
+            )
+            return final, gradient
+        try:
+            final.add_(torch.bmm(a_final, b_final, out_dtype=torch.float32))
+            gradient.add_(torch.mm(a_grad, b_grad, out_dtype=torch.float32))
+        except TypeError:
+            final.baddbmm_(a_final.float(), b_final.float())
+            gradient.addmm_(a_grad.float(), b_grad.float())
         return final.contiguous(), gradient
     final.baddbmm_((coefficient * suffix).transpose(1, 2), inputs)
     gradient.addmm_(
@@ -1466,9 +1497,16 @@ class _OnlineCoreAutogradBoundary(torch.autograd.Function):
         ):
             raise ValueError("online core boundary parameter identity mismatch")
         frame.begin(eligibility)
+        core._last_core_online_backend = "reference"
+        supported_cpu_online = (torch.float16, torch.bfloat16, torch.float32)
         native_cpu = (
             inputs.device.type == "cpu"
-            and inputs.dtype == torch.float32
+            and eligibility.dtype == torch.float32
+            and inputs.dtype in supported_cpu_online
+            and all(
+                value.dtype in supported_cpu_online
+                for value in (initial_budget, initial_energy, initial_saturation, *parameters)
+            )
             and bool(getattr(type(core), "_cpu_native_enabled", False))
         )
         native_cuda = inputs.is_cuda and bool(
@@ -1656,7 +1694,7 @@ def initial_long_read_eligibility(
     )
 
 
-def _online_backbone(model):
+def _find_online_module(model, predicate):
     pending = [model]
     seen: set[int] = set()
     while pending:
@@ -1664,12 +1702,26 @@ def _online_backbone(model):
         if candidate is None or id(candidate) in seen:
             continue
         seen.add(id(candidate))
-        if callable(getattr(candidate, "validate_online", None)):
+        if predicate(candidate):
             return candidate
         pending.extend(
             getattr(candidate, name, None) for name in ("module", "body", "backbone")
         )
-    raise TypeError("online temporal state requires a model with a canonical DABSN backbone")
+    return None
+
+
+def _online_backbone(model):
+    backbone = _find_online_module(model, lambda candidate: callable(getattr(candidate, "validate_online", None)))
+    if backbone is None:
+        raise TypeError("online temporal state requires a model with a canonical DABSN backbone")
+    return backbone
+
+
+def _online_engram(model):
+    from .model import DABSNSequenceLM
+
+    lm = _find_online_module(model, lambda candidate: isinstance(candidate, DABSNSequenceLM))
+    return None if lm is None else lm.engram
 
 
 def _online_blocks(model) -> tuple:
@@ -1704,6 +1756,7 @@ def initial_online_temporal_state(
     """
 
     _online_backbone(model).validate_online()
+    engram = _online_engram(model)
     batch = int(batch_size)
     if eligibility_dtype is None:
         eligibility_dtype = torch.promote_types(dtype, torch.float32)
@@ -1753,6 +1806,7 @@ def initial_online_temporal_state(
         stream_policy=stream_policy,
         stream_ids=tuple(stream_ids),
         pending_reset_mask=torch.zeros(batch, dtype=torch.bool, device=device),
+        engram_suffix=None if engram is None else engram.initial_suffix(batch, device=device),
         temporal_chunk_size=temporal_chunk_size,
         eligibility_batch_mode=eligibility_batch_mode,
         eligibility_lane_group_size=eligibility_lane_group_size,
@@ -1817,6 +1871,8 @@ def online_temporal_state_dict(state: OnlineTemporalState) -> dict[str, object]:
         "eligibility_batch_mode": state.eligibility_batch_mode,
         "eligibility_lane_group_size": state.eligibility_lane_group_size,
         "layers": layers,
+        **({"engram_suffix": _checkpoint_tensor(state.engram_suffix)}
+           if state.engram_suffix is not None else {}),
     }
 
 
@@ -2049,12 +2105,20 @@ def load_online_temporal_state(
     pending_reset_mask = _restore_tensor(
         data.get("pending_reset_mask"), "pending_reset_mask", resolved_device
     )
+    engram = _online_engram(model)
+    suffix = data.get("engram_suffix")
+    if engram is not None:
+        suffix = _restore_tensor(suffix, "engram_suffix", resolved_device)
+        engram.validate_suffix(suffix, len(stream_ids))
+    elif suffix is not None:
+        raise ValueError("online checkpoint has Engram state for a model without Engram")
     try:
         return OnlineTemporalState(
             layers=tuple(layers),
             stream_policy=str(stream_policy),
             stream_ids=tuple(stream_ids),
             pending_reset_mask=pending_reset_mask,
+            engram_suffix=suffix,
             chunk_position=int(data.get("chunk_position", -1)),
             accumulation_position=accumulation_position,
             temporal_chunk_size=temporal_chunk_size,
@@ -2103,6 +2167,7 @@ def finalize_online_temporal_state(state: OnlineTemporalState) -> OnlineTemporal
         stream_policy=state.stream_policy,
         stream_ids=state.stream_ids,
         pending_reset_mask=state.pending_reset_mask,
+        engram_suffix=state.engram_suffix,
         chunk_position=state.chunk_position,
         accumulation_position=state.accumulation_position,
         temporal_chunk_size=state.temporal_chunk_size,
@@ -2167,6 +2232,8 @@ def _slice_online_temporal_state(
         stream_policy=state.stream_policy,
         stream_ids=state.stream_ids[start:stop],
         pending_reset_mask=_slice_online_tensor(state.pending_reset_mask, start, stop),
+        engram_suffix=(None if state.engram_suffix is None else
+                       _slice_online_tensor(state.engram_suffix, start, stop)),
         chunk_position=state.chunk_position,
         accumulation_position=state.accumulation_position,
         temporal_chunk_size=state.temporal_chunk_size,
@@ -2186,6 +2253,8 @@ def _merge_online_temporal_states(states: tuple[OnlineTemporalState, ...]) -> On
     # Concatenating it would duplicate the entire carried learning state.
     if len(states) == 1:
         return first
+    if any((state.engram_suffix is None) != (first.engram_suffix is None) for state in states):
+        raise ValueError("online lane groups disagree on whether Engram is enabled")
     identity = (
         first.stream_policy,
         first.chunk_position,
@@ -2263,6 +2332,9 @@ def _merge_online_temporal_states(states: tuple[OnlineTemporalState, ...]) -> On
         pending_reset_mask=torch.cat(
             tuple(state.pending_reset_mask for state in states), dim=0
         ).contiguous(),
+        engram_suffix=(None if first.engram_suffix is None else
+                       torch.cat(tuple(state.engram_suffix for state in states
+                                       if state.engram_suffix is not None), dim=0)),
         chunk_position=first.chunk_position,
         accumulation_position=first.accumulation_position,
         temporal_chunk_size=first.temporal_chunk_size,
@@ -2406,6 +2478,8 @@ def prepare_online_temporal_state(
         stream_policy=state.stream_policy,
         stream_ids=ids,
         pending_reset_mask=torch.zeros_like(state.pending_reset_mask),
+        engram_suffix=(None if state.engram_suffix is None else
+                       _reset_lanes(state.engram_suffix, torch.full_like(state.engram_suffix, -1), mask)),
         chunk_position=0 if reset_all else state.chunk_position,
         accumulation_position=0 if reset_all else state.accumulation_position,
         temporal_chunk_size=state.temporal_chunk_size,
@@ -2437,6 +2511,7 @@ def bind_online_temporal_contract(
         stream_policy=state.stream_policy,
         stream_ids=state.stream_ids,
         pending_reset_mask=state.pending_reset_mask,
+        engram_suffix=state.engram_suffix,
         chunk_position=state.chunk_position,
         accumulation_position=state.accumulation_position,
         temporal_chunk_size=requested_chunk,
@@ -2450,7 +2525,8 @@ def online_training_state_dict(model, state: OnlineTemporalState) -> dict[str, o
     """Capture online temporal state plus accumulated gradients for exact resume."""
 
     gradients = {
-        name: _checkpoint_tensor(parameter.grad)
+        name: (parameter.grad.detach().coalesce().cpu().clone() if parameter.grad.is_sparse
+               else _checkpoint_tensor(parameter.grad))
         for name, parameter in model.named_parameters()
         if parameter.grad is not None
     }
@@ -2484,7 +2560,12 @@ def load_online_training_state(
     validated: dict[str, Tensor] = {}
     for name, value in raw_gradients.items():
         parameter = parameters[name]
-        gradient = _restore_tensor(value, f"gradient {name}", parameter.device)
+        if isinstance(value, Tensor) and value.is_sparse:
+            if value.sparse_dim() != 1:
+                raise ValueError(f"online training-state gradient {name} must have one sparse row dimension")
+            gradient = value.detach().to(device=parameter.device).coalesce().clone()
+        else:
+            gradient = _restore_tensor(value, f"gradient {name}", parameter.device)
         if gradient.shape != parameter.shape or gradient.dtype != parameter.dtype:
             raise ValueError(f"online training-state gradient {name} does not match its parameter")
         validated[name] = gradient
@@ -2993,10 +3074,29 @@ class _OnlineLongReadAutogradBoundary(torch.autograd.Function):
         ):
             raise ValueError("online long-read boundary parameter identity mismatch")
         frame.begin(eligibility)
+        supported_cpu_online = (torch.float16, torch.bfloat16, torch.float32)
+        native_cpu = (
+            write.device.type == "cpu"
+            and eligibility.traces.dtype == torch.float32
+            and write.dtype in supported_cpu_online
+            and plasticity.dtype in supported_cpu_online
+            and all(
+                value.dtype in supported_cpu_online
+                for value in (initial_long, initial_expected, initial_retention, *parameters)
+            )
+            and bool(getattr(type(read), "_cpu_native_read_enabled", False))
+        )
         native_cuda = write.is_cuda and bool(
             getattr(type(read), "_cuda_native_enabled", False)
         )
-        if native_cuda:
+        if native_cpu:
+            from .kernels.cpu import native_long_online_forward
+
+            output, tape, final_state = native_long_online_forward(
+                write, plasticity, novelty, (initial_long, initial_expected, initial_retention),
+                parameters, eligibility,
+            )
+        elif native_cuda:
             from .kernels.triton import cuda_long_read_online_forward
 
             output, tape, final_state = cuda_long_read_online_forward(
@@ -3022,6 +3122,7 @@ class _OnlineLongReadAutogradBoundary(torch.autograd.Function):
         ctx.frame = frame
         ctx.tape = tape
         ctx.parameter_count = len(parameters)
+        ctx.native_cpu = native_cpu
         ctx.native_cuda = native_cuda
         return output, *final_state
 
@@ -3035,9 +3136,15 @@ class _OnlineLongReadAutogradBoundary(torch.autograd.Function):
             raise RuntimeError(
                 "online temporal credit does not accept a loss on returned final long-read state"
             )
-        if output_gradient is None:
+        if output_gradient is None and not ctx.native_cpu:
             output_gradient = torch.zeros_like(ctx.tape.write)
-        if ctx.native_cuda:
+        if ctx.native_cpu:
+            from .kernels.cpu import native_long_online_replay
+
+            eligibility, parameter_gradients, input_gradients = native_long_online_replay(
+                ctx.tape, output_gradient, ctx.eligibility, _long_parameter_tuple(ctx.read),
+            )
+        elif ctx.native_cuda:
             from .kernels.triton import cuda_long_read_online_replay
 
             eligibility, parameter_gradients, input_gradients = cuda_long_read_online_replay(

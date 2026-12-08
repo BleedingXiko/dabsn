@@ -9,6 +9,19 @@ from dabsn.cli import main as cli_main
 from dabsn.components import component_registry
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
+def test_mlp_rms_norm_keeps_fp32_stats_and_cast_before_scaling(dtype):
+    from dabsn.model import MLPRMSNorm
+
+    g = torch.Generator().manual_seed(453)
+    norm = MLPRMSNorm(49).to(dtype)
+    with torch.no_grad():
+        norm.weight.copy_(torch.randn(49, generator=g))
+    x = torch.randn(17, 49, generator=g).to(dtype)
+    x32 = x.float()
+    scale = torch.rsqrt(x32.square().mean(dim=-1, keepdim=True) + norm.eps)
+    torch.testing.assert_close(norm(x), (x32 * scale).to(dtype) * norm.weight, atol=0, rtol=0)
+
 def _config():
     return {"dim": 6, "ratio": 2.0}
 

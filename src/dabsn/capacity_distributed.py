@@ -21,6 +21,12 @@ def capacity_modules(model, *, sparse_only=True):
             if isinstance(module, DABSNCapacitySubsystem) and (not sparse_only or module.mode == "sparse")]
 
 
+def engram_modules(model):
+    from .engram import DABSNEngram
+
+    return [module for module in model.modules() if isinstance(module, DABSNEngram)]
+
+
 @contextmanager
 def exclude_capacity_parameters(model):
     saved = []
@@ -35,21 +41,44 @@ def exclude_capacity_parameters(model):
             module.register_parameter(name, parameter)
 
 
+@contextmanager
+def exclude_engram_parameters(model):
+    weights = [(engram.table, engram.table._parameters.pop("weight")) for engram in engram_modules(model)]
+    try:
+        yield
+    finally:
+        for table, weight in weights:
+            table.register_parameter("weight", weight)
+
+
+def _register_replicated_rows(model, rows, group):
+    if not rows:
+        return
+    identities = {id(parameter) for parameter in rows}
+    ignored = set(getattr(model, "_ddp_params_and_buffers_to_ignore", ()))
+    ignored.update(name for name, p in model.named_parameters() if id(p) in identities)
+    model._ddp_params_and_buffers_to_ignore = ignored
+    # DDP does not broadcast ignored parameters.
+    source = torch.distributed.get_global_rank(group, 0)
+    for parameter in rows:
+        torch.distributed.broadcast(parameter.detach(), src=source, group=group)
+
+
 def register_replicated_capacity(model, group):
     """Exclude sparse row parameters from DDP's ordinary dense reducer."""
-    rows = set()
+    rows = []
     for module in capacity_modules(model):
         module._capacity_replica_group = group
         module._capacity_replicated = True
-        rows.update(id(p) for p in module.sparse_parameters())
-    ignored = set(getattr(model, "_ddp_params_and_buffers_to_ignore", ()))
-    ignored.update(name for name, p in model.named_parameters() if id(p) in rows)
-    model._ddp_params_and_buffers_to_ignore = ignored
-    # DDP deliberately does not broadcast ignored tensors, so do it here.
-    source = torch.distributed.get_global_rank(group, 0)
-    for module in capacity_modules(model):
-        for p in module.sparse_parameters():
-            torch.distributed.broadcast(p.data, src=source, group=group)
+        rows.extend(module.sparse_parameters())
+    _register_replicated_rows(model, rows, group)
+
+
+def register_replicated_engram(model, group):
+    modules = engram_modules(model)
+    _register_replicated_rows(model, [engram.table.weight for engram in modules], group)
+    for engram in modules:
+        engram._engram_replica_group = group
 
 
 def _union_rows(rows, group):
@@ -241,6 +270,26 @@ def shard_capacity_rows(module, group, *, axis="data"):
     return partition
 
 
+def shard_engram_rows(module, group):
+    weight = module.table.weight
+    if getattr(module, "_engram_partition", None) is not None:
+        raise ValueError("Engram rows are already partitioned")
+    partition = CapacityRowPartition(weight.shape[0], group, "data")
+    source = torch.distributed.get_global_rank(group, 0)
+    torch.distributed.broadcast(weight.detach(), src=source, group=group)
+    module.table.weight = nn.Parameter(weight.detach()[partition.start:partition.stop].clone(),
+                                       requires_grad=weight.requires_grad)
+    module._engram_partition = partition
+    return module.table.weight
+
+
+def lookup_partitioned_rows(weight, indices, partition):
+    rows = _union_rows(indices.unique(sorted=True), partition.group)
+    local = torch.searchsorted(rows, indices)
+    values = _FetchRows.apply(weight, rows, partition, True)
+    return torch.nn.functional.embedding(local, values)
+
+
 def gather_capacity_rows(tensor, partition):
     if tensor.shape[0] == sum(partition.sizes):
         return tensor
@@ -267,10 +316,14 @@ def checkpoint_capacity_state(model, model_state, optimizer_state=None, *, full=
             canonical = _normalize_distributed_state_key(f"{prefix}.{name}".lstrip("."))
             provider_entries[canonical] = specification
         partition = getattr(module, "_row_partition", None)
-        if partition is None:
-            continue
-        for name in capacity_row_names(module):
-            entries[_normalize_distributed_state_key(f"{prefix}.{name}".lstrip("."))] = (module, partition)
+        if partition is not None:
+            for name in capacity_row_names(module):
+                canonical = _normalize_distributed_state_key(f"{prefix}.{name}".lstrip("."))
+                entries[canonical] = (getattr(module, name), partition)
+        engram_partition = getattr(module, "_engram_partition", None)
+        if engram_partition is not None:
+            canonical = _normalize_distributed_state_key(f"{prefix}.table.weight".lstrip("."))
+            entries[canonical] = (module.table.weight, engram_partition)
 
     def convert(name, value):
         canonical = _normalize_distributed_state_key(name)
@@ -298,23 +351,22 @@ def checkpoint_capacity_state(model, model_state, optimizer_state=None, *, full=
                                             [Shard(specification["dim"])], shape=shape,
                                             stride=stride, run_check=False)
             return annotated.full_tensor().cpu() if full else annotated.cpu()
-        module, partition = record
+        parameter, partition = record
         if full:
-            return gather_capacity_rows(value.to(module.key.device), partition).cpu()
-        mesh = DeviceMesh.from_group(partition.group, module.key.device.type,
+            return gather_capacity_rows(value.to(parameter.device), partition).cpu()
+        mesh = DeviceMesh.from_group(partition.group, parameter.device.type,
                                      mesh_dim_names=(partition.axis,))
-        shape = (module.size, *value.shape[1:])
+        shape = (sum(partition.sizes), *value.shape[1:])
         stride = torch.empty(shape, device="meta").stride()
-        return DTensor.from_local(value.to(module.key.device), mesh, [Shard(0)],
+        return DTensor.from_local(value.to(parameter.device), mesh, [Shard(0)],
                                   shape=torch.Size(shape), stride=stride, run_check=False).cpu()
 
     if full:
         # FSDP full-state APIs can return an empty mapping on nonzero ranks.
         # Every rank must nevertheless participate in the ignored-row gather.
-        for name, (module, partition) in entries.items():
+        for name, (parameter, partition) in entries.items():
             actual_name = next((key for key in model_state if _normalize_distributed_state_key(key) == name), None)
-            value = getattr(module, name.rsplit(".", 1)[-1]).detach()
-            complete = gather_capacity_rows(value, partition).cpu()
+            complete = gather_capacity_rows(parameter.detach(), partition).cpu()
             if actual_name is not None:
                 model_state[actual_name] = complete
     for name in list(model_state):
@@ -353,8 +405,6 @@ def reshardable_checkpoint_providers(model):
 
 def synchronize_capacity_gradients(model):
     """Synchronize registered replicated sparse rows once per gradient object."""
-    from .runtime.optimizer import as_row_sparse
-
     for module in capacity_modules(model, sparse_only=False):
         parameter = module.gain
         if not getattr(module, "_capacity_gain_replicated", False):
@@ -375,37 +425,50 @@ def synchronize_capacity_gradients(model):
         if not getattr(module, "_capacity_replicated", False):
             continue
         for parameter in module.sparse_parameters():
-            gradient = parameter.grad
-            if gradient is not None and getattr(parameter, "_capacity_synced_gradient", None) is gradient:
-                continue
-            if gradient is None:
-                gradient = torch.sparse_coo_tensor(
-                    torch.empty((1, 0), dtype=torch.long, device=parameter.device),
-                    parameter.new_empty((0, *parameter.shape[1:])), parameter.shape,
-                )
-            gradient = as_row_sparse(gradient, getattr(parameter, "_capacity_touched_rows", None))
-            world = torch.distributed.get_world_size(group)
-            count = torch.tensor([gradient._nnz()], dtype=torch.long, device=parameter.device)
-            counts = [torch.empty_like(count) for _ in range(world)]
-            torch.distributed.all_gather(counts, count, group=group)
-            count_values = [int(v) for v in torch.stack(counts).reshape(-1).tolist()]
-            width = max(count_values)
-            if width:
-                index = torch.zeros(width, dtype=torch.long, device=parameter.device)
-                values = parameter.new_zeros((width, *parameter.shape[1:]))
-                index[:gradient._nnz()] = gradient.indices()[0]
-                values[:gradient._nnz()] = gradient.values()
-                all_indices = [torch.empty_like(index) for _ in range(world)]
-                all_values = [torch.empty_like(values) for _ in range(world)]
-                torch.distributed.all_gather(all_indices, index, group=group)
-                torch.distributed.all_gather(all_values, values, group=group)
-                gradient = torch.sparse_coo_tensor(
-                    torch.cat([v[:n] for v, n in zip(all_indices, count_values)]).unsqueeze(0),
-                    torch.cat([v[:n] for v, n in zip(all_values, count_values)]) / world,
-                    parameter.shape,
-                ).coalesce()
-            parameter.grad = gradient
-            parameter._capacity_synced_gradient = gradient
+            _synchronize_replicated_rows(parameter, group, "_capacity_synced_gradient")
+
+
+def _synchronize_replicated_rows(parameter, group, marker):
+    from .runtime.optimizer import as_row_sparse, empty_row_gradient
+
+    gradient = parameter.grad
+    if gradient is not None and getattr(parameter, marker, None) is gradient:
+        return
+    if gradient is None:
+        gradient = empty_row_gradient(parameter)
+    if marker == "_engram_synced_gradient" and not gradient.is_sparse:
+        raise RuntimeError("Engram requires sparse table gradients")
+    gradient = as_row_sparse(gradient, getattr(parameter, "_capacity_touched_rows", None))
+    world = torch.distributed.get_world_size(group)
+    count = torch.tensor([gradient._nnz()], dtype=torch.long, device=parameter.device)
+    counts = [torch.empty_like(count) for _ in range(world)]
+    torch.distributed.all_gather(counts, count, group=group)
+    count_values = [int(v) for v in torch.stack(counts).reshape(-1).tolist()]
+    width = max(count_values)
+    if width:
+        index = torch.zeros(width, dtype=torch.long, device=parameter.device)
+        values = parameter.new_zeros((width, *parameter.shape[1:]))
+        index[:gradient._nnz()] = gradient.indices()[0]
+        values[:gradient._nnz()] = gradient.values()
+        all_indices = [torch.empty_like(index) for _ in range(world)]
+        all_values = [torch.empty_like(values) for _ in range(world)]
+        torch.distributed.all_gather(all_indices, index, group=group)
+        torch.distributed.all_gather(all_values, values, group=group)
+        gradient = torch.sparse_coo_tensor(
+            torch.cat([v[:n] for v, n in zip(all_indices, count_values)]).unsqueeze(0),
+            torch.cat([v[:n] for v, n in zip(all_values, count_values)]) / world,
+            parameter.shape, check_invariants=False,
+        ).coalesce()
+    parameter.grad = gradient
+    setattr(parameter, marker, gradient)
+
+
+def synchronize_sparse_row_gradients(model):
+    synchronize_capacity_gradients(model)
+    for engram in engram_modules(model):
+        if hasattr(engram, "_engram_replica_group") and engram.table.weight.requires_grad:
+            _synchronize_replicated_rows(engram.table.weight, engram._engram_replica_group,
+                                         "_engram_synced_gradient")
 
 
 def synchronize_capacity_overflow(model, optimizer, scaler):
@@ -415,7 +478,8 @@ def synchronize_capacity_overflow(model, optimizer, scaler):
     flags are the same flags consumed by step(), including when callers already
     unscaled before clipping. ShardedGradScaler uses this representation too.
     """
-    if (not torch.distributed.is_initialized() or not capacity_modules(model, sparse_only=False)
+    if (not torch.distributed.is_initialized()
+            or not (capacity_modules(model, sparse_only=False) or engram_modules(model))
             or not isinstance(scaler, torch.amp.GradScaler) or not scaler.is_enabled()):
         return
     state = scaler._per_optimizer_states[id(optimizer)]

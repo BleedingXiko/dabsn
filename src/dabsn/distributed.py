@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import product
 from pathlib import Path
@@ -351,48 +351,45 @@ def _preflight_collective(
 ) -> float | None:
     """Sum a one-element probe across every worker under a deadline.
 
-    The collective is launched from a helper thread because a communicator that
-    cannot be built blocks the launching call itself; the deadline covers the
-    launch and the completion. Returns the elapsed seconds, or ``None`` when
+    The entire probe runs in a helper thread so the deadline covers communicator
+    creation, collective completion and GPU result readback.
+    Returns the elapsed seconds, or ``None`` when
     skipped (one worker, or a timeout of ``0``)."""
 
     timeout = _preflight_timeout(timeout_s)
     if world_size < 2 or timeout == 0:
         return None
     reduce = all_reduce or (lambda tensor: torch_dist.all_reduce(tensor, async_op=True))
-    probe = torch.ones(1, device=device, dtype=torch.float32)
-    launched: dict[str, Any] = {}
+    result: dict[str, Any] = {}
+    expired = threading.Event()
 
-    def launch() -> None:
+    def run() -> None:
         try:
-            launched["work"] = reduce(probe)
+            probe = torch.ones(1, device=device, dtype=torch.float32)
+            work = reduce(probe)
+            while not work.is_completed():
+                if expired.wait(0.005):
+                    return
+            work.wait()
+            result["sum"] = float(probe.item())
         except BaseException as error:  # reported on the calling thread
-            launched["error"] = error
+            result["error"] = error
 
     start = time.monotonic()
-    thread = threading.Thread(target=launch, name="dabsn-distributed-preflight", daemon=True)
+    thread = threading.Thread(target=run, name="dabsn-distributed-preflight", daemon=True)
     thread.start()
     thread.join(timeout)
-    if "error" in launched:
-        raise DistributedPreflightError(
-            f"the first {backend} collective across {world_size} workers failed: "
-            f"{launched['error']}"
-        ) from launched["error"]
-    work = launched.get("work")
-    completed = False
-    if work is not None:
-        while True:
-            if work.is_completed():
-                completed = True
-                break
-            if time.monotonic() - start >= timeout:
-                break
-            time.sleep(0.005)
-    if not completed:
+    if thread.is_alive():
+        expired.set()
         _abort_after_failed_preflight()
         raise DistributedPreflightError(_preflight_failure_message(backend, world_size, timeout))
-    work.wait()
-    observed = float(probe.item())
+    if "error" in result:
+        _abort_after_failed_preflight()
+        raise DistributedPreflightError(
+            f"the first {backend} collective across {world_size} workers failed: "
+            f"{result['error']}"
+        ) from result["error"]
+    observed = result["sum"]
     elapsed = time.monotonic() - start
     if observed != float(world_size):
         _abort_after_failed_preflight()
@@ -701,11 +698,15 @@ def wrap_distributed(
         )
         return module
     assert state.topology is not None
-    context = state.parallel_context or _build_parallel_execution_context(
-        state.topology,
-        rank=state.rank,
-        device=state.device,
-    )
+    context = state.parallel_context
+    if context is None:
+        if torch_dist.is_initialized():
+            _preflight_collective(state.device, state.world_size, None, str(torch_dist.get_backend()))
+        context = _build_parallel_execution_context(state.topology, rank=state.rank, device=state.device)
+    if state.device.type == "cuda":
+        from .kernels.autotune import synchronize_distributed_cache
+
+        synchronize_distributed_cache()
     object.__setattr__(module, "_dabsn_parallel_context", context)
     _execute_component_parallel_plans(module, context)
     try:
@@ -734,9 +735,10 @@ def wrap_distributed(
         return module
     if state.kind == "ddp":
         from torch.nn.parallel import DistributedDataParallel
-        from .capacity_distributed import register_replicated_capacity
+        from .capacity_distributed import register_replicated_capacity, register_replicated_engram
 
         register_replicated_capacity(module, data_group)
+        register_replicated_engram(module, data_group)
 
         device_ids = [state.local_rank] if state.device.type == "cuda" else None
         # The canonical unified read retains parameters that are either used by
@@ -756,19 +758,19 @@ def wrap_distributed(
             device=str(state.device),
         )
         return wrapped
-    from .capacity_distributed import capacity_modules, shard_capacity_rows
-    capacity_rows = []
+    from .capacity_distributed import capacity_modules, engram_modules, shard_capacity_rows, shard_engram_rows
+    ignored_rows = [shard_engram_rows(engram, data_group) for engram in engram_modules(module)]
     for capacity in capacity_modules(module):
         if getattr(capacity, "_row_partition", None) is None:
             shard_capacity_rows(capacity, data_group, axis="data")
         elif capacity._row_partition.axis != "data":
             capacity._capacity_replicated = True
             capacity._capacity_replica_group = data_group
-        capacity_rows.extend(capacity.sparse_parameters())
+        ignored_rows.extend(capacity.sparse_parameters())
     for capacity in capacity_modules(module, sparse_only=False):
         capacity._capacity_gain_replicated = True
         capacity._capacity_gain_replica_group = data_group
-        capacity_rows.append(capacity.gain)
+        ignored_rows.append(capacity.gain)
         torch_dist.broadcast(capacity.gain.data, src=torch_dist.get_global_rank(data_group, 0), group=data_group)
     if state.kind == "fsdp2":
         from torch.distributed.device_mesh import DeviceMesh
@@ -795,11 +797,11 @@ def wrap_distributed(
         boundaries = _component_fsdp_boundaries(module)
         # FSDP2 versions before ignored_params still permit provider-owned
         # parameters: keep them outside parameter discovery during wrapping.
-        from .capacity_distributed import exclude_capacity_parameters
-        exclusion = exclude_capacity_parameters(module)
-        exclusion.__enter__()
+        from .capacity_distributed import exclude_capacity_parameters, exclude_engram_parameters
         seen: set[int] = set()
-        try:
+        with ExitStack() as exclusion:
+            exclusion.enter_context(exclude_capacity_parameters(module))
+            exclusion.enter_context(exclude_engram_parameters(module))
             for boundary in boundaries:
                 if id(boundary) in seen or not any(
                     parameter.requires_grad for parameter in boundary.parameters()
@@ -818,8 +820,6 @@ def wrap_distributed(
                 mp_policy=policy,
                 reshard_after_forward=True,
             )
-        finally:
-            exclusion.__exit__(None, None, None)
         emit_event(
             EventCode.DISTRIBUTED_PLACEMENT,
             component_id=None,
@@ -858,7 +858,7 @@ def wrap_distributed(
         # the right trade with FULL_SHARD + block-level grad checkpointing.
         backward_prefetch=BackwardPrefetch.BACKWARD_PRE,
         use_orig_params=True,
-        ignored_states=capacity_rows or None,
+        ignored_states=ignored_rows or None,
         sync_module_states=True,
         process_group=data_group,
     )
@@ -976,6 +976,12 @@ def full_model_state_dict(model: nn.Module, state: DistributedState) -> dict[str
     return result
 
 
+def _initialize_checkpoint_optimizer(optimizer: torch.optim.Optimizer) -> None:
+    init = getattr(optimizer, "initialize_checkpoint_state", None)
+    if callable(init):
+        init()
+
+
 def full_training_state_dict(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -984,6 +990,7 @@ def full_training_state_dict(
 
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
 
+    _initialize_checkpoint_optimizer(optimizer)
     model_state, optimizer_state = get_state_dict(
         model,
         optimizer,
@@ -1010,6 +1017,11 @@ def state_dict_digest(state: object) -> str:
 
     def update(value: object) -> None:
         if isinstance(value, Tensor):
+            if value.is_sparse:
+                coalesced = value.detach().coalesce()
+                update({"kind": "sparse_coo", "shape": list(value.shape),
+                        "indices": coalesced.indices(), "values": coalesced.values()})
+                return
             tensor = value.detach().cpu().contiguous()
             header = {
                 "kind": "tensor",
@@ -1339,6 +1351,7 @@ def save_sharded_training_checkpoint(
         staging.mkdir(parents=True)
     barrier(state)
     options = StateDictOptions(full_state_dict=False, cpu_offload=True, strict=False)
+    _initialize_checkpoint_optimizer(optimizer)
     model_state, optimizer_state = get_state_dict(
         model,
         optimizer,
@@ -1575,6 +1588,7 @@ def load_sharded_training_checkpoint(
             validate_training_state(restored_training_state)
         training_state.update(restored_training_state)
     options = StateDictOptions(full_state_dict=False, cpu_offload=True, strict=False)
+    _initialize_checkpoint_optimizer(optimizer)
     model_state, optimizer_state = get_state_dict(model, optimizer, options=options)
     saved_optimizer_names = manifest.get("optimizer_state_names")
     unsaved_slots: dict[str, Any] = {}
@@ -1848,8 +1862,8 @@ def no_sync_context(model: nn.Module, *, synchronize: bool):
 def clip_grad_norm(model: nn.Module, max_norm: float) -> Tensor:
     """Clip global FSDP gradients correctly, or ordinary gradients otherwise."""
 
-    from .capacity_distributed import synchronize_capacity_gradients
-    synchronize_capacity_gradients(model)
+    from .capacity_distributed import synchronize_sparse_row_gradients
+    synchronize_sparse_row_gradients(model)
 
     context = None
     current = model
@@ -1866,12 +1880,15 @@ def clip_grad_norm(model: nn.Module, max_norm: float) -> Tensor:
         current = child
     bindings = _parallel_bindings(model)
     provider_sharded = any(binding.parallel_execution_receipt is not None for binding in bindings)
-    from .capacity_distributed import capacity_modules
+    from .capacity_distributed import capacity_modules, engram_modules
     capacity_sharded = [cap for cap in capacity_modules(model) if getattr(cap, "_row_partition", None) is not None]
     capacity_ignored = {id(cap.gain) for cap in capacity_modules(model, sparse_only=False)
                         if getattr(cap, "_capacity_gain_replicated", False)}
     capacity_ignored.update(id(p) for cap in capacity_sharded for p in cap.sparse_parameters())
-    provider_sharded = provider_sharded or bool(capacity_sharded) or bool(capacity_ignored)
+    engram_sharded = [engram for engram in engram_modules(model)
+                      if getattr(engram, "_engram_partition", None) is not None]
+    ignored_rows = capacity_ignored | {id(engram.table.weight) for engram in engram_sharded}
+    provider_sharded = provider_sharded or bool(ignored_rows)
     if context is None or not provider_sharded or not torch_dist.is_initialized():
         if _is_fsdp(model):
             return cast(Any, model).clip_grad_norm_(float(max_norm))
@@ -1927,6 +1944,8 @@ def clip_grad_norm(model: nn.Module, max_norm: float) -> Tensor:
     for capacity in capacity_sharded:
         for parameter in capacity.sparse_parameters():
             parameter_axes[id(parameter)] = (capacity._row_partition.axis,)
+    for engram in engram_sharded:
+        parameter_axes[id(engram.table.weight)] = (engram._engram_partition.axis,)
 
     from torch.distributed.fsdp import FSDPModule
     data_is_sharded = _is_fsdp(model) or isinstance(model, FSDPModule)
@@ -1944,7 +1963,7 @@ def clip_grad_norm(model: nn.Module, max_norm: float) -> Tensor:
             local_gradient = local_gradient.values()
         gradients.append(local_gradient)
         sharded_axes = set(parameter_axes.get(id(parameter), ()))
-        if data_is_sharded and "data" in all_axes and id(parameter) not in capacity_ignored:
+        if data_is_sharded and "data" in all_axes and id(parameter) not in ignored_rows:
             sharded_axes.add("data")
         replicas = 1
         for axis in context.topology.axes:

@@ -68,6 +68,7 @@ def test_bmm16_tile_fallback(monkeypatch):
     """A tile the GPU cannot fit falls back to the default tile, once."""
     import dabsn.kernels.bmm16 as m
 
+    monkeypatch.setenv("DABSN_AUTOTUNE", "0")
     monkeypatch.setattr(m, "_TILE_FAILED", set())
     original = m._bmm16_kernel
     calls = []
@@ -263,8 +264,8 @@ def test_fused_glue_negative_control(monkeypatch):
     monkeypatch.setenv("DABSN_READ_CHUNK_GLUE", "1")
     original = glue.forward_glue
 
-    def broken(raw, kb, cq, ck, pos, scal, t0, total_rows, seq, out_dtype=None):
-        return original(raw, kb, cq, ck, pos, scal, t0, total_rows, not seq, out_dtype)
+    def broken(raw, kb, cq, ck, pos, scal, t0, total_rows, seq, **kwargs):
+        return original(raw, kb, cq, ck, pos, scal, t0, total_rows, not seq, **kwargs)
 
     monkeypatch.setattr(glue, "forward_glue", broken)
     out_b, _ = _run(_chunked, tensors, up, False)
@@ -272,7 +273,7 @@ def test_fused_glue_negative_control(monkeypatch):
 
 
 @pytest.mark.parametrize("B,Q,N,H", [(1, 1, 300, 64), (3, 5, 700, 96), (2, 64, 1100, 128),
-                                     (1, 17, 4097, 512)])
+                                     (1, 17, 4097, 512), (2, 3, 4099, 129)])
 @pytest.mark.parametrize("autocast", [False, True])
 def test_decode_read_matches_chunked_bank(B, Q, N, H, autocast, monkeypatch):
     """In-place inference read (scores gather-GEMV, split glue, split-K values)
@@ -308,18 +309,198 @@ def test_decode_read_matches_chunked_bank(B, Q, N, H, autocast, monkeypatch):
     # Negative control: a corrupted validity mask (every other entry dropped)
     # must be caught by the same tolerance.
     import dabsn.kernels.read_decode as dec
+    if not autocast and Q <= 4 and N >= 4096:
+        split = dec._split_raw_decode
+        calls = []
+
+        def tracked(*args):
+            calls.append(True)
+            return split(*args)
+
+        monkeypatch.setattr(dec, "_split_raw_decode", tracked)
+        monkeypatch.setenv("DABSN_READ_SPLIT_K_DECODE", "1")
+        torch.testing.assert_close(run("1"), ref, **tol)
+        assert calls == [True]
     with torch.no_grad(), ctx:
         bad = dec.admitted_three_way_read_decode(x, w, cq, ck, kba, scale, idx, pos,
                                                  valid & (idx % 2 == 0), **gains).float()
     assert float((bad - ref).abs().max()) > 5 * tol["atol"]
 
 
-def _chunked_tokens(x, w, cock, kba, scale, gains, idx, valid, mode):
+def test_cuda_admitted_order_preserves_every_mask_and_position():
+    from dabsn.kernels.read_chunk_glue import admitted_order
+
+    generator = torch.Generator(device="cuda").manual_seed(58)
+    member = torch.rand((5, 4099), device="cuda", generator=generator) < 0.11
+    member[0].fill_(False)
+    member[1].fill_(True)
+    member[2, 0] = True
+    member[3, -1] = True
+    count, order = torch.compile(admitted_order, backend="eager", fullgraph=True)(member)
+    assert torch.equal(count, member.sum(dim=-1))
+    assert torch.equal(order, torch.argsort(member.to(torch.float32), stable=True, descending=True))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_cuda_fused_read_gather_uses_raw_norms_and_clamps_successor(dtype):
+    from dabsn.kernels.read_chunk_glue import gather_read_rows
+    from dabsn.kernels.read_chunked import _inverse_norms
+
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    w = torch.randn(2, 77, 129, device="cuda")
+    w[:, 4].zero_()
+    idx = torch.tensor([[42, 4, 76, 1], [0, 9, 4, 76]], device="cuda")
+    cock = torch.randn(2, 77, 4, device="cuda")
+    bias = torch.randn(2, 77, device="cuda")
+    key, nxt, ks, kc, ck, kb = gather_read_rows(w, idx, cock, bias, dtype, norms=True)
+    rows = idx.unsqueeze(-1).expand(-1, -1, 129)
+    raw = w.gather(1, rows)
+    torch.testing.assert_close(key, raw.to(dtype), atol=0, rtol=0)
+    torch.testing.assert_close(nxt, w.gather(1, (rows + 1).clamp_max(76)).to(dtype), atol=0, rtol=0)
+    expected_ks, expected_kc = _inverse_norms(raw)
+    torch.testing.assert_close(ks, expected_ks, atol=1e-7, rtol=1e-6)
+    torch.testing.assert_close(kc, expected_kc, atol=1e-7, rtol=1e-6)
+    assert torch.equal(ck, cock.gather(1, idx.unsqueeze(-1).expand(-1, -1, 4)))
+    assert torch.equal(kb, bias.gather(1, idx))
+
+
+def _chunked_tokens(x, w, cock, kba, scale, gains, idx, valid, mode, *,
+                    unique_indices=False, bank_compacted=False):
     from dabsn.kernels.read_chunked import admitted_three_way_read_chunked_tokens
 
     return admitted_three_way_read_chunked_tokens(
         x, w, cock, kba, scale, idx, valid, mode=mode, short_gain=gains[0],
-        pad_gain=gains[1], induct_gain=gains[2], cocktail_gain=gains[3])
+        pad_gain=gains[1], induct_gain=gains[2], cocktail_gain=gains[3],
+        unique_indices=unique_indices, bank_compacted=bank_compacted)
+
+
+def test_chunked_tokens_compacted_bank_matches_single_block(monkeypatch):
+    from functools import partial
+
+    import dabsn.kernels.read_chunked as rc
+
+    monkeypatch.setenv("DABSN_READ_CHUNK_SCORES", str(1 << 20))
+    B, T, H = 3, 89, 129
+    x, w, cock, kba, scale, gains, idx, valid = _inputs(B, T, H, seed=52)
+    size = int(valid.sum(1).max())
+    up = torch.randn_like(x)
+    tensors = (x, w, cock, kba, scale, gains, idx[:, :size], valid[:, :size], "seq")
+    bmm = rc._mm
+
+    def zero_and_accumulate(a, b, op, out=None, acc=False):
+        if out is not None and not acc:
+            out.zero_()
+            acc = True
+        return bmm(a, b, op, out=out, acc=acc)
+
+    with monkeypatch.context() as reference:
+        reference.setattr(rc, "_mm", zero_and_accumulate)
+        ordinary, d_ordinary = _run(_chunked_tokens, tensors, up, True)
+    fast, d_fast = _run(partial(_chunked_tokens, bank_compacted=True), tensors, up, True)
+    torch.testing.assert_close(fast, ordinary, atol=0, rtol=0)
+    for got, want in zip(d_fast, d_ordinary):
+        torch.testing.assert_close(got, want, atol=5e-6, rtol=2e-6)
+
+
+def test_native_read_query_preparation_preserves_operand_and_norm(monkeypatch):
+    import os
+
+    from dabsn.kernels.cuda_ext import load_cuda_ext
+    from dabsn.kernels.read_chunked import _inverse_norms
+
+    if os.environ.get("DABSN_TEST_CPP_STEPWISE") != "1":
+        pytest.skip("enable the required native CUDA extension validation")
+    extension = load_cuda_ext(required=True)
+    query = torch.randn(9, 37, 1546, device="cuda")[..., ::2]
+    query[0, 0].zero_()
+    query[0, 1].mul_(1e-15)
+    norm, coefficient = _inverse_norms(query)
+    for dtype in (torch.float16, torch.bfloat16):
+        if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+            continue
+        packed, inv, correction = extension.prepare_read_query_rows_cuda(query, dtype)
+        torch.testing.assert_close(packed, query.to(dtype), atol=0, rtol=0)
+        torch.testing.assert_close(inv, norm, atol=1e-7, rtol=2e-6)
+        torch.testing.assert_close(correction, coefficient, atol=2e-7, rtol=2e-6)
+
+    prod = torch.randn_like(query)
+    score_sum = torch.randn_like(norm)
+    scale = query.new_tensor([4.0])
+    dest = query.new_empty(query.shape)
+    rows = slice(2, 32)
+    assert extension.read_query_vjp_cuda(prod[:, rows], query[:, rows], norm[:, rows],
+                                        coefficient[:, rows], score_sum[:, rows], scale, dest[:, rows])
+    expected = torch.addcmul(prod * (norm * scale).unsqueeze(-1), query,
+                             (coefficient * score_sum * -scale).unsqueeze(-1))
+    torch.testing.assert_close(dest[:, rows], expected[:, rows], atol=2e-6, rtol=2e-6)
+
+    if not torch.cuda.is_bf16_supported():
+        return
+    native = extension.prepare_read_query_rows_cuda
+    native_vjp = extension.read_query_vjp_cuda
+    calls = []
+    vjp_calls = []
+
+    def tracked(*args):
+        result = native(*args)
+        assert len(result) == 3
+        calls.append(result[0].shape)
+        return result
+
+    monkeypatch.setattr(extension, "prepare_read_query_rows_cuda", tracked)
+
+    def tracked_vjp(product, *args):
+        assert native_vjp(product, *args)
+        vjp_calls.append(product.shape)
+        return True
+
+    monkeypatch.setattr(extension, "read_query_vjp_cuda", tracked_vjp)
+    B, T, H = 8, 67, 257
+    x, w, cock, kba, scale, gains, idx, valid = _inputs(B, T, H, seed=33)
+    tensors = (x, w, cock, kba, scale, gains, idx, valid, "seq")
+    up = torch.randn_like(x)
+    monkeypatch.setenv("DABSN_READ_CPP_PREPARE", "0")
+    reference, reference_grads = _run(_chunked_tokens, tensors, up, True)
+    monkeypatch.setenv("DABSN_READ_CPP_PREPARE", "1")
+    result, grads = _run(_chunked_tokens, tensors, up, True)
+    assert calls == [x.shape]
+    assert vjp_calls == [x.shape]
+    _compare(result, grads, reference, reference_grads, True)
+
+
+@pytest.mark.parametrize("mode", ["seq", "field"])
+@pytest.mark.parametrize("autocast", [False, True])
+def test_chunked_token_write_gradient_merge(mode, autocast, monkeypatch):
+    from functools import partial
+
+    import dabsn.kernels.read_chunk_glue as glue
+
+    B, T, H = 3, 89, 129
+    x, w, cock, kba, scale, gains, idx, valid = _inputs(B, T, H, seed=51)
+    # Unequal per-lane counts with an order containing the final source row.
+    idx, valid = idx[:, :71], valid[:, :71]
+    up = torch.randn_like(x)
+    tensors = (x, w, cock, kba, scale, gains, idx, valid, mode)
+    fn = partial(_chunked_tokens, unique_indices=True)
+    original = glue.merge_read_write_gradients
+    calls = []
+
+    def verify(*args):
+        result = original(*args)
+        assert result is not None
+        calls.append(result.shape)
+        return result
+
+    monkeypatch.setattr(glue, "merge_read_write_gradients", verify)
+    monkeypatch.setenv("DABSN_READ_MERGE_WRITE_GRAD", "0")
+    out, grads = _run(fn, tensors, up, autocast)
+    monkeypatch.setenv("DABSN_READ_MERGE_WRITE_GRAD", "1")
+    merged_out, merged_grads = _run(fn, tensors, up, autocast)
+    assert calls == [w.shape]
+    torch.testing.assert_close(merged_out, out, atol=0, rtol=0)
+    for got, want in zip(merged_grads, grads):
+        torch.testing.assert_close(got, want, atol=5e-5, rtol=2e-6)
 
 
 def _compare(out_a, grads_a, out_b, grads_b, autocast, fp32_tol=2e-5):
@@ -356,11 +537,14 @@ def test_chunked_tokens_match_fused_and_normalized_chunked(mode, autocast, glue,
     _compare(out_r, grads_r, out_c, grads_c, autocast)
 
 
-def test_chunked_tokens_negative_control(monkeypatch):
+@pytest.mark.parametrize("fused_gather", [False, True])
+def test_chunked_tokens_negative_control(monkeypatch, fused_gather):
     """Dropping the norm term of the closed-form normalize backward must be
     caught by the same gradient comparison."""
     import dabsn.kernels.read_chunked as rc
+    from dabsn.kernels import read_chunk_glue as glue
 
+    monkeypatch.setenv("DABSN_READ_CHUNK_GATHER", "1" if fused_gather else "0")
     B, T, H = 2, 64, 32
     x, w, cock, kba, scale, gains, idx, valid = _inputs(B, T, H, seed=13)
     # Rows far from unit norm so the norm term is large.
@@ -373,6 +557,15 @@ def test_chunked_tokens_negative_control(monkeypatch):
     original = rc._inverse_norms
     monkeypatch.setattr(rc, "_inverse_norms",
                         lambda t, eps=1e-12: (original(t, eps)[0], torch.zeros_like(t[..., 0])))
+    gather = glue.gather_read_rows
+
+    def broken_gather(*args, **kwargs):
+        result = gather(*args, **kwargs)
+        assert result is not None
+        k, vn, ks, kc, ck, kb = result
+        return k, vn, ks, torch.zeros_like(kc), ck, kb
+
+    monkeypatch.setattr(glue, "gather_read_rows", broken_gather)
     _, grads_b = _run(_chunked_tokens, tensors, up, False)
     assert not torch.allclose(grads_b[0], grads_f[0], atol=1e-4, rtol=1e-3)
     assert not torch.allclose(grads_b[1], grads_f[1], atol=1e-4, rtol=1e-3)
@@ -389,7 +582,7 @@ def test_model_chunked_tokens_match_normalized_chunked(geometry, autocast, monke
     from dabsn import DABSNSequenceLM
     from dabsn.kernels.triton import enable_triton_kernels
 
-    monkeypatch.setattr(rc, "chunked_read_supported", lambda q, k, abi="token": True)
+    monkeypatch.setattr(rc, "chunked_read_supported", lambda q, k, **kwargs: True)
     monkeypatch.setenv("DABSN_READ_CHUNK_SCORES", "4096")
     enable_triton_kernels(required=True)
     ids = torch.randint(0, 61, (3, 97), generator=torch.Generator().manual_seed(3)).cuda()

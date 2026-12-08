@@ -198,12 +198,68 @@ def _shrink(cfg: dict[str, int]) -> dict[str, int] | None:
     return cfg
 
 
-def _launch(kind: str, H: int, dtype: torch.dtype, gather: bool, launch) -> None:
+def _tile_candidates(kind: str, H: int, dtype: torch.dtype) -> dict[str, dict[str, int]]:
+    """Arch-portable tile candidates for 16-bit flash read autotuning."""
+    width = max(16, triton.next_power_of_2(H))
+    base = _config(kind, H, dtype)
+    cands: dict[str, dict[str, int]] = {"base": base}
+    if dtype not in (torch.float16, torch.bfloat16):
+        return cands
+    if kind == "fwd":
+        if width >= 512:
+            cands["bm32_bh512"] = {"BM": 32, "BN": 32, "BK": 64, "BH": min(width, 512), "num_warps": 8, "num_stages": 2}
+            cands["bm32_bh256"] = {"BM": 32, "BN": 64, "BK": 64, "BH": min(width, 256), "num_warps": 8, "num_stages": 2}
+            cands["bm64_bh128"] = {"BM": 64, "BN": 64, "BK": 64, "BH": min(width, 128), "num_warps": 8, "num_stages": 2}
+        elif width == 256:
+            cands["bm64_w8"] = {"BM": 64, "BN": 64, "BK": 64, "BH": 256, "num_warps": 8, "num_stages": 2}
+            cands["bm32_bn128"] = {"BM": 32, "BN": 128, "BK": 64, "BH": 256, "num_warps": 8, "num_stages": 2}
+        elif width <= 128:
+            cands["bm64_s2"] = {"BM": 64, "BN": 64, "BK": min(64, width), "BH": width, "num_warps": 4, "num_stages": 2}
+    elif kind == "query":
+        if width >= 512:
+            cands["bm64_bh256"] = {"BM": 64, "BN": 32, "BK": 64, "BH": min(width, 256), "num_warps": 8, "num_stages": 2}
+            cands["bm64_bh512"] = {"BM": 64, "BN": 32, "BK": 64, "BH": min(width, 512), "num_warps": 8, "num_stages": 2}
+        elif width == 256:
+            cands["bm64_bn64"] = {"BM": 64, "BN": 64, "BK": 64, "BH": 256, "num_warps": 8, "num_stages": 2}
+    elif kind == "bank":
+        if width >= 512:
+            cands["bm64_bn32_bh256"] = {"BM": 64, "BN": 32, "BK": 64, "BH": min(width, 256), "num_warps": 8, "num_stages": 2}
+            cands["bm32_bn32_bh512"] = {"BM": 32, "BN": 32, "BK": 64, "BH": min(width, 512), "num_warps": 8, "num_stages": 2}
+        elif width == 256:
+            cands["bm64_bn64"] = {"BM": 64, "BN": 64, "BK": 64, "BH": 256, "num_warps": 8, "num_stages": 2}
+    return cands
+
+
+def _launch(kind: str, query: Tensor, entries: int, gather: bool, launch) -> None:
     """Launch with the tuned tiles, shrinking them if a GPU/dtype lacks the
     shared memory (FP32 operands need twice the 16-bit footprint). The working
-    tiles are cached per kernel, width, operand dtype and bank addressing."""
-    key = (kind, max(16, triton.next_power_of_2(H)), dtype, gather, _input_precision())
-    cfg = _WORKING.get(key) or _config(kind, H, dtype)
+    tiles are cached per device, shape bucket, precision and bank addressing."""
+    import os
+
+    from . import autotune
+
+    batch, rows, H = query.shape
+    device, dtype = query.device, query.dtype
+    prec = _input_precision()
+    override = os.environ.get("DABSN_READ_FLASH_CONFIG")
+    tkey = (f"read_flash_tile_v2|{kind}|H{H}|{dtype}|g{int(gather)}|{prec}"
+            f"|B{autotune.bucket(batch)}|Q{autotune.bucket(rows)}|N{autotune.bucket(entries)}")
+    key = (device, tkey, override, autotune._dist_active())
+    cfg = _WORKING.get(key)
+    if cfg is None and not override and not torch.compiler.is_compiling():
+        cands = _tile_candidates(kind, H, dtype)
+        if len(cands) > 1:
+            hit = autotune.cached(tkey, device)
+            if hit in cands:
+                cfg = cands[hit]
+            elif hit is None and autotune.measurable(device):
+                winner = autotune.choose(
+                    tkey, device, {name: (lambda cfg=cfg: launch(cfg)) for name, cfg in cands.items()},
+                )
+                if winner is not None:
+                    cfg = cands[winner]
+    if cfg is None:
+        cfg = _config(kind, H, dtype)
     while True:
         try:
             launch(cfg)
@@ -401,6 +457,47 @@ if _HAS_TRITON:
         gp = pg * w_p * (u - e_p[:, None])
         g = sg * w_s * (u - e_s[:, None]) + gp + ig * w_i * (un - e_i[:, None])
         return g, gp
+
+    @triton.jit
+    def _bwd_e_kernel(Q, QN, K, KN, V, VN, KROW, NROW, DO, CQ, CK, KB, POS, NHI, SCALE, CG,
+                      LSE, E, T, N, S, H, SEQ: tl.constexpr, GATHER: tl.constexpr,
+                      NORM: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                      BK: tl.constexpr, IP: tl.constexpr):
+        pid = tl.program_id(0)
+        nm = tl.cdiv(T, BM)
+        mb = pid % nm
+        bi = pid // nm
+        b64 = bi.to(tl.int64)
+        rows = mb * BM + tl.arange(0, BM)
+        rmask = rows < T
+        n_hi = tl.load(NHI + bi * nm + mb)
+        lim_a, lim_i = _limits(rows, T, SEQ)
+        iq = _inv_norm(QN, b64, rows, rmask, T, NORM)
+        scale = tl.load(SCALE).to(tl.float32)
+        cg = tl.load(CG).to(tl.float32)
+        e_s = tl.zeros((BM,), tl.float32)
+        e_p = tl.zeros((BM,), tl.float32)
+        e_i = tl.zeros((BM,), tl.float32)
+        for n0 in range(0, n_hi, BN):
+            cols = n0 + tl.arange(0, BN)
+            cmask = cols < N
+            krow, nrow = _bank_rows(KROW, NROW, b64, cols, cmask, N, GATHER)
+            pos = tl.load(POS + b64 * N + cols, cmask, 1 << 30)
+            raw, u, un = _scores3(Q, K, DO, V, VN, b64, rows, krow, nrow, rmask, cmask, T, S, H,
+                                  BM, BN, BK, IP)
+            ik = _inv_norm(KN, b64, krow, cmask, S, NORM)
+            raw = raw * iq[:, None] * ik[None, :]
+            kb = tl.load(KB + b64 * S + krow, cmask, 0.0)
+            s = raw * scale + kb[None, :]
+            p = s + cg * _cocktail(CQ, CK, b64, rows, krow, rmask, cmask, T, S)
+            w_s, w_p, w_i = _weights(s, p, pos, lim_a, lim_i, LSE, b64, rows, rmask, T)
+            e_s += tl.sum(w_s * u, 1)
+            e_p += tl.sum(w_p * u, 1)
+            e_i += tl.sum(w_i * un, 1)
+        base = E + b64 * 3 * T
+        tl.store(base + rows, e_s, rmask)
+        tl.store(base + T + rows, e_p, rmask)
+        tl.store(base + 2 * T + rows, e_i, rmask)
 
     @triton.jit
     def _bwd_query_kernel(Q, QN, K, KN, V, VN, KROW, NROW, DO, CQ, CK, KB, POS, NHI, SCALE, SG,
@@ -644,6 +741,19 @@ def _bank_limits(pos: Tensor, T: int, BM: int, mode: int) -> Tensor:
     return torch.searchsorted(suffix, last.expand(B, nm).contiguous(), right=True).to(torch.int32)
 
 
+def _save_reads(B, T, H, save: bool) -> bool:
+    import os
+
+    if not save:
+        return False
+    if torch.compiler.is_compiling() or not (
+        isinstance(B, int) and isinstance(T, int) and isinstance(H, int)
+    ):
+        return True
+    max_bytes = int(os.environ.get("DABSN_READ_FLASH_MAX_SAVE_BYTES", str(128 << 20)))
+    return B * 3 * T * H * 4 <= max_bytes
+
+
 @on_tensor_device
 def _launch_forward(q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal, mode, ip, save,
                     gather):
@@ -657,16 +767,17 @@ def _launch_forward(q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal, mode
     nrow = pos if nrow is None else nrow
     out = torch.empty_like(q)
     lse = torch.empty((B, 3, T), device=q.device, dtype=torch.float32)
-    reads = torch.empty((B, 3, T, H) if save else (0,), device=q.device, dtype=torch.float32)
+    save_r = _save_reads(B, T, H, save)
+    reads = torch.empty((B, 3, T, H) if save_r else (0,), device=q.device, dtype=torch.float32)
 
     def launch(cfg):
         grid = (B * triton.cdiv(T, cfg["BM"]) * triton.cdiv(H, cfg["BH"]),)
         _fwd_kernel[grid](q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos,
                           _bank_limits(pos, T, cfg["BM"], mode), scal[0:1], scal[1:2],
                           scal[2:3], scal[3:4], scal[4:5], out, lse, reads, T, N, S, H,
-                          SEQ=mode == 0, SAVE=save, GATHER=gather, NORM=norm, IP=_IP[ip], **cfg)
+                          SEQ=mode == 0, SAVE=save_r, GATHER=gather, NORM=norm, IP=_IP[ip], **cfg)
 
-    _launch("fwd", H, q.dtype, gather, launch)
+    _launch("fwd", q, N, gather, launch)
     return out, lse, reads
 
 
@@ -686,13 +797,22 @@ def _launch_backward(do, q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal,
     krow = pos if krow is None else krow
     nrow = pos if nrow is None else nrow
     f = dict(device=q.device, dtype=torch.float32)
-    # Softmax-backward row terms E = rowsum(dO * O) per read, from the saved
-    # per-path reads (no extra pass over the bank).
-    e = torch.einsum("bth,bjth->bjt", do.to(torch.float32), reads).contiguous()
+    common = dict(SEQ=seq, GATHER=gather, NORM=norm, IP=IP)
+    if reads.numel() > 0:
+        # Softmax-backward row terms E = rowsum(dO * O) per read, from saved reads.
+        e = torch.einsum("bth,bjth->bjt", do.to(torch.float32), reads).contiguous()
+    else:
+        e = torch.empty((B, 3, T), **f)
+        bm_e = 64 if q.dtype != torch.float32 or _IP[ip] != "ieee" else 32
+        bk_e = min(64, max(16, triton.next_power_of_2(H)))
+        nm_e = triton.cdiv(T, bm_e)
+        _bwd_e_kernel[(B * nm_e,)](
+            q, qn, k, kn, v, vn, krow, nrow, do, cq, ck, kb, pos,
+            _bank_limits(pos, T, bm_e, mode), scal[0:1], scal[4:5], lse, e,
+            T, N, S, H, BM=bm_e, BN=32, BK=bk_e, num_warps=4, num_stages=1, **common)
     dq = torch.empty((B, T, H), **f)
     dcq = torch.empty((B, T, 4), **f)
     parts = {}
-    common = dict(SEQ=seq, GATHER=gather, NORM=norm, IP=IP)
 
     def launch_query(cfg):
         nm = triton.cdiv(T, cfg["BM"])
@@ -702,7 +822,7 @@ def _launch_backward(do, q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal,
             _bank_limits(pos, T, cfg["BM"], mode), scal[0:1], scal[1:2], scal[2:3], scal[3:4],
             scal[4:5], lse, e, dq, dcq, part, T, N, S, H, **common, **cfg)
 
-    _launch("query", H, q.dtype, gather, launch_query)
+    _launch("query", q, N, gather, launch_query)
     dk = torch.empty((B, N, H), **f)
     dv = torch.empty_like(dk)
     dvn = torch.empty_like(dk)
@@ -716,7 +836,7 @@ def _launch_backward(do, q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal,
             pos if rowlo is None else rowlo, T, N, S, H, PARTIAL=rowlo is not None,
             **common, **cfg)
 
-    _launch("bank", H, q.dtype, gather, launch_bank)
+    _launch("bank", q, N, gather, launch_bank)
     sums = e.sum(dim=(0, 2))
     tail = parts["part"].sum(dim=0)
     dscal = torch.stack([tail[0], sums[0], sums[1], sums[2], tail[1]])
@@ -744,7 +864,7 @@ def _flash_fake(q, k, v, vn, cq, ck, kb, pos, scal, mode, ip, save):
     B, T, H = q.shape
     f = torch.float32
     return (torch.empty_like(q), q.new_empty((B, 3, T), dtype=f),
-            q.new_empty((B, 3, T, H) if save else (0,), dtype=f))
+            q.new_empty((B, 3, T, H) if _save_reads(B, T, H, save) else (0,), dtype=f))
 
 
 @torch.library.custom_op("dabsn::admitted_read_flash_backward", mutates_args=())
@@ -854,7 +974,7 @@ def _tokens_fake(x, w, cock, kba, krow, nrow, pos, scal, mode, ip, save):
     B, T, H = x.shape
     f = torch.float32
     return (torch.empty_like(x), x.new_empty((B, 3, T), dtype=f),
-            x.new_empty((B, 3, T, H) if save else (0,), dtype=f),
+            x.new_empty((B, 3, T, H) if _save_reads(B, T, H, save) else (0,), dtype=f),
             x.new_empty((B, T), dtype=f), x.new_empty((B, T), dtype=f))
 
 
@@ -985,7 +1105,7 @@ def _bank_fake(x, w, cq, ck, kba, krow, nrow, pos, scal, rowlo, mode, ip, save):
     B, T, H = x.shape
     f = torch.float32
     return (torch.empty_like(x), x.new_empty((B, 3, T), dtype=f),
-            x.new_empty((B, 3, T, H) if save else (0,), dtype=f),
+            x.new_empty((B, 3, T, H) if _save_reads(B, T, H, save) else (0,), dtype=f),
             x.new_empty((B, T), dtype=f), w.new_empty(w.shape[:2], dtype=f))
 
 

@@ -7,6 +7,8 @@ across consecutive calls with fresh tensors (replays with a re-pointed table),
 alternating shapes, absent output gradients, FP32 and bf16 autocast.
 Negative control: a table pointing at the wrong tensor is caught."""
 
+import os
+
 import pytest
 import torch
 
@@ -90,11 +92,15 @@ def _assert_matches(graphed, eager, autocast=False):
 
 @pytest.mark.parametrize("autocast", [False, True])
 @pytest.mark.parametrize("use_all", [False, True])
-def test_graphed_stepwise_matches_launched_and_is_deterministic(monkeypatch, autocast, use_all):
+@pytest.mark.parametrize("route", ["stepwise", "stepwise_16", "stepwise_channels_32"])
+def test_graphed_stepwise_matches_launched_and_is_deterministic(monkeypatch, autocast, use_all, route):
     from dabsn.kernels import core_persistent as cp
 
+    monkeypatch.setattr(cp, "_FORCED_ROUTE", route)
+    monkeypatch.setenv("DABSN_STEPWISE_CPP", "0")
     H = 64
     core = _core(H)
+    monkeypatch.setattr(cp, "_STEP_GRAPH_CHUNK", 8)
     g = torch.Generator(device="cuda").manual_seed(1)
     # Alternating shapes: two graphs per direction, each replayed with fresh tensors.
     shapes = [(40, 9), (33, 17), (40, 9), (33, 17), (40, 9)]
@@ -104,6 +110,8 @@ def test_graphed_stepwise_matches_launched_and_is_deterministic(monkeypatch, aut
     assert not cp._STEP_GRAPHS
     graphed = _run(monkeypatch, True, core, inputs, autocast, use_all)
     assert len(cp._STEP_GRAPHS) == 4  # (fwd, bwd) x two shapes, reused on replay
+    assert all(8 in entry["graphs"] and len(entry["graphs"]) <= 2
+               for entry in cp._STEP_GRAPHS.values())
     _assert_matches(graphed, eager, autocast)
     # Run to run: two passes of pure replays are bitwise equal.
     again = _run(monkeypatch, True, core, inputs, autocast, use_all)
@@ -157,7 +165,8 @@ def test_graphed_stepwise_fallbacks(monkeypatch, mode):
     graphed = _run(monkeypatch, True, core, inputs, False, True)
     _assert_matches(graphed, eager)
     if mode == "capture_fails":
-        assert all(entry["graph"] is None for entry in cp._STEP_GRAPHS.values())
+        assert all(graph is None for entry in cp._STEP_GRAPHS.values()
+                   for graph in entry["graphs"].values())
     else:
         assert len(cp._STEP_GRAPHS) == 1
 
@@ -182,3 +191,94 @@ def test_graphed_stepwise_two_cores_share_operand(monkeypatch):
     for i, core in enumerate(cores):
         _assert_matches(outs[i], core._eager * 2, True)
     assert not torch.equal(outs[0][0][0], outs[1][0][0])
+
+
+@pytest.mark.parametrize("autocast", [False, True])
+@pytest.mark.parametrize("graphed", [False, True])
+@pytest.mark.parametrize("batch,steps,hidden", [(35, 13, 72), (64, 37, 256), (65, 41, 257)])
+def test_cpp_stepwise_dispatch_and_parity(monkeypatch, autocast, graphed, batch, steps, hidden):
+    from dabsn.kernels import autotune, core_persistent
+    from dabsn.kernels.cuda_ext import load_cuda_ext
+
+    if os.environ.get("DABSN_TEST_CPP_STEPWISE") != "1":
+        pytest.skip("enable the required native CUDA extension validation")
+    if autocast and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    extension = load_cuda_ext(torch.device("cuda", torch.cuda.current_device()), required=True)
+    suffix = "_tab_cuda" if graphed else "_cuda"
+    called = set()
+    for direction in ("fwd", "bwd"):
+        name = f"launch_core_stepwise_{direction}{suffix}"
+        native = getattr(extension, name)
+
+        def track(*args, launcher=native, name=name):
+            launched = launcher(*args)
+            assert launched
+            called.add(name)
+            return launched
+
+        monkeypatch.setattr(extension, name, track)
+    core = _core(hidden)
+    x = torch.randn((batch, steps, hidden), device="cuda")
+    cot = torch.randn((batch, steps, 2 * hidden), device="cuda")
+    monkeypatch.setenv("DABSN_STEPWISE_CPP", "0")
+    expected = _run(monkeypatch, False, core, [(x, cot)], autocast, True)
+    if hidden == 256:
+        monkeypatch.setenv("DABSN_STEPWISE_CPP", "auto")
+        monkeypatch.setenv("DABSN_CORE_STEPWISE", "0")
+        monkeypatch.setattr(core_persistent, "_FORCED_ROUTE", None)
+        monkeypatch.setattr(autotune, "cached", lambda key, device: "stepwise_cpp")
+    else:
+        monkeypatch.setenv("DABSN_STEPWISE_CPP", "1")
+    actual = _run(monkeypatch, graphed, core, [(x, cot)], autocast, True)
+    assert called == {f"launch_core_stepwise_{d}{suffix}" for d in ("fwd", "bwd")}
+    _assert_matches(actual, expected, autocast)
+    if not autocast and hidden == 257:
+        # This input places one FP32 preactivation on either side of the
+        # hardsigmoid cutoff depending on the recurrent GEMM layout.
+        with monkeypatch.context() as oracle:
+            oracle.setattr(core, "forward", core._reference_forward_from_state)
+            reference = _step(core, x, cot, False, True)
+        for outputs in (actual[0], expected[0]):
+            torch.testing.assert_close(outputs[7], reference[7], atol=4e-6, rtol=2e-6)
+
+
+@pytest.mark.parametrize("batch,hidden", [(1, 2053), (35, 131)])
+@pytest.mark.parametrize("autocast", [False, True])
+def test_fused_stepwise_uses_one_product_epilogue_and_matches_split_route(
+    monkeypatch, batch, hidden, autocast,
+):
+    from dabsn.kernels import core_persistent as cp
+
+    if autocast and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    steps = 11
+    model = _core(hidden)
+    x = torch.randn(batch, steps, hidden, device="cuda")
+    cot = torch.randn(batch, steps, 2 * hidden, device="cuda")
+    monkeypatch.setattr(cp, "_STEP_GRAPH_CHUNK", 4)
+    monkeypatch.setenv("DABSN_STEPWISE_CPP", "0")
+    monkeypatch.setenv("DABSN_STEPWISE_FUSED", "0")
+    expected = _run(monkeypatch, False, model, [(x, cot)], autocast, True)
+    monkeypatch.setenv("DABSN_STEPWISE_FUSED", "1")
+    native_mm = []
+    mm = cp._mm32
+    mm_into = cp._mm32_into
+
+    def track_mm(*args):
+        native_mm.append("gemm")
+        return mm(*args)
+
+    def track_mm_into(*args):
+        native_mm.append("gemm_into")
+        return mm_into(*args)
+
+    monkeypatch.setattr(cp, "_mm32", track_mm)
+    monkeypatch.setattr(cp, "_mm32_into", track_mm_into)
+    eager = _run(monkeypatch, False, model, [(x, cot)], autocast, True)
+    assert native_mm == ["gemm"]  # only the final gradient of the initial state
+    native_mm.clear()
+    captured = _run(monkeypatch, True, model, [(x, cot)], autocast, True)
+    assert "gemm_into" in native_mm  # the same final product outside replay
+    _assert_matches(eager, expected, autocast)
+    _assert_matches(captured, expected, autocast)

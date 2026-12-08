@@ -123,3 +123,83 @@ def test_negative_control_without_carry(monkeypatch):
     monkeypatch.setattr(ct, "_cscan_carry_kernel", NoCarry())
     got = _run("dense", 64, 96, 96, 3, 200, False, 4, monkeypatch)
     assert float((got[0] - ref[0]).abs().max()) > 1e-3
+
+
+@pytest.mark.parametrize("activation", [0, 1, 2])
+@pytest.mark.parametrize("operand_mode", [0, 2])
+def test_sparse_event_scan_matches_time_scan(monkeypatch, activation, operand_mode):
+    pytest.importorskip("triton")
+    from dabsn.kernels import capacity_triton as ct
+
+    if operand_mode and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    b, t, d, s, groups, units, width = 3, 131, 71, 61, 127, 5, 3
+    a, c = units * width, units * width * groups
+    gen = torch.Generator(device="cuda").manual_seed(451)
+
+    def rand(*shape):
+        return torch.randn(shape, device="cuda", generator=gen)
+
+    bucket = torch.randint(groups, (b, t), device="cuda", generator=gen)
+    bucket[0, :87] = 0
+    indices = bucket.unsqueeze(-1) * units + torch.arange(units, device="cuda")
+    x, key, gate, value = rand(b, t, d), rand(c, d) * 0.1, rand(c, d) * 0.1, rand(c, s) * 0.1
+    bias, logit, gain = rand(c), rand(c), rand()
+    initial, dy, df = rand(b, c), rand(b, t, s), rand(b, c)
+
+    def run():
+        z = initial.clone()
+        if activation:
+            f = ct.grouped_gated_forward(
+                x, key, gate, bias, logit, value, gain, z, indices, True, operand_mode, width, activation,
+            )
+            g = ct.grouped_gated_backward(
+                x, key, gate, logit, value, gain, indices, *f[1:], dy, df,
+                True, operand_mode, width, activation,
+            )
+        else:
+            f = ct.grouped_forward(x, key, bias, logit, value, gain, z, indices, True, operand_mode, width)
+            g = ct.grouped_backward(
+                x, key, logit, value, gain, indices, *f[1:], dy, df, True, operand_mode, width,
+            )
+        return (z, *f, *g)
+
+    monkeypatch.setenv("DABSN_CAPACITY_CHUNKED_SCAN", "0")
+    monkeypatch.setenv("DABSN_CAPACITY_SEGMENT_SCAN", "0")
+    expected = run()
+    counters = {name: _Counting(getattr(ct, name))
+                for name in ("_segment_scan_kernel", "_segment_reverse_kernel")}
+    for name, wrapped in counters.items():
+        monkeypatch.setattr(ct, name, wrapped)
+    monkeypatch.setenv("DABSN_CAPACITY_SEGMENT_SCAN", "1")
+    actual = run()
+    assert all(counter.calls == 1 for counter in counters.values())
+    tol = 2e-2 if operand_mode else 5e-5
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, atol=tol, rtol=tol)
+
+
+def test_split_k_capacity_weight_gradient_matches_unsplit(monkeypatch):
+    pytest.importorskip("triton")
+    from dabsn.kernels import capacity_triton as ct
+
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    b, t, a, c, width = 1, 4609, 19, 76, 95
+    p = torch.randn(b, t, a, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(b, t, width, device="cuda", dtype=torch.bfloat16)
+    bucket = (torch.arange(t, device="cuda") % 3).view(b, t)
+    indices = bucket[..., None] * a + torch.arange(a, device="cuda")
+    groups = ct._groups(indices, b, t, a, c, True)
+    scale = torch.tensor(0.38, device="cuda")
+    expected = ct._tn(p, x, groups, scale=scale, lowp=2)
+    monkeypatch.setenv("DABSN_CAPACITY_TN_SPLIT", "1")
+
+    def choose_split(op, *args, splits=(), **kwargs):
+        assert op == "tn" and 4 in splits
+        return {**ct.GROUP_CONFIG[op], "SPLITS": 4}
+
+    monkeypatch.setattr(ct, "_choose_group_cfg", choose_split)
+    actual = ct._tn(p, x, groups, scale=scale, lowp=2)
+    torch.testing.assert_close(actual, expected, atol=2e-4, rtol=1e-5)
+    assert torch.equal(actual, ct._tn(p, x, groups, scale=scale, lowp=2))
