@@ -15,6 +15,17 @@ from pathlib import Path
 import pytest
 import torch
 
+
+def test_cpu_training_op_schemas():
+    import dabsn.kernels.cpu  # noqa: F401
+
+    for suffix, arguments in (("forward", "Tensor[] inputs"),
+                              ("backward", "Tensor[] inputs, Tensor[] tape, Tensor[] grads")):
+        name = "_cpu_core_training_" + suffix
+        schema = getattr(torch.ops.dabsn, name).default._schema
+        assert str(schema) == f"dabsn::{name}({arguments}) -> Tensor[]"
+
+
 SCRIPT = textwrap.dedent('''
     import sys, torch
     import dabsn

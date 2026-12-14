@@ -65,7 +65,7 @@ packages = ["dabsn", "dabsn.kernels", "dabsn.reproductions", "dabsn.runtime"]
 version = {attr = "dabsn.__version__"}
 
 [tool.setuptools.package-data]
-dabsn = ["kernels/*.cpp", "kernels/*.cu"]
+dabsn = ["kernels/*.cpp", "kernels/*.cu", "kernels/*.h", "kernels/*.cuh"]
 
 [tool.setuptools.data-files]
 "share/doc/dabsn" = ["docs/THROUGHPUT.md"]

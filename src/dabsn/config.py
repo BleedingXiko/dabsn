@@ -104,6 +104,7 @@ class CapacityConfig:
     address_seed: int = 0
     injection_gain: float = 0.25
     initial_retention: float = 0.05
+    placement: Literal["parallel", "behind"] = "parallel"
 
     @property
     def active_fraction(self) -> float:
@@ -120,6 +121,8 @@ class CapacityConfig:
         return 1.0 - self.active_fraction
 
     def validate(self) -> "CapacityConfig":
+        if self.placement not in {"parallel", "behind"}:
+            raise ValueError("capacity.placement must be parallel or behind")
         if self.mode not in {"dense", "sparse"}:
             raise ValueError("capacity.mode must be dense or sparse")
         if self.activation not in {"tanh", "swiglu", "bounded_gate"}:
@@ -209,10 +212,13 @@ def validate_training_architecture(
 ) -> None:
     if temporal_credit not in {"bptt", "online"}:
         raise ValueError("temporal_credit must be bptt or online")
-    del capacity  # Capacity is optional in both modes.
     if temporal_credit == "online":
         if mlp_ratio is not None or moe is not None:
             raise ValueError("downstream MLP and MoE require BPTT")
+        if capacity is not None and capacity.placement == "behind":
+            # Online credit through Capacity behind the Block would carry a trace
+            # over every Block parameter per Capacity feature; use BPTT.
+            raise ValueError("behind Capacity requires BPTT")
     elif mlp_ratio is not None and moe is not None:
         raise ValueError("choose a downstream MLP or MoE")
 
@@ -259,6 +265,9 @@ class DABSNLayerSpec:
         }
         if self.capacity is not None:
             data["capacity"] = asdict(self.capacity)
+            if self.capacity.placement == "parallel":
+                # Preserve existing layer metadata and memory fingerprints.
+                data["capacity"].pop("placement")
         return data
 
 

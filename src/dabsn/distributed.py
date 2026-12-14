@@ -540,9 +540,11 @@ def make_grad_scaler(state: DistributedState, precision: str):
 
 
 def _model_backbone(module):
+    from .model import DABSNBackbone
+
     while isinstance(module, nn.Module):
         backbone = getattr(module, "backbone", None)
-        if backbone is not None:
+        if isinstance(backbone, DABSNBackbone):
             return backbone
         module = getattr(module, "module", None)
     return None
@@ -551,7 +553,9 @@ def _model_backbone(module):
 def _component_fsdp_boundaries(module: nn.Module) -> tuple[nn.Module, ...]:
     backbone = _model_backbone(module)
     if backbone is None:
-        return ()
+        from .model import DABSNBlock
+        return tuple(child for child in module.modules()
+                     if child is not module and isinstance(child, DABSNBlock))
     boundaries = []
     if backbone.layer_spec.tensor_parallel_axis is None:
         boundaries.append(backbone.layer)
@@ -561,10 +565,14 @@ def _component_fsdp_boundaries(module: nn.Module) -> tuple[nn.Module, ...]:
 
 
 def _parallel_bindings(module):
-    backbone = _model_backbone(module)
-    if backbone is None:
-        return ()
-    return getattr(backbone, "_parallel_bindings", ())
+    # Bindings may be attached to any backbone, not only DABSNBackbone. Missing
+    # one would silently drop sharded parameters from the gradient norm.
+    while isinstance(module, nn.Module):
+        bindings = getattr(getattr(module, "backbone", None), "_parallel_bindings", None)
+        if bindings is not None:
+            return bindings
+        module = getattr(module, "module", None)
+    return ()
 
 
 def _bind_parallel_owners(module, context):
@@ -1029,7 +1037,9 @@ def state_dict_digest(state: object) -> str:
                 "shape": list(tensor.shape),
             }
             digest.update(json.dumps(header, sort_keys=True).encode("utf-8"))
-            digest.update(tensor.view(torch.uint8).numpy().tobytes())
+            # Flatten first: a 0-dim tensor (an optimizer step counter) cannot be
+            # reinterpreted as bytes, and the shape is already in the header.
+            digest.update(tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
             return
         if isinstance(value, dict):
             digest.update(b"dict{")
@@ -1314,6 +1324,44 @@ def _distributed_rng_state(state: DistributedState) -> dict[str, Tensor]:
     return {"cpu": cpu, "cuda": cuda}
 
 
+def _training_config(model: nn.Module) -> dict[str, object]:
+    """Read a portable config or the custom model's explicit resume contract."""
+    import json
+
+    current = model
+    seen = set()
+    while id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, DABSNSequenceModule):
+            current = current.body
+            continue
+        if isinstance(current, (DABSNModel, DABSNTaskModel, DABSNSequenceLM)):
+            return dabsn_config_dict(current)
+        contract = getattr(current, "dabsn_checkpoint_config", None)
+        if callable(contract):
+            config = contract()
+            if not isinstance(config, dict) or not config:
+                raise ValueError("dabsn_checkpoint_config() must return a nonempty JSON object")
+            encoded = json.dumps(config, sort_keys=True, allow_nan=False)
+            return {"model_kind": "custom", "construction": json.loads(encoded)}
+        child = getattr(current, "module", None)
+        if not isinstance(child, nn.Module):
+            break
+        current = child
+    raise TypeError("custom sharded checkpoints require dabsn_checkpoint_config()")
+
+
+def _validate_training_config(model, manifest):
+    saved = manifest.get("config") or {}
+    current = _training_config(model)
+    if "custom" in (saved.get("model_kind"), current.get("model_kind")):
+        if saved != current:
+            raise ValueError("custom model checkpoint configuration mismatch")
+    elif ((saved.get("capacity") or {}).get("placement", "parallel")
+          != (current.get("capacity") or {}).get("placement", "parallel")):
+        raise ValueError("checkpoint Capacity placement mismatch")
+
+
 def save_sharded_training_checkpoint(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -1335,6 +1383,7 @@ def save_sharded_training_checkpoint(
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
 
+    config = _training_config(model)
     destination = Path(path)
     transaction = uuid.uuid4().hex if state.is_main else None
     if state.enabled:
@@ -1383,8 +1432,7 @@ def save_sharded_training_checkpoint(
         os.replace(temporary_worker_state, worker_state)
     barrier(state)
     if state.is_main:
-        raw = unwrap_dabsn_artifact(model)
-        providers = sorted({binding.provider_key for binding in _parallel_bindings(raw)})
+        providers = sorted({binding.provider_key for binding in _parallel_bindings(model)})
         manifest = {
             "format": "dabsn-distributed-checkpoint",
             "version": 2,
@@ -1392,9 +1440,7 @@ def save_sharded_training_checkpoint(
             "framework_version": "2.0.0",
             "torch_version": torch.__version__,
             "step": int(step),
-            "config": (
-                dabsn_config_dict(raw)
-            ),
+            "config": config,
             "extra": extra or {},
             "providers": providers,
             "reshardable_providers": reshardable_checkpoint_providers(model),
@@ -1562,6 +1608,7 @@ def load_sharded_training_checkpoint(
     )
 
     manifest = inspect_sharded_training_checkpoint(path)
+    _validate_training_config(model, manifest)
     _validate_checkpoint_topology(
         manifest,
         state,
@@ -1670,9 +1717,14 @@ def load_sharded_training_checkpoint(
         options=options,
     )
     if unsaved_slots:
-        parameters = dict(model.named_parameters())
+        # Slot names are wrapper-free (DCP drops DDP's "module." prefix);
+        # normalize both sides so the lookup matches under every wrapper.
+        parameters = {
+            _normalize_distributed_state_key(name): parameter
+            for name, parameter in model.named_parameters()
+        }
         for name in unsaved_slots:
-            parameter = parameters.get(name)
+            parameter = parameters.get(_normalize_distributed_state_key(name))
             if parameter is not None:
                 optimizer.state.pop(parameter, None)
     if manifest.get("has_scaler_state"):
@@ -1709,6 +1761,7 @@ def load_sharded_model_checkpoint(
     )
 
     manifest = inspect_sharded_training_checkpoint(path)
+    _validate_training_config(model, manifest)
     _validate_checkpoint_topology(
         manifest,
         state,

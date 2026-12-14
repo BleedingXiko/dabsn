@@ -157,6 +157,9 @@ model = DABSNModel(
 )
 ```
 
+These are conveniences, not requirements. `DABSNBlock` is an ordinary
+`nn.Module`, so a custom model can place it next to any MLP or MoE, its own
+or a library's; see [block composition](ARCHITECTURE.md#block-composition).
 The [architecture contract](ARCHITECTURE.md) describes every construction
 option.
 
@@ -180,7 +183,9 @@ relative to the Core width without changing `size` or `active_units`;
 SwiGLU), or `"bounded_gate"`. Parameter and state storage grow with `size`
 (and `capacity_ratio` when set); sparse compute uses only the selected units.
 Capacity is optional, works with all three geometries, and supports BPTT and
-online credit on the reference, C++ CPU, and Triton CUDA paths. Use
+online credit on the reference, C++ CPU, and Triton CUDA paths. By default it
+reads the layer input alongside Read; `placement="behind"` instead applies it
+to the completed layer output, and trains with BPTT only. Use
 `build_training_optimizer`, which gives sparse unit parameters SparseAdam and
 everything else AdamW. See the [Capacity API and state contract](docs/capacity.md)
 for addressing, custom AMP and clipping loops, and checkpoint contents.
@@ -276,8 +281,11 @@ print(status())
 Backend activation is process-wide, and required native execution raises
 rather than silently switching runtime families. Where several exact CUDA
 routes exist for a shape, the faster one is measured on first use and cached
-per GPU; nothing needs to be configured. Kernel coverage, precision, and the
-override variables are in the [runtime contract](ARCHITECTURE.md#runtime-contract).
+per GPU; nothing needs to be configured. To skip measurement or choose a
+route by hand, pin individual decisions with `dabsn.kernels.kernel_choices`;
+`kernel_options()` lists them. See [manual kernel selection](ARCHITECTURE.md#manual-kernel-selection).
+Kernel coverage, precision, and the override variables are in the
+[runtime contract](ARCHITECTURE.md#runtime-contract).
 
 See [throughput benchmarks](docs/THROUGHPUT.md) for full language-model training,
 Core and Read timings, and the Capacity, MoE, MLP, and Engram comparisons.
@@ -292,6 +300,9 @@ restored = load_dabsn("model.safetensors", map_location="cpu")
 ```
 
 Atomic SafeTensors checkpoints preserve the layer configuration and weights.
+A ready-made language model can also use `model.save_pretrained(directory)`
+and `DABSNSequenceLM.from_pretrained(directory)`; custom models save an
+ordinary PyTorch state dict with their construction settings.
 Registered external experts require explicit trust when loading. Optimizer and
 carried training state are stored separately.
 

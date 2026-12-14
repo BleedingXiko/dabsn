@@ -15,6 +15,9 @@
 #include <cublas_v2.h>
 #include <cooperative_groups.h>
 #include <mma.h>
+#include "core_gemv.cu"
+#include "core_mma.cu"
+#include "read_flash_cuda.cu"
 
 #include <algorithm>
 #include <cmath>
@@ -111,9 +114,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 constexpr int WS_WARPS = 8;
 constexpr int WS_MMA_TILE = 16;
-constexpr int WS_MMA_ELEMENTS = WS_MMA_TILE * WS_MMA_TILE;
 constexpr size_t WS_MMA_SCRATCH =
-    WS_WARPS * WS_MMA_ELEMENTS * (sizeof(float) + sizeof(uint16_t)) + 31;
+    2 * WS_WARPS * 32 * sizeof(float4) + 31;
 
 template <typename T>
 __device__ __forceinline__ bool ws_tensor_product(
@@ -123,62 +125,107 @@ __device__ __forceinline__ bool ws_tensor_product(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if constexpr (std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) {
     if (enabled) {
-      namespace wmma = nvcuda::wmma;
-      using Scalar = std::conditional_t<std::is_same_v<T, at::Half>, __half, __nv_bfloat16>;
-      const int tid = threadIdx.x;
-      const int warp = tid / 32;
-      const int lane = tid % 32;
+      constexpr bool IS_BF = std::is_same_v<T, at::BFloat16>;
+      const int warp = threadIdx.x >> 5;
+      const int lane = threadIdx.x & 31;
+      const int group_id = lane >> 2;
+      const int pair = lane & 3;
       const int tiles = output_cols / WS_MMA_TILE;
       const int shards = WS_WARPS / tiles;
-      const int tile_col = (warp % tiles) * WS_MMA_TILE;
+      const int tile = warp % tiles;
+      const int tile_col = tile * WS_MMA_TILE;
       const int shard = warp / tiles;
-      const uintptr_t anchored = (reinterpret_cast<uintptr_t>(scratch) + 31u) & ~uintptr_t(31u);
-      auto* tile_inputs = reinterpret_cast<T*>(anchored);
-      auto* partials = reinterpret_cast<float*>(tile_inputs + WS_WARPS * WS_MMA_ELEMENTS);
-      T* tile_input = tile_inputs + warp * WS_MMA_ELEMENTS;
-      auto tile_a = wmma::fragment<wmma::matrix_a, 16, 16, 16, Scalar, wmma::row_major>{};
-      auto tile_b = wmma::fragment<wmma::matrix_b, 16, 16, 16, Scalar, wmma::col_major>{};
-      auto acc = wmma::fragment<wmma::accumulator, 16, 16, 16, float>{};
-      wmma::fill_fragment(acc, 0.0f);
+      const int half = output_cols / 2;
+      const int r0_local = tile_col + group_id;
+      const int r1_local = r0_local + 8;
+      const int gr0 = (second_row < 0 || r0_local < half) ? (first_row + r0_local)
+                                                           : (second_row + r0_local - half);
+      const int gr1 = (second_row < 0 || r1_local < half) ? (first_row + r1_local)
+                                                           : (second_row + r1_local - half);
+      const unsigned* x_u = reinterpret_cast<const unsigned*>(input);
+      const int x_stride = inner >> 1;
+      const int b0 = group_id < batch ? group_id : 0;
+      const int b1 = (8 + group_id) < batch ? (8 + group_id) : 0;
+      const bool two_groups = batch > 8;
+
+      float4 c0 = {0.0f, 0.0f, 0.0f, 0.0f};
+      float4 c1 = {0.0f, 0.0f, 0.0f, 0.0f};
+
       for (int k = shard * WS_MMA_TILE; k < inner; k += shards * WS_MMA_TILE) {
-        const T* tile_data = input + k;
-        int stride = inner;
-        if (batch < WS_MMA_TILE) {
-          for (int element = lane; element < WS_MMA_ELEMENTS; element += 32) {
-            const int m = element / WS_MMA_TILE;
-            const int column = element % WS_MMA_TILE;
-            tile_input[element] = m < batch ? input[static_cast<int64_t>(m) * inner + k + column]
-                                            : from_f32<T>(0.0f);
-          }
-          __syncwarp();
-          tile_data = tile_input;
-          stride = WS_MMA_TILE;
+        const unsigned* w0_ptr;
+        const unsigned* w1_ptr;
+        if (k < pinned_inner) {
+          w0_ptr = reinterpret_cast<const unsigned*>(
+              pinned + static_cast<int64_t>(r0_local) * pinned_inner + k);
+          w1_ptr = reinterpret_cast<const unsigned*>(
+              pinned + static_cast<int64_t>(r1_local) * pinned_inner + k);
+        } else {
+          w0_ptr = reinterpret_cast<const unsigned*>(
+              weights + static_cast<int64_t>(gr0) * inner + k);
+          w1_ptr = reinterpret_cast<const unsigned*>(
+              weights + static_cast<int64_t>(gr1) * inner + k);
         }
-        wmma::load_matrix_sync(tile_a, reinterpret_cast<const Scalar*>(tile_data), stride);
-        const int half = output_cols / 2;
-        const int global_row = second_row < 0 || tile_col < half ? first_row + tile_col
-                                                               : second_row + tile_col - half;
-        const T* weight_tile = k < pinned_inner
-            ? pinned + tile_col * pinned_inner + k
-            : weights + static_cast<int64_t>(global_row) * inner + k;
-        const int weight_stride = k < pinned_inner ? pinned_inner : inner;
-        wmma::load_matrix_sync(tile_b, reinterpret_cast<const Scalar*>(weight_tile), weight_stride);
-        wmma::mma_sync(acc, tile_a, tile_b, acc);
-        if (batch < WS_MMA_TILE) __syncwarp();
+        const unsigned a0 = w0_ptr[pair];
+        const unsigned a1 = w1_ptr[pair];
+        const unsigned a2 = w0_ptr[pair + 4];
+        const unsigned a3 = w1_ptr[pair + 4];
+
+        const int j = (k >> 1) + pair;
+        const unsigned* v0_ptr = x_u + static_cast<int64_t>(b0) * x_stride + j;
+        const unsigned v0 = v0_ptr[0], v1 = v0_ptr[4];
+        #define WS_MMA(TYPE, C) asm volatile( \
+          "mma.sync.aligned.m16n8k16.row.col.f32." TYPE "." TYPE ".f32 " \
+          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" \
+          : "+f"(C.x), "+f"(C.y), "+f"(C.z), "+f"(C.w) \
+          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(v0), "r"(v1))
+        if constexpr (IS_BF) { WS_MMA("bf16", c0); } else { WS_MMA("f16", c0); }
+        #undef WS_MMA
+
+        if (two_groups) {
+          const unsigned* v1_ptr = x_u + static_cast<int64_t>(b1) * x_stride + j;
+          const unsigned u0 = v1_ptr[0], u1 = v1_ptr[4];
+          #define WS_MMA2(TYPE, C) asm volatile( \
+            "mma.sync.aligned.m16n8k16.row.col.f32." TYPE "." TYPE ".f32 " \
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" \
+            : "+f"(C.x), "+f"(C.y), "+f"(C.z), "+f"(C.w) \
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(u0), "r"(u1))
+          if constexpr (IS_BF) { WS_MMA2("bf16", c1); } else { WS_MMA2("f16", c1); }
+          #undef WS_MMA2
+        }
       }
-      wmma::store_matrix_sync(partials + warp * WS_MMA_ELEMENTS, acc, WS_MMA_TILE,
-                              wmma::mem_row_major);
+
+      const uintptr_t anchored = (reinterpret_cast<uintptr_t>(scratch) + 15u) & ~uintptr_t(15u);
+      auto* partials = reinterpret_cast<float4*>(anchored);
+      partials[(tile * shards + shard) * 32 + lane] = c0;
+      if (two_groups) {
+        partials[(WS_WARPS + tile * shards + shard) * 32 + lane] = c1;
+      }
       __syncthreads();
-      for (int element = tid; element < batch * output_cols; element += WS_WARPS * 32) {
-        const int m = element / output_cols;
-        const int col = element % output_cols;
-        const int tile = col / WS_MMA_TILE;
-        const int offset = m * WS_MMA_TILE + col % WS_MMA_TILE;
-        float sum = 0.0f;
-        for (int part = 0; part < shards; ++part) {
-          sum += partials[(part * tiles + tile) * WS_MMA_ELEMENTS + offset];
+
+      const int out_g = warp / tiles;
+      const int out_t = warp % tiles;
+      if (out_g == 0 || (out_g == 1 && two_groups)) {
+        const float4* base = partials + (out_g * WS_WARPS + out_t * shards) * 32;
+        float4 sum = base[lane];
+        #pragma unroll
+        for (int s = 1; s < shards; ++s) {
+          const float4 p = base[s * 32 + lane];
+          sum.x += p.x;
+          sum.y += p.y;
+          sum.z += p.z;
+          sum.w += p.w;
         }
-        output[element] = sum;
+        const int r0 = out_t * WS_MMA_TILE + group_id;
+        const int r1 = r0 + 8;
+        const int col0 = 8 * out_g + pair * 2;
+        if (col0 < batch) {
+          output[col0 * output_cols + r0] = sum.x;
+          output[col0 * output_cols + r1] = sum.z;
+        }
+        if (col0 + 1 < batch) {
+          output[(col0 + 1) * output_cols + r0] = sum.y;
+          output[(col0 + 1) * output_cols + r1] = sum.w;
+        }
       }
       return true;
     }
@@ -513,24 +560,19 @@ __global__ __launch_bounds__(256) void core_ws_bwd_kernel(
     smem_carry[2 * MAX_B * MAX_BN + idx] = GC[static_cast<int64_t>(m) * H + col];
   }
   float loc_s0 = 0.0f, loc_s1 = 0.0f, loc_s2 = 0.0f;
+  // All 8 warps execute reverse pointwise math in parallel: warp w owns rows m = w, w+8, ...
+  // and keeps per-channel parameter accumulators in registers across all T steps.
+  float p_m[16];
+  #pragma unroll
+  for (int p = 0; p < 16; ++p) p_m[p] = 0.0f;
   __syncthreads();
 
   for (int step_i = 0; step_i < T; ++step_i) {
     const int t = T - 1 - step_i;
     op_t* d_cur = DBuf + static_cast<int64_t>(t & 1) * B * H2;
 
-    // Local reverse step for idx in [0, B * bn)
-    // Note: B * bn <= 16 * 32 = 512; to avoid race on smem_pacc[p * MAX_BN + u] across m,
-    // have thread tid < bn loop over m = 0 .. B - 1! Since bn <= 32, threads 0..bn-1 own column u
-    // exclusively (deterministic m=0..B-1 accumulation order, zero atomics!).
-    // Even better: parallelize (m, u) for _bwd_local into smem scratch, or since B*bn <= 256 for
-    // BN=16, B<=16 (or B*bn <= 512 for BN=32, B=16), compute per-(m,u) and reduce over m!
-    float p_m[16];
-    #pragma unroll
-    for (int p = 0; p < 16; ++p) p_m[p] = 0.0f;
-
-    if (tid < bn) {
-      const int u = tid;
+    if (lane < bn) {
+      const int u = lane;
       const int col = n0 + u;
       const float kappa = smem_par[1 * MAX_BN + u];
       const float recover = smem_par[2 * MAX_BN + u];
@@ -553,7 +595,7 @@ __global__ __launch_bounds__(256) void core_ws_bwd_kernel(
       const float suppress = smem_par[19 * MAX_BN + u];
       const float sig_lk = smem_par[20 * MAX_BN + u];
 
-      for (int m = 0; m < B; ++m) {
+      for (int m = warp_id; m < B; m += WS_WARPS) {
         const int idx = m * bn + u;
         const int64_t tidx = (static_cast<int64_t>(m) * T + t) * H + col;
         const int64_t uidx = (static_cast<int64_t>(m) * T + t) * H2 + col;
@@ -581,7 +623,8 @@ __global__ __launch_bounds__(256) void core_ws_bwd_kernel(
         const float gen = smem_carry[1 * MAX_B * MAX_BN + idx];
         const float gc_new = smem_carry[2 * MAX_B * MAX_BN + idx] + gco;
 
-        const float nov = fast_tanh(fabsf(ay - b_prev));
+        const float diff = ay - b_prev;
+        const float nov = fast_tanh(fabsf(diff));
         const float tanh_b = fast_tanh(b_prev);
         const float neff = nov * (1.0f - suppress * c_t);
         const float k_sig = ks * gate + ky * y + kb * tanh_b + kn * neff + kbias + kc * c_t;
@@ -621,10 +664,8 @@ __global__ __launch_bounds__(256) void core_ws_bwd_kernel(
         const float g_stress = g_c_new * (1.0f - decay);
         const float g_nov = gnov_eff * (1.0f - suppress * c_new) + g_stress * (1.0f - e_prev);
         const float g_e_prev_cort = -g_stress * nov;
-        const float diff = ay - b_prev;
-        const float nc = fast_tanh(fabsf(diff));
         const float sgn = diff > 0.0f ? 1.0f : (diff < 0.0f ? -1.0f : 0.0f);
-        const float d_nov = (gnov0 + g_nov) * (1.0f - nc * nc) * sgn;
+        const float d_nov = (gnov0 + g_nov) * (1.0f - nov * nov) * sgn;
         const float d_expr = d_expr_main + d_nov;
 
         const int64_t didx = static_cast<int64_t>(m) * H2 + col;
@@ -659,8 +700,6 @@ __global__ __launch_bounds__(256) void core_ws_bwd_kernel(
         loc_s1 += gb_new * (p * ay) * sig_lam;
         loc_s2 += gnov_eff * nov * (-c_new) * suppress * (1.0f - suppress);
       }
-      #pragma unroll
-      for (int p = 0; p < 16; ++p) smem_pacc[p * MAX_BN + u] += p_m[p];
     }
 
     grid.sync();
@@ -694,10 +733,22 @@ __global__ __launch_bounds__(256) void core_ws_bwd_kernel(
     GE[static_cast<int64_t>(m) * H + col] = smem_carry[1 * MAX_B * MAX_BN + idx];
     GC[static_cast<int64_t>(m) * H + col] = smem_carry[2 * MAX_B * MAX_BN + idx];
   }
-  for (int idx = tid; idx < 16 * bn; idx += 256) {
-    const int p = idx / bn;
-    const int u = idx % bn;
-    PAcc[p * H + n0 + u] = smem_pacc[p * MAX_BN + u];
+  __syncthreads();
+  // Deterministic 8-warp reduction of p_m[0..15] reusing smem_carry (now free).
+  for (int p = 0; p < 16; ++p) {
+    if (lane < bn) {
+      smem_carry[warp_id * MAX_BN + lane] = p_m[p];
+    }
+    __syncthreads();
+    if (warp_id == 0 && lane < bn) {
+      float sum_p = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < WS_WARPS; ++w) {
+        sum_p += smem_carry[w * MAX_BN + lane];
+      }
+      PAcc[p * H + n0 + lane] = sum_p;
+    }
+    __syncthreads();
   }
   // Deterministic scalar reduction across tid 0..bn-1 (only threads < bn accumulated loc_s*)
   loc_s0 = warp_sum(loc_s0);
@@ -1034,7 +1085,7 @@ bool choose_ws_geometry(KernelT kernel, int device, int H, size_t fixed_smem,
   if (!coop) return false;
 
   for (int bn_cand : {8, 16, 32}) {
-    if (tensor_cores && bn_cand == 8) continue;
+    if (tensor_cores && (rows_per_bn * bn_cand) % WS_MMA_TILE != 0) continue;
     const int p = (H + bn_cand - 1) / bn_cand;
     if (tensor_cores && H % bn_cand != 0) continue;
     if (p > sms * 2) continue;
@@ -1717,7 +1768,7 @@ __global__ __launch_bounds__(256) void core_step_fwd_cuda_kernel(
     float* __restrict__ Recov_p,
     int B, int T, int H, int t_arg,
     int64_t wx_st, int64_t wgx_st,
-    int in_code, int tape_code) {
+    int in_code, int tape_code, int rows) {
 
   __shared__ float smem_par[19][STEP_BN];
 
@@ -1771,8 +1822,8 @@ __global__ __launch_bounds__(256) void core_step_fwd_cuda_kernel(
   const float lam = smem_par[17][u];
   const float suppress = smem_par[18][u];
 
-  const int m_end = min(B, (pm + 1) * STEP_BM);
-  for (int base_m = pm * STEP_BM; base_m < m_end; base_m += 4) {
+  const int m_end = min(B, (pm + 1) * rows);
+  for (int base_m = pm * rows; base_m < m_end; base_m += 4) {
     const int m = base_m + mr;
     if (m >= m_end) continue;
 
@@ -1869,7 +1920,7 @@ __global__ __launch_bounds__(256) void core_step_bwd_cuda_kernel(
     float* __restrict__ PPart,
     float* __restrict__ SPart,
     int B, int T, int H, int i_arg, int nu, int64_t gua_st,
-    int tape_code, int out_code, GradCodes7 gcodes) {
+    int tape_code, int out_code, GradCodes7 gcodes, int rows) {
 
   __shared__ float smem_par[STEP_PARAMETER_ROWS][STEP_BN];
   __shared__ float smem_p[16][3][STEP_BN];
@@ -1938,8 +1989,8 @@ __global__ __launch_bounds__(256) void core_step_bwd_cuda_kernel(
     const float sig_lk = smem_par[20][u];
     const int H2 = 2 * H;
 
-    const int m_end = min(B, (pm + 1) * STEP_BM);
-    for (int base_m = pm * STEP_BM; base_m < m_end; base_m += 4) {
+    const int m_end = min(B, (pm + 1) * rows);
+    for (int base_m = pm * rows; base_m < m_end; base_m += 4) {
       const int m = base_m + mr;
       if (m >= m_end) continue;
 
@@ -1982,7 +2033,8 @@ __global__ __launch_bounds__(256) void core_step_bwd_cuda_kernel(
       const float gen = ge_in;
       const float gc_new = gc_in + gco;
 
-      const float nov = fast_tanh(fabsf(ay - b_prev));
+      const float diff = ay - b_prev;
+      const float nov = fast_tanh(fabsf(diff));
       const float tanh_b = fast_tanh(b_prev);
       const float neff = nov * (1.0f - suppress * c_t);
       const float k_sig = ks * gate + ky * y + kb * tanh_b + kn * neff + kbias + kc * c_t;
@@ -2022,10 +2074,8 @@ __global__ __launch_bounds__(256) void core_step_bwd_cuda_kernel(
       const float g_stress = g_c_new * (1.0f - decay);
       const float g_nov = gnov_eff * (1.0f - suppress * c_new) + g_stress * (1.0f - e_prev);
       const float g_e_prev_cort = -g_stress * nov;
-      const float diff = ay - b_prev;
-      const float nc = fast_tanh(fabsf(diff));
       const float sgn = diff > 0.0f ? 1.0f : (diff < 0.0f ? -1.0f : 0.0f);
-      const float d_nov = (gnov0 + g_nov) * (1.0f - nc * nc) * sgn;
+      const float d_nov = (gnov0 + g_nov) * (1.0f - nov * nov) * sgn;
       const float d_expr = d_expr_main + d_nov;
 
       const int64_t gidx = row_t * gua_st + col;
@@ -2169,6 +2219,22 @@ inline bool cublas_step_gemm_f32(
 
 }  // namespace
 
+// Non-BLAS weights are always [outputs, inputs], including in reverse.
+// 1 = GEMV, 2 = pipelined FP32 GEMV, 4/8/16 = packed MMA warp count.
+static bool step_product(int mode, const void* x, const void* w, float* out,
+                         int b, int k, int n, torch::ScalarType dtype, cudaStream_t stream) {
+  if (dtype == torch::kFloat32 && (mode == 1 || mode == 2))
+    return launch_recurrent_fp32(static_cast<const float*>(x), static_cast<const float*>(w),
+                                 out, b, k, n, stream, mode == 2) == 0;
+  if (dtype != torch::kHalf && dtype != torch::kBFloat16) return false;
+  if (mode == 1)
+    return dtype == torch::kHalf
+        ? dabsn_gemv::launch16<__half2>(x, w, out, b, k, n, stream) == 0
+        : dabsn_gemv::launch16<__nv_bfloat162>(x, w, out, b, k, n, stream) == 0;
+  return dabsn_mma::launch(static_cast<const unsigned*>(x), static_cast<const unsigned*>(w),
+                            out, b, k, n, mode, dtype == torch::kBFloat16, stream) == 0;
+}
+
 static bool launch_core_stepwise_fwd_tab_cuda(
     torch::Tensor tab, torch::Tensor step_base, torch::Tensor g,
     torch::Tensor packed, std::vector<torch::Tensor> st,
@@ -2176,7 +2242,8 @@ static bool launch_core_stepwise_fwd_tab_cuda(
     int64_t B_i, int64_t T_i, int64_t H_i, int64_t count_i,
     int64_t wx_st, int64_t wgx_st,
     torch::ScalarType in_dtype, torch::ScalarType tape_dtype,
-    bool online_extras, bool allow_tf32) {
+    bool online_extras, bool allow_tf32, int product, int rows) {
+  if (rows != 4 && rows != 8 && rows != 16 && rows != STEP_BM) return false;
   const int B = static_cast<int>(B_i);
   const int T = static_cast<int>(T_i);
   const int H = static_cast<int>(H_i);
@@ -2193,7 +2260,7 @@ static bool launch_core_stepwise_fwd_tab_cuda(
   cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, dev);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
   cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
-  dim3 grid((B + STEP_BM - 1) / STEP_BM, (H + STEP_BN - 1) / STEP_BN);
+  dim3 grid((B + rows - 1) / rows, (H + STEP_BN - 1) / STEP_BN);
 
   bool ok = true;
   auto run_typed = [&](auto op_tag, auto extra_tag) {
@@ -2212,7 +2279,12 @@ static bool launch_core_stepwise_fwd_tab_cuda(
       const op_t* y_in = ybuf[s & 1].data_ptr<op_t>();
       op_t* y_out = ybuf[(s + 1) & 1].data_ptr<op_t>();
       // g [B, 2*H] = y_in [B, H] @ recurrent^T [H, 2*H]
-      if (!cublas_step_gemm_f32(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+      if (product) {
+        if (!step_product(product, y_in, w_p, g_p, B, H, 2 * H, op_dtype, stream)) {
+          ok = false;
+          return;
+        }
+      } else if (!cublas_step_gemm_f32(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                                 2 * H, B, H, w_p, H, y_in, H, g_p, 2 * H,
                                 op_dtype, allow_tf32, sm_major)) {
         ok = false;
@@ -2222,7 +2294,7 @@ static bool launch_core_stepwise_fwd_tab_cuda(
           tab_p, sb_p, g_p, nullptr, nullptr, par_p, bst_p, est_p, cst_p, y_out,
           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-          B, T, H, s, wx_st, wgx_st, in_code, tape_code);
+          B, T, H, s, wx_st, wgx_st, in_code, tape_code, rows);
     }
   };
   auto by_extra = [&](auto op_tag) {
@@ -2313,7 +2385,7 @@ static bool launch_core_stepwise_fwd_cuda(
           U.data_ptr(), tapes[0].data_ptr(), tapes[1].data_ptr(), tapes[2].data_ptr(),
           tapes[3].data_ptr(), tapes[4].data_ptr(), tapes[5].data_ptr(), tapes[6].data_ptr(),
           bp_p, cp_p, gp_p, ne_p, wc_p, rc_p,
-          B, T, H, t, wx_st, wgx_st, in_code, tape_code);
+          B, T, H, t, wx_st, wgx_st, in_code, tape_code, STEP_BM);
     }
   };
   auto by_extra = [&](auto op_tag) {
@@ -2334,7 +2406,8 @@ static bool launch_core_stepwise_bwd_tab_cuda(
     torch::Tensor recurrent,
     int64_t B_i, int64_t T_i, int64_t H_i, int64_t count_i, int64_t nu_i, int64_t gua_st,
     torch::ScalarType tape_dtype, torch::ScalarType out_dtype,
-    std::vector<int64_t> grad_codes, bool finish_all, bool allow_tf32) {
+    std::vector<int64_t> grad_codes, bool finish_all, bool allow_tf32, int product, int rows) {
+  if (rows != 4 && rows != 8 && rows != 16 && rows != STEP_BM) return false;
   const int B = static_cast<int>(B_i);
   const int T = static_cast<int>(T_i);
   const int H = static_cast<int>(H_i);
@@ -2356,7 +2429,10 @@ static bool launch_core_stepwise_bwd_tab_cuda(
   cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, dev);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
   cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
-  dim3 grid((B + STEP_BM - 1) / STEP_BM, nu);
+  const int blocks = (B + rows - 1) / rows;
+  if (ppart.numel() < int64_t(blocks) * 16 * H || spart.numel() < int64_t(blocks) * nu * 3)
+    return false;
+  dim3 grid(blocks, nu);
 
   bool ok = true;
   auto run_typed = [&](auto op_tag, auto fin_tag) {
@@ -2383,9 +2459,14 @@ static bool launch_core_stepwise_bwd_tab_cuda(
           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
           par_p, gb_p, ge_p, gc_p, gyp_p, gbp_p, adj_p, dout_p,
           nullptr, nullptr, nullptr, ppart_p, spart_p,
-          B, T, H, s, nu, gua_st, tape_code, out_code, gc);
+          B, T, H, s, nu, gua_st, tape_code, out_code, gc, rows);
       // adj [B, H] = dout [B, 2*H] @ recurrent [2*H, H]
-      if (!cublas_step_gemm_f32(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+      if (product) {
+        if (!step_product(product, dout_p, w_p, adj_p, B, 2 * H, H, op_dtype, stream)) {
+          ok = false;
+          return;
+        }
+      } else if (!cublas_step_gemm_f32(handle, CUBLAS_OP_N, CUBLAS_OP_N,
                                 H, B, 2 * H, w_p, H, dout_p, 2 * H, adj_p, H,
                                 op_dtype, allow_tf32, sm_major)) {
         ok = false;
@@ -2491,7 +2572,7 @@ static bool launch_core_stepwise_bwd_cuda(
             gu_p, gn_p, gp_p, gay_p, gwr_p, geo_p, gco_p,
             par_p, gb_p, ge_p, gc_p, gyp_p, gbp_p, adj_p, dout_p,
             gWx.data_ptr(), gWgx.data_ptr(), day.data_ptr(), ppart_p, spart_p,
-            B, T, H, 0, nu, gua_st, tape_code, out_code, gc_info);
+            B, T, H, 0, nu, gua_st, tape_code, out_code, gc_info, STEP_BM);
       } else {
         core_step_bwd_cuda_kernel<op_t, true, false><<<grid, 256, 0, stream>>>(
             nullptr, nullptr,
@@ -2501,7 +2582,7 @@ static bool launch_core_stepwise_bwd_cuda(
             gu_p, gn_p, gp_p, gay_p, gwr_p, geo_p, gco_p,
             par_p, gb_p, ge_p, gc_p, gyp_p, gbp_p, adj_p, dout_p,
             gWx.data_ptr(), gWgx.data_ptr(), day.data_ptr(), ppart_p, spart_p,
-            B, T, H, i, nu, gua_st, tape_code, out_code, gc_info);
+            B, T, H, i, nu, gua_st, tape_code, out_code, gc_info, STEP_BM);
       }
       if (!cublas_step_gemm_f32(handle, CUBLAS_OP_N, CUBLAS_OP_N,
                                 H, B, 2 * H, w_p, H, dout_p, 2 * H, adj_p, H,
@@ -2525,7 +2606,188 @@ static bool launch_core_stepwise_bwd_cuda(
   return true;
 }
 
+static bool flash3_read_supported_cuda(int64_t device_idx, bool backward) {
+  const size_t req = backward ? dabsn_flash3::bwd_smem_bytes() : dabsn_flash3::fwd_smem_bytes();
+  return dabsn_flash3::arch_eligible(static_cast<int>(device_idx), req);
+}
+
+static bool launch_flash3_fwd_cuda(
+    torch::Tensor q, torch::Tensor qn, torch::Tensor k, torch::Tensor kn,
+    torch::Tensor v, torch::Tensor vn, torch::Tensor krow, torch::Tensor nrow,
+    torch::Tensor cq, torch::Tensor ck, torch::Tensor kb, torch::Tensor pos,
+    torch::Tensor nhi, torch::Tensor scal, torch::Tensor out, torch::Tensor lse,
+    torch::Tensor op, bool seq, bool save, bool gather, bool norm) {
+  if (!q.is_cuda() || q.dim() != 3 || k.dim() != 3) return false;
+  if (!q.is_contiguous() || !k.is_contiguous() || !v.is_contiguous() || !vn.is_contiguous()
+      || !out.is_contiguous() || !cq.is_contiguous() || !ck.is_contiguous()
+      || !kb.is_contiguous() || !pos.is_contiguous() || !nhi.is_contiguous()) {
+    return false;
+  }
+  const auto dt = q.scalar_type();
+  if (dt != torch::kBFloat16 && dt != torch::kHalf) return false;
+  if (k.scalar_type() != dt || v.scalar_type() != dt || vn.scalar_type() != dt || out.scalar_type() != dt) {
+    return false;
+  }
+  const int dev = q.get_device();
+  const size_t smem = dabsn_flash3::fwd_smem_bytes();
+  if (!dabsn_flash3::arch_eligible(dev, smem)) return false;
+
+  const int B = static_cast<int>(q.size(0));
+  const int T = static_cast<int>(q.size(1));
+  const int H = static_cast<int>(q.size(2));
+  const int N = static_cast<int>(pos.size(1));
+  const int S = static_cast<int>(k.size(1));
+  if (B <= 0 || T <= 0 || N <= 0 || H <= 0) return true;
+
+  c10::cuda::CUDAGuard guard(q.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+  const bool same_kv = (k.data_ptr() == v.data_ptr() && k.strides() == v.strides());
+
+  dim3 grid((T + dabsn_flash3::BM - 1) / dabsn_flash3::BM,
+            (H + dabsn_flash3::BH_TILE - 1) / dabsn_flash3::BH_TILE,
+            B);
+
+  bool ok = false;
+  auto dispatch = [&](auto op_tag) {
+    using op_t = decltype(op_tag);
+    auto kernel = dabsn_flash3::flash3_fwd_kernel<op_t>;
+    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(smem)) != cudaSuccess) {
+      cudaGetLastError();
+      return;
+    }
+    kernel<<<grid, dabsn_flash3::THREADS, smem, stream>>>(
+        q.data_ptr<op_t>(), norm ? qn.data_ptr<float>() : nullptr,
+        k.data_ptr<op_t>(), norm ? kn.data_ptr<float>() : nullptr,
+        v.data_ptr<op_t>(), vn.data_ptr<op_t>(),
+        gather ? krow.data_ptr<int>() : nullptr,
+        gather ? nrow.data_ptr<int>() : nullptr,
+        cq.data_ptr<float>(), ck.data_ptr<float>(), kb.data_ptr<float>(),
+        pos.data_ptr<int>(), nhi.data_ptr<int>(), scal.data_ptr<float>(),
+        out.data_ptr<op_t>(), lse.data_ptr<float>(),
+        save ? op.data_ptr<float>() : nullptr,
+        T, N, S, H, seq ? 1 : 0, same_kv ? 1 : 0);
+    ok = (cudaPeekAtLastError() == cudaSuccess);
+    if (!ok) cudaGetLastError();
+  };
+  if (dt == torch::kBFloat16) dispatch(at::BFloat16{});
+  else dispatch(at::Half{});
+  return ok;
+}
+
+static bool launch_flash3_bwd_cuda(
+    torch::Tensor do_t, torch::Tensor q, torch::Tensor qn, torch::Tensor k, torch::Tensor kn,
+    torch::Tensor v, torch::Tensor vn, torch::Tensor krow, torch::Tensor nrow,
+    torch::Tensor cq, torch::Tensor ck, torch::Tensor kb, torch::Tensor pos,
+    torch::Tensor scal, torch::Tensor lse, torch::Tensor e, torch::Tensor rowlo,
+    torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor dvn,
+    torch::Tensor dkb, torch::Tensor dck, torch::Tensor dcq, torch::Tensor dpart,
+    bool seq, bool gather, bool norm, bool partial) {
+  if (!q.is_cuda() || q.dim() != 3 || k.dim() != 3) return false;
+  if (!do_t.is_contiguous() || !q.is_contiguous() || !k.is_contiguous() || !v.is_contiguous()
+      || !vn.is_contiguous() || !cq.is_contiguous() || !ck.is_contiguous()
+      || !kb.is_contiguous() || !pos.is_contiguous() || !lse.is_contiguous() || !e.is_contiguous()) {
+    return false;
+  }
+  const auto dt = q.scalar_type();
+  if (dt != torch::kBFloat16 && dt != torch::kHalf) return false;
+  if (do_t.scalar_type() != dt || k.scalar_type() != dt || v.scalar_type() != dt || vn.scalar_type() != dt) {
+    return false;
+  }
+  const int dev = q.get_device();
+  const size_t smem = dabsn_flash3::bwd_smem_bytes();
+  if (!dabsn_flash3::arch_eligible(dev, smem)) return false;
+
+  const int B = static_cast<int>(q.size(0));
+  const int T = static_cast<int>(q.size(1));
+  const int H = static_cast<int>(q.size(2));
+  const int N = static_cast<int>(pos.size(1));
+  const int S = static_cast<int>(k.size(1));
+  if (B <= 0 || T <= 0 || N <= 0 || H <= 0) return true;
+
+  c10::cuda::CUDAGuard guard(q.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+  dq.zero_();
+  dcq.zero_();
+  dpart.zero_();
+  const bool same_kv = (k.data_ptr() == v.data_ptr() && k.strides() == v.strides());
+
+  dim3 grid((N + dabsn_flash3::BN - 1) / dabsn_flash3::BN,
+            (H + dabsn_flash3::BH_TILE - 1) / dabsn_flash3::BH_TILE,
+            B);
+
+  bool ok = false;
+  auto dispatch = [&](auto op_tag) {
+    using op_t = decltype(op_tag);
+    auto kernel = dabsn_flash3::flash3_bwd_kernel<op_t>;
+    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(smem)) != cudaSuccess) {
+      cudaGetLastError();
+      return;
+    }
+    kernel<<<grid, dabsn_flash3::THREADS, smem, stream>>>(
+        q.data_ptr<op_t>(), norm ? qn.data_ptr<float>() : nullptr,
+        k.data_ptr<op_t>(), norm ? kn.data_ptr<float>() : nullptr,
+        v.data_ptr<op_t>(), vn.data_ptr<op_t>(),
+        gather ? krow.data_ptr<int>() : nullptr,
+        gather ? nrow.data_ptr<int>() : nullptr,
+        do_t.data_ptr<op_t>(), cq.data_ptr<float>(), ck.data_ptr<float>(), kb.data_ptr<float>(),
+        pos.data_ptr<int>(), scal.data_ptr<float>(), lse.data_ptr<float>(), e.data_ptr<float>(),
+        partial ? rowlo.data_ptr<int>() : nullptr,
+        dq.data_ptr<float>(), dk.data_ptr<float>(), dv.data_ptr<float>(), dvn.data_ptr<float>(),
+        dkb.data_ptr<float>(), dck.data_ptr<float>(), dcq.data_ptr<float>(), dpart.data_ptr<float>(),
+        T, N, S, H, seq ? 1 : 0, same_kv ? 1 : 0);
+    ok = (cudaPeekAtLastError() == cudaSuccess);
+    if (!ok) cudaGetLastError();
+  };
+  if (dt == torch::kBFloat16) dispatch(at::BFloat16{});
+  else dispatch(at::Half{});
+  return ok;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("core_mma", [](torch::Tensor x, torch::Tensor w, torch::Tensor y, int warps) {
+    TORCH_CHECK(x.is_cuda() && x.device() == w.device() && x.device() == y.device()
+                && x.scalar_type() == w.scalar_type()
+                && (x.scalar_type() == torch::kBFloat16 || x.scalar_type() == torch::kHalf)
+                && x.dim() == 2 && w.dim() == 2 && y.dim() == 2
+                && x.size(1) == w.size(1) && x.size(0) == y.size(0) && w.size(0) == y.size(1)
+                && x.is_contiguous() && w.is_contiguous() && y.is_contiguous()
+                && x.size(0) <= 65535 * 64 && w.size(0) < INT32_MAX / 8 && w.size(1) < INT32_MAX / 8
+                && uintptr_t(x.data_ptr()) % 4 == 0 && uintptr_t(w.data_ptr()) % 4 == 0,
+                "invalid recurrent MMA operands");
+    c10::cuda::CUDAGuard guard(x.device());
+    TORCH_CHECK(at::cuda::getDeviceProperties(x.get_device())->major >= 8,
+                "recurrent MMA requires SM80 or newer");
+    TORCH_CHECK(dabsn_mma::launch(static_cast<const unsigned*>(x.data_ptr()),
+                static_cast<const unsigned*>(w.data_ptr()), y.data_ptr<float>(), x.size(0),
+                w.size(1), w.size(0), warps, x.scalar_type() == torch::kBFloat16,
+                at::cuda::getCurrentCUDAStream(x.get_device())) == 0,
+                "recurrent MMA launch failed");
+  });
+  m.def("core_gemv", [](torch::Tensor x, torch::Tensor w, torch::Tensor y) {
+    TORCH_CHECK(x.is_cuda() && x.device() == w.device() && x.device() == y.device()
+                && x.scalar_type() == w.scalar_type()
+                && x.dim() == 2 && w.dim() == 2 && y.dim() == 2
+                && x.size(1) == w.size(1) && x.size(0) == y.size(0) && w.size(0) == y.size(1)
+                && x.is_contiguous() && w.is_contiguous() && y.is_contiguous()
+                && x.size(0) <= 8 && w.size(0) < INT32_MAX / 8 && w.size(1) < INT32_MAX / 8,
+                "invalid recurrent GEMV operands");
+    c10::cuda::CUDAGuard guard(x.device());
+    if (x.scalar_type() == torch::kHalf || x.scalar_type() == torch::kBFloat16) {
+      auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
+      int status = x.scalar_type() == torch::kHalf
+          ? dabsn_gemv::launch16<__half2>(x.data_ptr(), w.data_ptr(), y.data_ptr<float>(),
+                x.size(0), w.size(1), w.size(0), stream)
+          : dabsn_gemv::launch16<__nv_bfloat162>(x.data_ptr(), w.data_ptr(), y.data_ptr<float>(),
+                x.size(0), w.size(1), w.size(0), stream);
+      TORCH_CHECK(status == 0, "16-bit recurrent GEMV launch failed");
+      return;
+    }
+    TORCH_CHECK(dabsn_recurrent_gemv(x.data_ptr<float>(), w.data_ptr<float>(), y.data_ptr<float>(),
+                x.size(0), w.size(1), w.size(0), at::cuda::getCurrentCUDAStream(x.get_device())) == 0,
+                "recurrent GEMV launch failed");
+  });
   m.def("core_ws_supported_cuda", &core_ws_supported_cuda);
   m.def("launch_core_ws_fwd_cuda", &launch_core_ws_fwd_cuda);
   m.def("launch_core_ws_bwd_cuda", &launch_core_ws_bwd_cuda);
@@ -2537,4 +2799,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("launch_core_stepwise_bwd_tab_cuda", &launch_core_stepwise_bwd_tab_cuda);
   m.def("prepare_read_query_rows_cuda", &prepare_read_query_rows_cuda);
   m.def("read_query_vjp_cuda", &read_query_vjp_cuda);
+  m.def("flash3_read_supported_cuda", &flash3_read_supported_cuda);
+  m.def("launch_flash3_fwd_cuda", &launch_flash3_fwd_cuda);
+  m.def("launch_flash3_bwd_cuda", &launch_flash3_bwd_cuda);
 }

@@ -36,13 +36,58 @@ from ..temporal_credit import (
     CoreSignalGrads,
     _budget_trace_weights,
     _add_gradient,
-    _contract_budget_trace,
+    _contract_budget_pair,
     _finish_gradients,
 )
 from ._arch import on_tensor_device
 
 _ROWS = 32
 _COLS = 64
+
+
+@triton.jit
+def _trace_boundary(X, RESPONSE, DECAY, FINAL, GRAD, B, S, I,
+                    BB: tl.constexpr, BLOCK: tl.constexpr):
+    # Each program owns a contiguous slice of the parameter matrix. Reuse
+    # every eligibility value in registers for both outputs.
+    p = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    b = tl.arange(0, BB)[:, None].to(tl.int64)
+    valid = (b < B) & (p[None, :] < S * I)
+    xidx = b * S * I + p[None, :]
+    widx = b * S + p[None, :] // I
+    x = tl.load(X + xidx, valid, 0.)
+    response = tl.load(RESPONSE + widx, valid, 0.)
+    decay = tl.load(DECAY + widx, valid, 0.)
+    tl.store(FINAL + xidx, x * decay, valid)
+    tl.store(GRAD + p, tl.sum(x * response, 0), p < S * I)
+
+
+def _reset_pair(first, second, coefficient, inputs, weights, *, low_operands, direct):
+    """First chunk only. Both boundary terms vanish for a private zero trace."""
+    _, _, future, suffix = weights
+    batch, steps, width = inputs.shape
+    state = first.shape[1]
+    updates = []
+    for dest, coef, current in zip((first, second), coefficient.split(state, -1), direct):
+        torch.bmm((coef * suffix).transpose(1, 2), inputs, out=dest)
+        factors = torch.addcmul(current, coef, future)
+        updates.append(torch.mm(factors.reshape(batch * steps, state).T,
+                                inputs.reshape(batch * steps, width)))
+    return first, second, *updates
+
+
+def trace_boundary(initial, response, decay, *, inplace: bool = False):
+    b, s, i = initial.shape
+    # Safe in-place update: kernel loads x into registers, computes grad = sum(x * response),
+    # then stores x * decay back into final (which may alias initial when caller owns it).
+    final = initial if inplace else torch.empty_like(initial)
+    grad = initial.new_empty((s, i))
+    bb = triton.next_power_of_2(b)
+    block = min(256, 8192 // bb)
+    _trace_boundary[(triton.cdiv(s * i, block),)](
+        initial, response.contiguous(), decay.contiguous(), final, grad,
+        b, s, i, BB=bb, BLOCK=block, num_warps=4)
+    return final, grad
 
 
 @triton.jit
@@ -65,7 +110,7 @@ def _vjp_a(
     SNb, SE, SX, SNov, SP, SNs, SW,
     r_nb, r_e, r_x, r_nov, r_p, r_ns, r_w,
     UgDiag, ADiag, Scalars,
-    GUA, GWWg, GBudget, Incoming, CoefWG, CoefAU,
+    GUA, GWWg, Incoming, CoefWG, CoefAU,
     ChanPart, ScalPart,
     R, H,
     HAS_NB: tl.constexpr, HAS_E: tl.constexpr, HAS_X: tl.constexpr, HAS_NOV: tl.constexpr,
@@ -124,9 +169,10 @@ def _vjp_a(
     tl.store(GUA + idx2, g_gate_pre, mask=mask)
     tl.store(GUA + idx2 + H, g_expr, mask=mask)
     tl.store(GWWg + idx2 + H, g_gate_pre, mask=mask)
-    tl.store(GBudget + idx, g_budget, mask=mask)
-    tl.store(Incoming + idx * 3 + 1, g_energy, mask=mask)
-    tl.store(Incoming + idx * 3 + 2, g_sat, mask=mask)
+    plane = R.to(tl.int64) * H
+    tl.store(Incoming + idx, g_budget, mask=mask)
+    tl.store(Incoming + plane + idx, g_energy, mask=mask)
+    tl.store(Incoming + 2 * plane + idx, g_sat, mask=mask)
 
     slope = open_ / 6.0
     common = lam * energy
@@ -152,7 +198,7 @@ def _vjp_a(
 
 @triton.jit
 def _vjp_b(
-    Y, s_y, SY, r_y, Recurrent, GBudget, GWWg, Incoming,
+    Y, s_y, SY, r_y, Recurrent, GWWg, Incoming,
     R, H,
     HAS_Y: tl.constexpr, BR: tl.constexpr, BC: tl.constexpr,
 ):
@@ -167,7 +213,7 @@ def _vjp_b(
     g_y = _ld(SY, rows, cols, r_y, mask, HAS_Y) + tl.load(Recurrent + idx, mask=mask, other=0.0)
     g_y_pre = g_y * (1.0 - y * y)
     tl.store(GWWg + idx2, g_y_pre, mask=mask)
-    tl.store(Incoming + idx * 3, tl.load(GBudget + idx, mask=mask, other=0.0) + g_y_pre, mask=mask)
+    tl.store(Incoming + idx, tl.load(Incoming + idx, mask=mask, other=0.0) + g_y_pre, mask=mask)
 
 
 @triton.jit
@@ -191,7 +237,8 @@ def _stl(Ptr, base, o: tl.constexpr, j: tl.constexpr, W: tl.constexpr, value, ma
 
 @triton.jit
 def _trace_scan_lanes(
-    Budget, Energy, Saturation, Y, Expression, GatePre, Incoming,
+    Budget, Energy, Saturation, Y, Expression, GatePre, Incoming, Plane,
+    YRowStride,
     Params, Globals, ADiag, UgDiag, Local, Global, NextLocal, NextGlobal,
     LocalGrad, GlobalGrad, Jbb,
     S: tl.constexpr, T, BLOCK: tl.constexpr,
@@ -266,27 +313,29 @@ def _trace_scan_lanes(
     g19 = zero; g20 = zero; g21 = zero; g22 = zero
 
     offset = (b * T) * S + s
+    y_offset = (b * T) * YRowStride + s
     budget = tl.load(Budget + offset, sv, other=0)
     energy = tl.load(Energy + offset, sv, other=0)
     saturation = tl.load(Saturation + offset, sv, other=0)
-    y = tl.load(Y + offset, sv, other=0)
+    y = tl.load(Y + y_offset, sv, other=0)
     expression = tl.load(Expression + offset, sv, other=0)
     pre = tl.load(GatePre + offset, sv, other=0)
-    ib = tl.load(Incoming + offset * 3, sv, other=0)
-    ie = tl.load(Incoming + offset * 3 + 1, sv, other=0)
-    iz = tl.load(Incoming + offset * 3 + 2, sv, other=0)
+    ib = tl.load(Incoming + offset, sv, other=0)
+    ie = tl.load(Incoming + Plane + offset, sv, other=0)
+    iz = tl.load(Incoming + 2 * Plane + offset, sv, other=0)
     for t in range(T):
         nxt = (b * T + t + 1) * S + s
+        y_nxt = (b * T + t + 1) * YRowStride + s
         ok = sv & (t + 1 < T)
         n_budget = tl.load(Budget + nxt, ok, other=0)
         n_energy = tl.load(Energy + nxt, ok, other=0)
         n_saturation = tl.load(Saturation + nxt, ok, other=0)
-        n_y = tl.load(Y + nxt, ok, other=0)
+        n_y = tl.load(Y + y_nxt, ok, other=0)
         n_expression = tl.load(Expression + nxt, ok, other=0)
         n_pre = tl.load(GatePre + nxt, ok, other=0)
-        n_ib = tl.load(Incoming + nxt * 3, ok, other=0)
-        n_ie = tl.load(Incoming + nxt * 3 + 1, ok, other=0)
-        n_iz = tl.load(Incoming + nxt * 3 + 2, ok, other=0)
+        n_ib = tl.load(Incoming + nxt, ok, other=0)
+        n_ie = tl.load(Incoming + Plane + nxt, ok, other=0)
+        n_iz = tl.load(Incoming + 2 * Plane + nxt, ok, other=0)
 
         gate = tl.minimum(tl.maximum((pre + 3.0) / 6.0, 0.0), 1.0)
         slope = ((pre > -3.0) & (pre < 3.0)).to(tl.float32) / 6.0
@@ -420,31 +469,98 @@ def _trace_scan_lanes(
     tl.store(gg + 0, g19, sv); tl.store(gg + 1, g20, sv); tl.store(gg + 2, g21, sv); tl.store(gg + 3, g22, sv)
 
 
+_TRACE_LOCAL_NAMES = (
+    'beta', 'log_kappa', 'logit_recover', 'k_s', 'k_y', 'k_b',
+    'k_n', 'k_bias', 'r_s', 'r_y', 'r_b', 'r_n', 'r_bias',
+    'k_saturation', 'r_saturation',
+)
+_TRACE_GLOBAL_NAMES = (
+    'logit_alpha', 'log_lambda', 'logit_saturation_decay', 'logit_saturation_suppress',
+)
+
+
+def _online_replay_constants(core, dev: torch.device):
+    """Per-step invariant Core parameter packs for online replay + trace scan.
+
+    Cached inside ``_ONLINE_OPERANDS`` scope (invalidated by parameter version
+    counters and stream identity) so multi-chunk online steps do not rebuild
+    parameter stacks, weight diagonals, or scalar tensors on every chunk."""
+    import weakref
+    from .core_persistent import _ONLINE_OPERANDS
+
+    def build():
+        alpha = torch.sigmoid(core.logit_alpha.detach().float())
+        lam = F.softplus(core.log_lambda.detach().float())
+        decay = torch.sigmoid(core.logit_saturation_decay.detach().float())
+        sig_lam = torch.sigmoid(core.log_lambda.detach().float())
+        hard_slope = torch.full((1,), 1.0 / 6.0, dtype=torch.float32, device=dev)
+        scalars = torch.cat([
+            alpha.reshape(1), lam.reshape(1), decay.reshape(1), sig_lam.reshape(1), hard_slope,
+        ]).contiguous()
+        ug_diag = core.Ug.weight.detach().diagonal().float().contiguous()
+        a_diag = core.A.weight.detach().diagonal().float().contiguous()
+        params = torch.stack(
+            [core.Wg.bias.detach().float().reshape(-1)]
+            + [getattr(core, name).detach().float().reshape(-1) for name in _TRACE_LOCAL_NAMES]
+        ).contiguous()
+        globals_ = torch.stack(
+            [getattr(core, name).detach().float().reshape(()) for name in _TRACE_GLOBAL_NAMES]
+        ).contiguous()
+        dummy = torch.empty(1, device=dev, dtype=torch.float32)
+        return scalars, ug_diag, a_diag, params, globals_, dummy
+
+    cache = _ONLINE_OPERANDS.get()
+    if cache is None or torch.compiler.is_compiling() or (
+        dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    ):
+        return build()
+    watched = (
+        core.Wg.bias, core.Ug.weight, core.A.weight,
+        *(getattr(core, name) for name in _TRACE_LOCAL_NAMES),
+        *(getattr(core, name) for name in _TRACE_GLOBAL_NAMES),
+    )
+    try:
+        versions = tuple(t._version for t in watched)
+    except RuntimeError:
+        return build()
+    stream = torch.cuda.current_stream(dev).cuda_stream if dev.type == "cuda" else None
+    key = ("replay_const", id(core), dev, stream)
+    hit = cache.get(key)
+    if hit is not None and hit[0]() is core and hit[1] == versions:
+        return hit[2]
+    value = build()
+    cache[key] = (weakref.ref(core), versions, value)
+    return value
+
+
 @on_tensor_device
-def core_trace_scan_analytic(core, tape, incoming, eligibility):
+def core_trace_scan_analytic(core, tape, incoming, eligibility, *, _constants=None):
     """Drop-in for ``online_trace.core_trace_scan`` (same outputs, same order)."""
     batch, steps, state, _ = incoming.shape
-    names = ('beta', 'log_kappa', 'logit_recover', 'k_s', 'k_y', 'k_b',
-             'k_n', 'k_bias', 'r_s', 'r_y', 'r_b', 'r_n', 'r_bias',
-             'k_saturation', 'r_saturation')
-    params = torch.stack([core.Wg.bias.detach().float().reshape(-1)] +
-                         [getattr(core, name).detach().float().reshape(-1) for name in names])
-    globals_ = torch.stack([getattr(core, name).detach().float().reshape(()) for name in
-                           ('logit_alpha', 'log_lambda', 'logit_saturation_decay',
-                            'logit_saturation_suppress')])
+    if _constants is None:
+        _, ug_diag, a_diag, params, globals_, _ = _online_replay_constants(core, incoming.device)
+    else:
+        _, ug_diag, a_diag, params, globals_, _ = _constants
     next_local = torch.empty_like(eligibility.local)
     next_global = torch.empty_like(eligibility.global_)
     local_grad = torch.empty((batch, state, 16), device=incoming.device, dtype=torch.float32)
     global_grad = torch.empty((batch, state, 4), device=incoming.device, dtype=torch.float32)
     jbb = torch.empty((batch, steps, state), device=incoming.device, dtype=torch.float32)
-    tapes = [getattr(tape, name).float().contiguous() for name in
-             ('budget', 'energy', 'saturation', 'y', 'expression', 'gate_preactivation')]
+    y_val, y_stride = _rows(tape.y.float(), batch * steps, state)
+    tapes = [
+        tape.budget.float().contiguous(),
+        tape.energy.float().contiguous(),
+        tape.saturation.float().contiguous(),
+        y_val,
+        tape.expression.float().contiguous(),
+        tape.gate_preactivation.float().contiguous(),
+    ]
     # One state per thread, 32 states per one-warp program (measured best on A40).
     block = 32
+    planes = incoming.movedim(-1, 0).float().contiguous()
     _trace_scan_lanes[(batch, triton.cdiv(state, block))](
-        *tapes, incoming.float().contiguous(), params, globals_,
-        core.A.weight.detach().diagonal().float().contiguous(),
-        core.Ug.weight.detach().diagonal().float().contiguous(),
+        *tapes, planes, planes.stride(0), y_stride, params, globals_,
+        a_diag, ug_diag,
         eligibility.local.contiguous(), eligibility.global_.contiguous(),
         next_local, next_global, local_grad, global_grad, jbb,
         state, steps, block, num_warps=1,
@@ -515,29 +631,21 @@ def core_online_replay_fused(core, tape, signal_grads: CoreSignalGrads, eligibil
     tape_fields = [_rows(getattr(tape, name), R, H) for name in (
         "budget", "energy", "saturation", "y", "expression", "gate_preactivation", "gate",
         "novelty", "plasticity")]
-    dummy = torch.empty(1, device=dev, dtype=torch.float32)
+    constants = _online_replay_constants(core, dev)
+    scalars, ug_diag, a_diag, _params, _globals, dummy = constants
     sig = {}
     for name in ("next_budget", "energy", "expression", "novelty", "plasticity", "saturation", "write", "y"):
         value = getattr(signal_grads, name)
         sig[name] = (dummy, 0, False) if value is None else (*_rows(value, R, H), True)
 
-    alpha = torch.sigmoid(core.logit_alpha.detach().float())
-    lam = F.softplus(core.log_lambda.detach().float())
-    decay = torch.sigmoid(core.logit_saturation_decay.detach().float())
-    sig_lam = torch.sigmoid(core.log_lambda.detach().float())
-    # A device fill, not a host-to-device copy: capturable in a CUDA graph.
-    hard_slope = torch.full((1,), 1.0 / 6.0, dtype=torch.float32, device=dev)
-    scalars = torch.cat([alpha.reshape(1), lam.reshape(1), decay.reshape(1), sig_lam.reshape(1),
-                         hard_slope]).contiguous()
-    ug_diag = core.Ug.weight.detach().diagonal().float().contiguous()
-    a_diag = core.A.weight.detach().diagonal().float().contiguous()
-
     g_ua = torch.empty((R, 2 * H), device=dev, dtype=torch.float32)
     g_w_wg = torch.empty((R, 2 * H), device=dev, dtype=torch.float32)
-    g_budget = torch.empty((batch, steps, H), device=dev, dtype=torch.float32)
     coef_wg = torch.empty((batch, steps, 2 * H), device=dev, dtype=torch.float32)
     coef_au = torch.empty((batch, steps, 2 * H), device=dev, dtype=torch.float32)
-    incoming = torch.empty((batch, steps, H, 3), device=dev, dtype=torch.float32)
+    # Contiguous budget, energy and saturation planes let both scans read
+    # adjacent channels. Pass B completes the private budget plane in place.
+    planes = torch.empty((3, batch, steps, H), device=dev, dtype=torch.float32)
+    incoming = planes.movedim(0, -1)
     grid = (triton.cdiv(R, _ROWS), triton.cdiv(H, _COLS))
     chan_part = torch.empty((grid[0], 2, H), device=dev, dtype=torch.float32)
     scal_part = torch.empty((grid[0] * grid[1], 3), device=dev, dtype=torch.float32)
@@ -546,21 +654,24 @@ def core_online_replay_fused(core, tape, signal_grads: CoreSignalGrads, eligibil
         *(sig[n][0] for n in ("next_budget", "energy", "expression", "novelty", "plasticity", "saturation", "write")),
         *(sig[n][1] for n in ("next_budget", "energy", "expression", "novelty", "plasticity", "saturation", "write")),
         ug_diag, a_diag, scalars,
-        g_ua, g_w_wg, g_budget, incoming, coef_wg, coef_au,
+        g_ua, g_w_wg, planes, coef_wg, coef_au,
         chan_part, scal_part,
         R, H,
         *(sig[n][2] for n in ("next_budget", "energy", "expression", "novelty", "plasticity", "saturation", "write")),
         BR=_ROWS, BC=_COLS, num_warps=4,
     )
     low = online_operands() == "bf16"
-    ua_cat = torch.cat((core.Ug.weight.detach().float(), core.A.weight.detach().float()), dim=0)
+    from .core_persistent import online_operand
+    operand_dtype = torch.bfloat16 if low else torch.float32
+    ua_cat = online_operand(core.Ug.weight, core.A.weight, operand_dtype)
     recurrent = _replay_mm(g_ua, ua_cat, low)
     y_rows, y_stride = tape_fields[3]
     _vjp_b[grid](
-        y_rows, y_stride, sig["y"][0], sig["y"][1], recurrent, g_budget, g_w_wg, incoming,
+        y_rows, y_stride, sig["y"][0], sig["y"][1], recurrent, g_w_wg, planes,
         R, H, HAS_Y=sig["y"][2], BR=_ROWS, BC=_COLS, num_warps=4,
     )
 
+    del recurrent, tape_fields, sig
     gradients: dict = {}
     chan = chan_part.sum(0)
     scal = scal_part.sum(0)
@@ -568,50 +679,69 @@ def core_online_replay_fused(core, tape, signal_grads: CoreSignalGrads, eligibil
     y = tape.y.to(dtype)
     x_flat = x.reshape(R, -1)
     y_flat = y.reshape(R, H)
-    w_wg_cat = torch.cat((core.W.weight.detach().float(), core.Wg.weight.detach().float()), dim=0)
-    d_w_wg = _replay_mm(g_w_wg.T, x_flat, low)
-    d_ug_a = _replay_mm(g_ua.T, y_flat, low)
+    w_wg_cat = online_operand(core.W.weight, core.Wg.weight, operand_dtype)
+    combine = (not low and torch.get_float32_matmul_precision() == "highest"
+               and os.environ.get("DABSN_CORE_COMBINE_CREDIT", "1") != "0")
+    direct_wg = direct_au = None
+    if combine:
+        direct_wg = g_w_wg.view(batch, steps, 2 * H).split(H, -1)
+        # Recurrent multiplication uses Ug,A but the traces are A,Ug.
+        ug, a = g_ua.view(batch, steps, 2 * H).split(H, -1)
+        direct_au = (a, ug)
     direct = {
         core.beta: chan[0],
         core.Wg.bias: chan[1],
         core.logit_alpha: scal[0].reshape_as(core.logit_alpha),
         core.log_lambda: scal[1].reshape_as(core.log_lambda),
         core.logit_saturation_decay: scal[2].reshape_as(core.logit_saturation_decay),
-        core.W.weight: d_w_wg[:H],
-        core.Wg.weight: d_w_wg[H:],
-        core.Ug.weight: d_ug_a[:H],
-        core.A.weight: d_ug_a[H:],
     }
+    if not combine:
+        d_w_wg = _replay_mm(g_w_wg.T, x_flat, low)
+        d_ug_a = _replay_mm(g_ua.T, y_flat, low)
+        direct.update({core.W.weight: d_w_wg[:H], core.Wg.weight: d_w_wg[H:],
+                       core.Ug.weight: d_ug_a[:H], core.A.weight: d_ug_a[H:]})
     input_gradient = _replay_mm(g_w_wg, w_wg_cat, low)
 
     local, global_, local_gradient, global_gradient, jbb = core_trace_scan_analytic(
-        core, tape, incoming, eligibility_state)
+        core, tape, incoming, eligibility_state, _constants=constants)
     weights = _budget_trace_weights(jbb, incoming[..., 0])
-    b_resp, f_mult, fut_resp, suf = weights
-    weights_2h = (
-        b_resp.repeat(1, 2),
-        f_mult.repeat(1, 2),
-        fut_resp.repeat(1, 1, 2),
-        suf.repeat(1, 1, 2),
+    from .core_persistent import _ONLINE_OPERANDS
+    cache = _ONLINE_OPERANDS.get()
+    reset = cache.pop("fresh_core_reset", None) if cache is not None else None
+    private_elig = cache.pop("private_core_elig", None) if cache is not None else None
+    contract = _contract_budget_pair
+    inplace_ok = (
+        private_elig is not None
+        and private_elig[0] is eligibility_state
+        and dtype == torch.float32
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and private_elig[1] == tuple(t._version for t in eligibility_state.tensors()[:4])
     )
-    w_wg_init = torch.cat((eligibility_state.w_budget, eligibility_state.wg_budget), dim=1)
-    a_ug_init = torch.cat((eligibility_state.a_budget, eligibility_state.ug_budget), dim=1)
-    w_wg_final, w_wg_grad = _contract_budget_trace(
-        w_wg_init, coef_wg, x, weights_2h, low_operands=low
+    if (combine and reset is not None and reset[0] is eligibility_state
+            and dtype == torch.float32 and not torch.is_grad_enabled()
+            and os.environ.get("DABSN_CORE_TRACE_LAYOUT", "auto") == "auto"
+            and reset[1] == tuple(t._version for t in eligibility_state.tensors()[:4])):
+        contract = _reset_pair
+    contract_kwargs = dict(low_operands=low, direct=direct_wg)
+    if contract is _contract_budget_pair:
+        contract_kwargs["inplace"] = inplace_ok
+    fw, fwg, gw, gwg = contract(
+        eligibility_state.w_budget, eligibility_state.wg_budget, coef_wg, x, weights,
+        **contract_kwargs,
     )
-    a_ug_final, a_ug_grad = _contract_budget_trace(
-        a_ug_init, coef_au, y, weights_2h, low_operands=low
+    contract_kwargs_au = dict(low_operands=low, direct=direct_au)
+    if contract is _contract_budget_pair:
+        contract_kwargs_au["inplace"] = inplace_ok
+    fa, fug, ga, gug = contract(
+        eligibility_state.a_budget, eligibility_state.ug_budget, coef_au, y, weights,
+        **contract_kwargs_au,
     )
-    matrices = [
-        w_wg_final[:, :H].contiguous(),
-        a_ug_final[:, :H].contiguous(),
-        w_wg_final[:, H:].contiguous(),
-        a_ug_final[:, H:].contiguous(),
-    ]
-    _add_gradient(gradients, core.W.weight, w_wg_grad[:H])
-    _add_gradient(gradients, core.Wg.weight, w_wg_grad[H:])
-    _add_gradient(gradients, core.A.weight, a_ug_grad[:H])
-    _add_gradient(gradients, core.Ug.weight, a_ug_grad[H:])
+    matrices = [fw, fa, fwg, fug]
+    _add_gradient(gradients, core.W.weight, gw)
+    _add_gradient(gradients, core.Wg.weight, gwg)
+    _add_gradient(gradients, core.A.weight, ga)
+    _add_gradient(gradients, core.Ug.weight, gug)
     for index, name in enumerate(CORE_LOCAL_PARAMETER_NAMES):
         _add_gradient(gradients, core.get_parameter(name), local_gradient[:, index])
     for index, name in enumerate(CORE_GLOBAL_PARAMETER_NAMES):

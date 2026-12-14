@@ -62,6 +62,7 @@ from .config import (
     TemporalCreditMode,
     TemporalStreamPolicy,
 )
+from .capacity import DABSNCapacitySubsystem
 from .engram import DABSNEngram
 from .conformance import ConformanceCheck, ConformanceReport, check_component
 from .core import DABSNCore
@@ -171,6 +172,7 @@ __all__ = [
     "DABSNCore",
     "DABSNBackbone",
     "DABSNBlock",
+    "DABSNCapacitySubsystem",
     "DABSNLayerSpec",
     "CapacityConfig",
     "EngramConfig",
@@ -280,6 +282,6 @@ __all__ = [
     "verify_gradients",
 ]
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 register_builtin_components()

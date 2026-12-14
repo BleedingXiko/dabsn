@@ -609,7 +609,7 @@ class _SparseGatedOnlineCapacity(torch.autograd.Function):
 
 
 class DABSNCapacitySubsystem(nn.Module):
-    """Capacity state transform owned directly by one canonical DABSN block."""
+    """Recurrent contribution for a block or an independent feature stream."""
 
     def __init__(self, input_dim: int, state_dim: int, config: CapacityConfig) -> None:
         super().__init__()
@@ -780,6 +780,11 @@ class DABSNCapacitySubsystem(nn.Module):
             "accumulation_dtype": str(torch.promote_types(operand, torch.float32)),
             "output_dtype": str(operand if self.last_backend != "reference" else x.dtype),
         }
+
+    def forward(self, x: Tensor, initial_features: Tensor | None = None, *,
+                return_state: bool = False):
+        """Return the contribution alone, optionally with the next feature state."""
+        return self.forward_sequence(x, initial_features=initial_features, return_state=return_state)
 
     def forward_sequence(self, x: Tensor, initial_features: Tensor | None = None,
                          return_state: bool = False):

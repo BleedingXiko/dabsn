@@ -57,7 +57,7 @@ def _core(H, seed=0):
 def _step(core, x, cot, autocast, use_all):
     xi = x.detach().clone().requires_grad_()
     core.zero_grad(set_to_none=True)
-    ctx = (torch.autocast("cuda", dtype=torch.bfloat16) if autocast
+    ctx = (torch.autocast("cuda", dtype=autocast if isinstance(autocast, torch.dtype) else torch.bfloat16) if autocast
            else torch.autocast("cuda", enabled=False))
     with ctx:
         out = core(xi, return_writes=True, return_cocktail=True)
@@ -68,6 +68,91 @@ def _step(core, x, cot, autocast, use_all):
     loss.backward()
     grads = [xi.grad] + [p.grad for p in core.parameters()]
     return [t.detach().clone() for t in out[:7]] + [g.clone() for g in grads if g is not None]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("graph", ["0", "1"])
+def test_gemv16_forward_and_reverse(monkeypatch, dtype, graph):
+    from dabsn.kernels import core_persistent as cp
+
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 unavailable")
+    monkeypatch.setenv("DABSN_STEPWISE_GRAPH", graph)
+    monkeypatch.setenv("DABSN_STEPWISE_CPP", "auto")
+    b, t, h = 4, 17, 258
+    core = _core(h)
+    x = torch.randn(b, t, h, device="cuda")
+    cot = torch.randn(b, t, 2*h, device="cuda")
+    expected = _step(core, x, cot, dtype, True)
+    seen = set()
+    op = cp._gemv_candidate(b, dtype, x.device, h)
+    assert op is not None
+
+    def launch(x, weight, out):
+        seen.add(tuple(weight.shape))
+        op(x, weight, out)
+
+    monkeypatch.setattr(cp, "_gemv_candidate", lambda *_: launch)
+    monkeypatch.setattr(cp, "_FORCED_ROUTE", "stepwise_gemv")
+    actual = _step(core, x, cot, dtype, True)
+    assert seen == {(2*h, h), (h, 2*h)}
+    _assert_matches([actual], [expected], True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("route", ["stepwise_products", "stepwise_cpp_products",
+                                   "stepwise_16_products", "stepwise_channels_32_products"])
+@pytest.mark.parametrize("b", [4, 13, 32, 65])
+def test_independent_mma_products(monkeypatch, dtype, route, b):
+    from dabsn.kernels import autotune, core_persistent as cp
+
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("SM80 or newer required")
+    monkeypatch.setenv("DABSN_STEPWISE_GRAPH", "1")
+    monkeypatch.setenv("DABSN_STEPWISE_CPP", "auto")
+    h, t = 512, 17
+    core = _core(h)
+    x = torch.randn(b, t, h, device="cuda")
+    cot = torch.randn(b, t, 2*h, device="cuda")
+    expected = _step(core, x, cot, dtype, True)
+    options = cp._product_options(b, h, dtype, x.device)
+    assert {"mma4", "mma8", "mma16"} <= options.keys()
+    monkeypatch.setattr(cp, "_FORCED_ROUTE", route)
+    for fwd, rev in (("mma4", "blas"), ("blas", "mma8"), ("mma8", "mma16"),
+                     ("gemv", "gemv"), ("mma4", "blas")):
+        if b > 8 and fwd == "gemv":
+            assert "gemv" not in options
+            continue
+        def cached(key, device):
+            if isinstance(key, tuple) and key[0] == "core_product":
+                return rev if key[4] == "reverse" else fwd
+            return None
+        monkeypatch.setattr(autotune, "cached", cached)
+        actual = _step(core, x, cot, dtype, True)
+        _assert_matches([actual], [expected], True)
+        if route == "stepwise_cpp_products":
+            for direction, name in (("fwd", fwd), ("bwd", rev)):
+                code = {"blas": 0, "gemv": 1, "mma4": 4, "mma8": 8, "mma16": 16}[name]
+                assert any(key[0] == direction and ("cpp", code) in key for key in cp._STEP_GRAPHS)
+
+
+@pytest.mark.parametrize("dtype", [False, torch.bfloat16])
+def test_native_batch_rows(monkeypatch, dtype):
+    from dabsn.kernels import core_persistent as cp
+    monkeypatch.setenv("DABSN_STEPWISE_GRAPH", "1")
+    monkeypatch.setenv("DABSN_STEPWISE_CPP", "auto")
+    b, t, h = 37, 17, 257
+    core = _core(h)
+    x = torch.randn(b, t, h, device="cuda")
+    cot = torch.randn(b, t, 2*h, device="cuda")
+    monkeypatch.setattr(cp, "_FORCED_ROUTE", "stepwise_cpp")
+    expected = _step(core, x, cot, dtype, True)
+    for route, rows in cp._NATIVE_ROWS.items():
+        monkeypatch.setattr(cp, "_FORCED_ROUTE", route)
+        for _ in range(2):
+            _assert_matches([_step(core, x, cot, dtype, True)], [expected], dtype)
+        assert any(k[0] == "bwd" and ("cpp", 0) in k and v["ppart"].shape[0] == (b+rows-1)//rows
+                   for k, v in cp._STEP_GRAPHS.items())
 
 
 def _run(monkeypatch, graphed, core, inputs, autocast, use_all):

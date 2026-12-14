@@ -397,7 +397,7 @@ if _HAS_TRITON:
 
     @triton.jit
     def _relu2_fwd_kernel(X, Y, N, BLOCK: tl.constexpr):
-        idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         m = idx < N
         x = tl.load(X + idx, mask=m, other=0.0).to(tl.float32)
         a = tl.maximum(x, 0.0, propagate_nan=tl.PropagateNan.ALL)
@@ -405,7 +405,7 @@ if _HAS_TRITON:
 
     @triton.jit
     def _relu2_bwd_kernel(X, DY, DX, N, BLOCK: tl.constexpr):
-        idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         m = idx < N
         x = tl.load(X + idx, mask=m, other=0.0).to(tl.float32)
         dy = tl.load(DY + idx, mask=m, other=0.0).to(tl.float32)

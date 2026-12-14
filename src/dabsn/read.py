@@ -28,7 +28,7 @@ def _token_read_selected(expression: Tensor, write: Tensor, geometry: str) -> bo
 
 
 def _bank_read_selected(
-    expression: Tensor, bank_write: Tensor, *, static_width: bool = False
+    expression: Tensor, bank_write: Tensor, *, static_width: bool = False, partial: bool = False
 ) -> bool:
     """Whether the CUDA query-bank read takes the fused bank path (rows addressed
     in-kernel) rather than the chunked read; ``static_width`` banks (the
@@ -46,7 +46,7 @@ def _bank_read_selected(
     # back to the chunk's rows. Measured: the fused kernels' IEEE FP32 path at
     # long banks was the graphed online step's bottleneck.
     del static_width
-    if chunked_read_supported(expression, bank_write, abi="bank"):
+    if chunked_read_supported(expression, bank_write, abi="bank", partial=partial):
         return False
     return bank_read_supported(expression, bank_write)
 
@@ -234,7 +234,7 @@ def _tag_mean(tape: Tensor) -> Tensor:
 
 
 def _admitted_order(member: Tensor, score_dtype: torch.dtype) -> tuple[Tensor, Tensor]:
-    if member.is_cuda and os.environ.get("DABSN_READ_PARTITION", "0") == "1":
+    if member.is_cuda and os.environ.get("DABSN_READ_PARTITION", "auto") != "0":
         from .kernels.read_chunk_glue import admitted_order
 
         return admitted_order(member)
@@ -1094,6 +1094,7 @@ class DABSNRead(nn.Module):
         online_long_frame=None,
         _static_bank_width: bool = False,
         _grad_rows_from: Tensor | None = None,
+        _appended_write_tail: bool = False,
         _cpu_decode_growth=None,
         _cpu_decode_query_means: tuple[Tensor, Tensor, Tensor, Tensor] | None = None,
     ):
@@ -1149,7 +1150,7 @@ class DABSNRead(nn.Module):
         # The fused CUDA bank read addresses bank rows by index and normalizes
         # query and key rows in its kernels: no gathered or normalized copies.
         bank_path = compact_cuda and _bank_read_selected(
-            expression, bank_write, static_width=_static_bank_width
+            expression, bank_write, static_width=_static_bank_width, partial=_grad_rows_from is not None
         )
         # FP32 at wide H over long banks (not a static-width bank): the chunked
         # GEMM read on the raw bank, rows addressed by index (no gathered copies
@@ -1158,7 +1159,9 @@ class DABSNRead(nn.Module):
         if compact_cuda and not bank_path:
             from .kernels.read_chunked import chunked_read_supported
 
-            chunked_bank = chunked_read_supported(expression, bank_write, abi="bank")
+            chunked_bank = chunked_read_supported(
+                expression, bank_write, abi="bank", partial=_grad_rows_from is not None
+            )
         query = None if (bank_path or chunked_bank) else F.normalize(expression, dim=-1)
         # Keys normalized after the gather (Phase 2c) -- see the short read: the
         # row-wise normalize commutes with the row gather bit-for-bit.
@@ -1268,6 +1271,7 @@ class DABSNRead(nn.Module):
                 induct_gain=self.induct_gain,
                 cocktail_gain=self.cocktail_gain,
                 grad_from_chunk=_grad_rows_from is not None,
+                appended_write=write if _appended_write_tail else None,
             )
             if not _compiling():
                 self._last_three_way_backend = (

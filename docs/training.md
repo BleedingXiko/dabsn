@@ -119,6 +119,18 @@ as `params`. See the [Capacity optimizer and state contract](capacity.md#trainin
   to require a native backend. `dabsn.kernels.status()` reports activation.
   See the [runtime contract](../ARCHITECTURE.md#runtime-contract) for dispatch,
   precision, and supported routes.
+- Where several CUDA routes exist, DABSN times them on first use and caches the
+  winner. To skip that measurement or override a choice, pin decisions for the
+  forward and backward pass with `kernel_choices`; `kernel_options()` lists the
+  names and values. Set the same choices on every distributed rank and before
+  graph capture. See [manual kernel selection](../ARCHITECTURE.md#manual-kernel-selection).
+
+  ```python
+  from dabsn.kernels import kernel_choices
+
+  with kernel_choices(read="chunked", core="persistent"):
+      loss = train_step(model, inputs, targets, optimizer)
+  ```
 - Use `autocast_context` for the forward and loss. `make_grad_scaler` provides
   a scaler for supported FP16 CUDA execution. `train_step` accepts `scaler`
   and optional `clip_grad_norm` and coordinates the update.

@@ -10,6 +10,13 @@ state_to_hidden(core_state + read_gain * read + capacity(input))
 Capacity is optional in both BPTT and online temporal credit. A downstream MLP
 or MoE consumes the completed layer output and requires BPTT.
 
+This is the default, parallel placement. With
+`CapacityConfig(..., placement="behind")`, Capacity instead reads the completed
+layer output and adds its contribution to it, before an optional MLP or MoE.
+Behind placement trains with BPTT only; online credit rejects it with an error.
+Ordinary and prepared memory record the placement. See
+[block composition](../ARCHITECTURE.md#block-composition).
+
 ## Construction
 
 ```python

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from functools import wraps
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, cast
@@ -379,6 +380,46 @@ def _online_train_step(
     return reduced_loss, next_state
 
 
+def _online_chunked_lm_loss_eligible(model: nn.Module, inputs: Tensor, targets: Tensor) -> bool:
+    if not (
+        os.environ.get("DABSN_FUSED_LINEAR_CE", "0") == "1"
+        and inputs.is_cuda
+        and inputs.ndim == 2
+        and targets.device == inputs.device
+        and targets.dtype == torch.long
+        and targets.shape == inputs.shape
+    ):
+        return False
+    from ..model import DABSNSequenceLM
+
+    if (
+        type(model) is not DABSNSequenceLM
+        or "forward_sequence_online" in vars(model)
+        or type(model.readout) is not nn.Linear
+    ):
+        return False
+    readout = model.readout
+    if (
+        "forward" in vars(readout) or readout._forward_pre_hooks or readout._forward_hooks
+        or readout._backward_pre_hooks or readout._backward_hooks
+    ):
+        return False
+    budget = os.environ.get("DABSN_LOSS_CHUNK_SCORES", "")
+    return budget.lower() != "off"
+
+
+def _share_online_operands(fn):
+    @wraps(fn)
+    def scoped(model, inputs, targets, **kwargs):
+        if isinstance(inputs, Tensor) and inputs.is_cuda and not torch.compiler.is_compiling():
+            from ..kernels.core_persistent import online_operand_scope
+            with online_operand_scope():
+                return fn(model, inputs, targets, **kwargs)
+        return fn(model, inputs, targets, **kwargs)
+    return scoped
+
+
+@_share_online_operands
 def _online_backward_step(
     model: nn.Module,
     inputs: object,
@@ -471,11 +512,78 @@ def _online_backward_step(
     for lane_start in range(0, batch, group_size):
         lane_stop = min(batch, lane_start + group_size)
         next_state = _slice_online_temporal_state(prepared, lane_start, lane_stop)
-        output = None
+        # The final slice owns the remaining references it needs. Keeping
+        # its parent here pins the initial B x S x H matrices for every chunk.
+        if lane_stop == batch:
+            del prepared
+        reset_cache = None
+        step_cache = None
+        if inputs.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
+            from ..kernels.core_persistent import _ONLINE_OPERANDS
+            step_cache = _ONLINE_OPERANDS.get()
+            if step_cache is not None:
+                # Preallocate growing read-bank buffer once for multi-chunk steps
+                # to eliminate O(T^2 / chunk) torch.cat copies.
+                if (chunk_size < total_steps and layer.read_geometry == "seq"
+                        and not getattr(layer, "_online_bank_capacity", None)
+                        and os.environ.get("DABSN_ONLINE_GROWING_BANK", "0") == "1"):
+                    existing_bank = next_state.layers[0].read_bank
+                    existing_len = int(existing_bank["write"].shape[1]) if existing_bank else 0
+                    step_cache["growing_bank"] = {
+                        "batch": lane_stop - lane_start,
+                        "capacity": existing_len + total_steps,
+                        "length": existing_len,
+                        "buffers": None,
+                    }
+                else:
+                    step_cache.pop("growing_bank", None)
+        # Only this private, fresh reset is disposable. Never adopt a
+        # caller's carry or a later chunk's eligibility as scratch space.
+        if (step_cache is not None and next_state.stream_policy == "reset_each_batch"
+                and eligibility_batch_mode == "vectorized"):
+            reset_cache = step_cache
+            fresh = next_state.layers[0].core_eligibility
+            reset_cache["fresh_core_reset"] = (fresh, tuple(t._version for t in fresh.tensors()[:4]))
+            del fresh
+        use_chunked_online_ce = (
+            loss_fn is None
+            and _online_chunked_lm_loss_eligible(model, inputs, targets)
+        )
         for start in range(0, total_steps, chunk_size):
             stop = min(total_steps, start + chunk_size)
             chunk_inputs = inputs[lane_start:lane_stop, start:stop]
-            if callable(forward_online):
+            chunk_targets = targets[lane_start:lane_stop, start:stop]
+            if step_cache is not None and os.environ.get("DABSN_ONLINE_INPLACE_ELIG", "1") != "0":
+                # Every chunk inside _online_backward_step owns a private CoreEligibilityState
+                # (freshly created by prepare_online_temporal_state or the previous chunk),
+                # never aliased to caller's incoming temporal_state.
+                priv = next_state.layers[0].core_eligibility
+                step_cache["private_core_elig"] = (priv, tuple(t._version for t in priv.tensors()[:4]))
+                del priv
+            chunk_loss = None
+            if use_chunked_online_ce and callable(getattr(model, "forward_hidden_online", None)):
+                from .loss import chunked_linear_cross_entropy
+                hidden_res, pending_state = model.forward_hidden_online(
+                    chunk_inputs, next_state, with_terms=with_terms
+                )
+                if isinstance(hidden_res, ComponentOutput):
+                    hidden_val = cast(Tensor, hidden_res.value)
+                    terms = hidden_res.loss_terms
+                    if len(hidden_res.reports) != len(reports):
+                        raise RuntimeError("online report count changed")
+                    for index, values in enumerate(reports):
+                        values.append(hidden_res.reports[index].detach())
+                else:
+                    hidden_val = hidden_res
+                    terms = ()
+                if len(terms) != len(loss_declarations):
+                    raise RuntimeError("online component loss-term count changed")
+                chunk_loss = chunked_linear_cross_entropy(
+                    hidden_val, model.readout.weight, model.readout.bias, chunk_targets
+                )
+                output = hidden_val
+                result = hidden_res
+            elif callable(forward_online):
                 if with_terms:
                     result, pending_state = forward_online(
                         chunk_inputs, next_state, with_terms=True
@@ -491,20 +599,20 @@ def _online_backward_step(
                 if not isinstance(result, tuple) or len(result) != 2:
                     raise TypeError("prepared model did not return online output and state")
                 result, pending_state = result
-            if isinstance(result, ComponentOutput):
-                output = cast(Tensor, result.value)
-                terms = result.loss_terms
-                if len(result.reports) != len(reports):
-                    raise RuntimeError("online report count changed")
-                for values, report in zip(reports, result.reports):
-                    values.append(report.detach())
-            else:
-                output = result
-                terms = ()
-            if len(terms) != len(loss_declarations):
-                raise RuntimeError("online component loss-term count changed")
-            chunk_targets = targets[lane_start:lane_stop, start:stop]
-            chunk_loss = (loss_fn or _default_loss)(output, chunk_targets)
+            if chunk_loss is None:
+                if isinstance(result, ComponentOutput):
+                    output = cast(Tensor, result.value)
+                    terms = result.loss_terms
+                    if len(result.reports) != len(reports):
+                        raise RuntimeError("online report count changed")
+                    for index, values in enumerate(reports):
+                        values.append(result.reports[index].detach())
+                else:
+                    output = result
+                    terms = ()
+                if len(terms) != len(loss_declarations):
+                    raise RuntimeError("online component loss-term count changed")
+                chunk_loss = (loss_fn or _default_loss)(output, chunk_targets)
             weight = (
                 float(lane_stop - lane_start)
                 / float(batch)
@@ -519,11 +627,21 @@ def _online_backward_step(
             backward_loss = (weighted_loss + weighted_aux) * float(loss_scale)
             (backward_loss if scaler is None else scaler.scale(backward_loss)).backward()
             weighted_losses.append(weighted_loss.detach())
-            for values, term in zip(weighted_terms, terms):
-                values.append((term * weight).detach())
+            for index, values in enumerate(weighted_terms):
+                values.append(terms[index].detach() * weight)
             next_state = finalize_online_temporal_state(pending_state)
-        assert output is not None
-        group_outputs.append(output.detach())
+            if reset_cache is not None:
+                # A fallback replay may not consume the private reset marker.
+                reset_cache.pop("fresh_core_reset", None)
+                reset_cache = None
+            if step_cache is not None:
+                step_cache.pop("private_core_elig", None)
+            if stop == total_steps:
+                group_outputs.append(output.detach())
+            # Drop the previous frame and logits before the next forward.
+            del pending_state, result, output, terms, chunk_loss, weighted_loss, weighted_aux, backward_loss
+        if step_cache is not None:
+            step_cache.pop("growing_bank", None)
         group_states.append(next_state)
     completed = _merge_online_temporal_states(tuple(group_states))
     if accumulation_position is not None:
@@ -544,7 +662,8 @@ def _online_backward_step(
     # Each router report describes its own dispatch. Preserve per-dispatch
     # counts and ratios when an update contains multiple work units.
     grouped_reports = tuple(items[0] if len(items) == 1 else torch.stack(items) for items in reports)
-    result = ComponentOutput(torch.cat(group_outputs, dim=0), aggregate_terms, grouped_reports)
+    final_output = group_outputs[0] if len(group_outputs) == 1 else torch.cat(group_outputs, dim=0)
+    result = ComponentOutput(final_output, aggregate_terms, grouped_reports)
     return torch.stack(weighted_losses).sum(), completed, result
 
 
@@ -675,13 +794,12 @@ def verify_gradients(
     if loss.requires_grad:
         loss.backward()
 
-    backbone = getattr(model, "backbone", None)
-    if backbone is None and hasattr(model, "body"):
-        backbone = cast(Any, model).body.backbone
-    if backbone is not None and hasattr(backbone, "layer"):
+    from ..model import DABSNBlock
+    blocks = tuple(m for m in model.modules() if isinstance(m, DABSNBlock))
+    if blocks:
         rows: list[dict[str, object]] = []
         failures: list[int] = []
-        for index, block in enumerate((backbone.layer,)):
+        for index, block in enumerate(blocks):
             core_gradient = block.core.W.weight.grad
             gain_gradient = block.read_gain.grad
             core_norm = 0.0 if core_gradient is None else float(core_gradient.detach().norm())

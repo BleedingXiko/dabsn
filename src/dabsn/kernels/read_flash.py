@@ -219,14 +219,18 @@ def _tile_candidates(kind: str, H: int, dtype: torch.dtype) -> dict[str, dict[st
         if width >= 512:
             cands["bm64_bh256"] = {"BM": 64, "BN": 32, "BK": 64, "BH": min(width, 256), "num_warps": 8, "num_stages": 2}
             cands["bm64_bh512"] = {"BM": 64, "BN": 32, "BK": 64, "BH": min(width, 512), "num_warps": 8, "num_stages": 2}
+            cands["bm32_bh512"] = {"BM": 32, "BN": 32, "BK": 64, "BH": min(width, 512), "num_warps": 8, "num_stages": 2}
         elif width == 256:
             cands["bm64_bn64"] = {"BM": 64, "BN": 64, "BK": 64, "BH": 256, "num_warps": 8, "num_stages": 2}
+            cands["bm32_bn64"] = {"BM": 32, "BN": 64, "BK": 64, "BH": 256, "num_warps": 4, "num_stages": 2}
     elif kind == "bank":
         if width >= 512:
             cands["bm64_bn32_bh256"] = {"BM": 64, "BN": 32, "BK": 64, "BH": min(width, 256), "num_warps": 8, "num_stages": 2}
             cands["bm32_bn32_bh512"] = {"BM": 32, "BN": 32, "BK": 64, "BH": min(width, 512), "num_warps": 8, "num_stages": 2}
+            cands["bm64_bn16_bh512"] = {"BM": 64, "BN": 16, "BK": 64, "BH": min(width, 512), "num_warps": 8, "num_stages": 2}
         elif width == 256:
             cands["bm64_bn64"] = {"BM": 64, "BN": 64, "BK": 64, "BH": 256, "num_warps": 8, "num_stages": 2}
+            cands["bm64_bn32_w8"] = {"BM": 64, "BN": 32, "BK": 64, "BH": 256, "num_warps": 8, "num_stages": 2}
     return cands
 
 
@@ -242,9 +246,18 @@ def _launch(kind: str, query: Tensor, entries: int, gather: bool, launch) -> Non
     device, dtype = query.device, query.dtype
     prec = _input_precision()
     override = os.environ.get("DABSN_READ_FLASH_CONFIG")
-    tkey = (f"read_flash_tile_v2|{kind}|H{H}|{dtype}|g{int(gather)}|{prec}"
+    tkey = (f"read_flash_tile_v3|{kind}|H{H}|{dtype}|g{int(gather)}|{prec}"
             f"|B{autotune.bucket(batch)}|Q{autotune.bucket(rows)}|N{autotune.bucket(entries)}")
-    key = (device, tkey, override, autotune._dist_active())
+    if not torch.compiler.is_compiling() and autotune.manual(tkey) is not None:
+        # Bypass the working-tile cache in both directions. An explicit tile
+        # must never silently shrink or replace the automatic selection.
+        tiles = _tile_candidates(kind, H, dtype)
+        launch(tiles[autotune.manual(tkey, tiles)])
+        return
+    # Two shapes in one timing bucket can admit different tile searches.
+    # Only reuse a working launch (including an untimed fallback) at its
+    # exact shape. Measured winners still share the persistent timing bucket.
+    key = (device, tkey, override, autotune._dist_active(), batch, rows, entries)
     cfg = _WORKING.get(key)
     if cfg is None and not override and not torch.compiler.is_compiling():
         cands = _tile_candidates(kind, H, dtype)
@@ -252,12 +265,27 @@ def _launch(kind: str, query: Tensor, entries: int, gather: bool, launch) -> Non
             hit = autotune.cached(tkey, device)
             if hit in cands:
                 cfg = cands[hit]
-            elif hit is None and autotune.measurable(device):
-                winner = autotune.choose(
-                    tkey, device, {name: (lambda cfg=cfg: launch(cfg)) for name, cfg in cands.items()},
-                )
-                if winner is not None:
-                    cfg = cands[winner]
+            elif hit is None:
+                from .read_chunked import _read_probe_fits
+
+                # A narrower output tile repeats the score product more often.
+                # Never persist a partial search under the full search's key.
+                if _read_probe_fits(batch, rows, entries, H):
+                    viable = {
+                        name: (lambda cfg=tile: launch(cfg))
+                        for name, tile in cands.items()
+                        if _read_probe_fits(batch, rows, entries, H, tile.get("BH", H))
+                    }
+                    if len(viable) > 1:
+                        search_key = tkey
+                        if len(viable) != len(cands):
+                            search_key += "|tiles=" + ",".join(sorted(viable))
+                        winner = (autotune.cached(search_key, device)
+                                  if search_key != tkey else None)
+                        if winner is None and autotune.measurable(device):
+                            winner = autotune.choose(search_key, device, viable)
+                        if winner in viable:
+                            cfg = cands[winner]
     if cfg is None:
         cfg = _config(kind, H, dtype)
     while True:
@@ -308,7 +336,8 @@ if _HAS_TRITON:
 
     @triton.jit
     def _scores3(Q, K, DO, V, VN, b64, rows, krow, nrow, rmask, cmask, T, S, H,
-                 BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, IP: tl.constexpr):
+                 BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, IP: tl.constexpr,
+                 SAME_KV: tl.constexpr = False):
         raw = tl.zeros((BM, BN), dtype=tl.float32)
         u = tl.zeros((BM, BN), dtype=tl.float32)
         un = tl.zeros((BM, BN), dtype=tl.float32)
@@ -323,7 +352,7 @@ if _HAS_TRITON:
             q = tl.load(Q + qo, qm, 0.0)
             do = tl.load(DO + qo, qm, 0.0)
             k = tl.load(K + ko, km, 0.0)
-            v = tl.load(V + ko, km, 0.0)
+            v = k if SAME_KV else tl.load(V + ko, km, 0.0)
             vn = tl.load(VN + no, km, 0.0)
             raw = tl.dot(q, tl.trans(k), raw, input_precision=IP)
             u = tl.dot(do, tl.trans(v), u, input_precision=IP)
@@ -369,8 +398,11 @@ if _HAS_TRITON:
     def _fwd_kernel(Q, QN, K, KN, V, VN, KROW, NROW, CQ, CK, KB, POS, NHI, SCALE, SG, PG, IG,
                     CG, OUT, LSE, OP, T, N, S, H, SEQ: tl.constexpr, SAVE: tl.constexpr,
                     GATHER: tl.constexpr, NORM: tl.constexpr, BM: tl.constexpr,
-                    BN: tl.constexpr, BK: tl.constexpr, BH: tl.constexpr, IP: tl.constexpr):
+                    BN: tl.constexpr, BK: tl.constexpr, BH: tl.constexpr, IP: tl.constexpr,
+                    FULL_H: tl.constexpr = False, SAME_KV: tl.constexpr = False):
         # Single pass, online softmax: one score tile feeds all three reads.
+        # When FULL_H (H <= BH), Q stays register-resident across all N tiles and
+        # K == V (SAME_KV) is loaded once per tile for both Q@K^T and P@V.
         pid = tl.program_id(0)
         nh = tl.cdiv(H, BH)
         nm = tl.cdiv(T, BM)
@@ -386,6 +418,9 @@ if _HAS_TRITON:
         cg = tl.load(CG).to(tl.float32)
         hv = hb * BH + tl.arange(0, BH)
         hvm = hv < H
+        if FULL_H:
+            q_full = tl.load(Q + b64 * T * H + rows[:, None] * H + hv[None, :],
+                             rmask[:, None] & hvm[None, :], 0.0)
         m_s = tl.full((BM,), float("-inf"), tl.float32)
         m_p = tl.full((BM,), float("-inf"), tl.float32)
         m_i = tl.full((BM,), float("-inf"), tl.float32)
@@ -400,7 +435,14 @@ if _HAS_TRITON:
             cmask = cols < N
             krow, nrow = _bank_rows(KROW, NROW, b64, cols, cmask, N, GATHER)
             pos = tl.load(POS + b64 * N + cols, cmask, 1 << 30)
-            raw = _scores(Q, K, b64, rows, krow, rmask, cmask, T, S, H, BM, BN, BK, IP)
+            vmask = cmask[:, None] & hvm[None, :]
+            v = tl.load(V + b64 * S * H + krow[:, None] * H + hv[None, :], vmask, 0.0)
+            if FULL_H:
+                k_t = v if SAME_KV else tl.load(
+                    K + b64 * S * H + krow[:, None] * H + hv[None, :], vmask, 0.0)
+                raw = tl.dot(q_full, tl.trans(k_t), out_dtype=tl.float32, input_precision=IP)
+            else:
+                raw = _scores(Q, K, b64, rows, krow, rmask, cmask, T, S, H, BM, BN, BK, IP)
             ik = _inv_norm(KN, b64, krow, cmask, S, NORM)
             raw = raw * iq[:, None] * ik[None, :]
             kb = tl.load(KB + b64 * S + krow, cmask, 0.0)
@@ -408,8 +450,6 @@ if _HAS_TRITON:
             p = s + cg * _cocktail(CQ, CK, b64, rows, krow, rmask, cmask, T, S)
             allow = pos[None, :] <= lim_a[:, None]
             induct = pos[None, :] < lim_i[:, None]
-            vmask = cmask[:, None] & hvm[None, :]
-            v = tl.load(V + b64 * S * H + krow[:, None] * H + hv[None, :], vmask, 0.0)
             vn = tl.load(VN + b64 * S * H + nrow[:, None] * H + hv[None, :], vmask, 0.0)
             m_s, l_s, a_s = _online_acc(m_s, l_s, a_s, s, allow, v, IP)
             m_p, l_p, a_p = _online_acc(m_p, l_p, a_p, p, allow, v, IP)
@@ -504,7 +544,8 @@ if _HAS_TRITON:
                           PG, IG, CG, LSE, E, DQ, DCQ, PART, T, N, S, H, SEQ: tl.constexpr,
                           GATHER: tl.constexpr, NORM: tl.constexpr, BM: tl.constexpr,
                           BN: tl.constexpr, BK: tl.constexpr, BH: tl.constexpr,
-                          IP: tl.constexpr):
+                          IP: tl.constexpr, FULL_H: tl.constexpr = False,
+                          SAME_KV: tl.constexpr = False):
         # dq here is the gradient with respect to the normalized query.
         pid = tl.program_id(0)
         nh = tl.cdiv(H, BH)
@@ -525,6 +566,11 @@ if _HAS_TRITON:
         ig = tl.load(IG).to(tl.float32)
         hv = hb * BH + tl.arange(0, BH)
         hvm = hv < H
+        if FULL_H:
+            q_full = tl.load(Q + b64 * T * H + rows[:, None] * H + hv[None, :],
+                             rmask[:, None] & hvm[None, :], 0.0)
+            do_full = tl.load(DO + b64 * T * H + rows[:, None] * H + hv[None, :],
+                              rmask[:, None] & hvm[None, :], 0.0)
         acc = tl.zeros((BM, BH), tl.float32)
         dcq0 = tl.zeros((BM,), tl.float32)
         dcq1 = tl.zeros((BM,), tl.float32)
@@ -537,8 +583,18 @@ if _HAS_TRITON:
             cmask = cols < N
             krow, nrow = _bank_rows(KROW, NROW, b64, cols, cmask, N, GATHER)
             pos = tl.load(POS + b64 * N + cols, cmask, 1 << 30)
-            raw, u, un = _scores3(Q, K, DO, V, VN, b64, rows, krow, nrow, rmask, cmask, T, S, H,
-                                  BM, BN, BK, IP)
+            if FULL_H:
+                km = cmask[:, None] & hvm[None, :]
+                v = tl.load(V + b64 * S * H + krow[:, None] * H + hv[None, :], km, 0.0)
+                k = v if SAME_KV else tl.load(
+                    K + b64 * S * H + krow[:, None] * H + hv[None, :], km, 0.0)
+                vn = tl.load(VN + b64 * S * H + nrow[:, None] * H + hv[None, :], km, 0.0)
+                raw = tl.dot(q_full, tl.trans(k), out_dtype=tl.float32, input_precision=IP)
+                u = tl.dot(do_full, tl.trans(v), out_dtype=tl.float32, input_precision=IP)
+                un = tl.dot(do_full, tl.trans(vn), out_dtype=tl.float32, input_precision=IP)
+            else:
+                raw, u, un = _scores3(Q, K, DO, V, VN, b64, rows, krow, nrow, rmask, cmask, T, S, H,
+                                      BM, BN, BK, IP, SAME_KV)
             ik = _inv_norm(KN, b64, krow, cmask, S, NORM)
             raw = raw * iq[:, None] * ik[None, :]
             kb = tl.load(KB + b64 * S + krow, cmask, 0.0)
@@ -547,8 +603,9 @@ if _HAS_TRITON:
             p = s + cg * cc
             w_s, w_p, w_i = _weights(s, p, pos, lim_a, lim_i, LSE, b64, rows, rmask, T)
             g, gp = _grad_scores(w_s, w_p, w_i, u, un, E, b64, rows, rmask, T, sg, pg, ig)
-            k = tl.load(K + b64 * S * H + krow[:, None] * H + hv[None, :],
-                        cmask[:, None] & hvm[None, :], 0.0)
+            if not FULL_H:
+                k = tl.load(K + b64 * S * H + krow[:, None] * H + hv[None, :],
+                            cmask[:, None] & hvm[None, :], 0.0)
             acc = tl.dot((g * ik[None, :]).to(k.dtype), k, acc, input_precision=IP)
             dscale += tl.sum(g * raw, 1)
             dcg += tl.sum(gp * cc, 1)
@@ -574,7 +631,8 @@ if _HAS_TRITON:
                          CG, LSE, E, DK, DV, DVN, DKB, DCK, ROWLO, T, N, S, H, SEQ: tl.constexpr,
                          GATHER: tl.constexpr, NORM: tl.constexpr, BM: tl.constexpr,
                          BN: tl.constexpr, BK: tl.constexpr, BH: tl.constexpr,
-                         IP: tl.constexpr, PARTIAL: tl.constexpr = False):
+                         IP: tl.constexpr, PARTIAL: tl.constexpr = False,
+                         FULL_H: tl.constexpr = False, SAME_KV: tl.constexpr = False):
         # Per bank entry: dk (w.r.t. the normalized key), dv, dnext, d(bias+admission), dck.
         pid = tl.program_id(0)
         nh = tl.cdiv(H, BH)
@@ -595,6 +653,12 @@ if _HAS_TRITON:
         ig = tl.load(IG).to(tl.float32)
         hv = hb * BH + tl.arange(0, BH)
         hvm = hv < H
+        if FULL_H:
+            km_full = cmask[:, None] & hvm[None, :]
+            v_full = tl.load(V + b64 * S * H + krow[:, None] * H + hv[None, :], km_full, 0.0)
+            k_full = v_full if SAME_KV else tl.load(
+                K + b64 * S * H + krow[:, None] * H + hv[None, :], km_full, 0.0)
+            vn_full = tl.load(VN + b64 * S * H + nrow[:, None] * H + hv[None, :], km_full, 0.0)
         dk = tl.zeros((BN, BH), tl.float32)
         dv = tl.zeros((BN, BH), tl.float32)
         dvn = tl.zeros((BN, BH), tl.float32)
@@ -623,20 +687,28 @@ if _HAS_TRITON:
             rows = m0 + tl.arange(0, BM)
             rmask = rows < T
             lim_a, lim_i = _limits(rows, T, SEQ)
-            raw, u, un = _scores3(Q, K, DO, V, VN, b64, rows, krow, nrow, rmask, cmask, T, S, H,
-                                  BM, BN, BK, IP)
+            qo = b64 * T * H + rows[:, None] * H + hv[None, :]
+            qm = rmask[:, None] & hvm[None, :]
+            if FULL_H:
+                q = tl.load(Q + qo, qm, 0.0)
+                do = tl.load(DO + qo, qm, 0.0)
+                raw = tl.dot(q, tl.trans(k_full), out_dtype=tl.float32, input_precision=IP)
+                u = tl.dot(do, tl.trans(v_full), out_dtype=tl.float32, input_precision=IP)
+                un = tl.dot(do, tl.trans(vn_full), out_dtype=tl.float32, input_precision=IP)
+            else:
+                raw, u, un = _scores3(Q, K, DO, V, VN, b64, rows, krow, nrow, rmask, cmask, T, S, H,
+                                      BM, BN, BK, IP, SAME_KV)
             iq = _inv_norm(QN, b64, rows, rmask, T, NORM)
             raw = raw * iq[:, None] * ik[None, :]
             s = raw * scale + kb[None, :]
             p = s + cg * _cocktail(CQ, CK, b64, rows, krow, rmask, cmask, T, S)
             w_s, w_p, w_i = _weights(s, p, pos, lim_a, lim_i, LSE, b64, rows, rmask, T)
             g, gp = _grad_scores(w_s, w_p, w_i, u, un, E, b64, rows, rmask, T, sg, pg, ig)
-            qo = b64 * T * H + rows[:, None] * H + hv[None, :]
-            qm = rmask[:, None] & hvm[None, :]
             if PARTIAL:
                 if need:
-                    q = tl.load(Q + qo, qm, 0.0)
-                    do = tl.load(DO + qo, qm, 0.0)
+                    if not FULL_H:
+                        q = tl.load(Q + qo, qm, 0.0)
+                        do = tl.load(DO + qo, qm, 0.0)
                     dk = tl.dot(tl.trans((g * iq[:, None]).to(q.dtype)), q, dk,
                                 input_precision=IP)
                     dv = tl.dot(tl.trans((sg * w_s + pg * w_p).to(do.dtype)), do, dv,
@@ -644,8 +716,9 @@ if _HAS_TRITON:
                     dvn = tl.dot(tl.trans((ig * w_i).to(do.dtype)), do, dvn,
                                  input_precision=IP)
             else:
-                q = tl.load(Q + qo, qm, 0.0)
-                do = tl.load(DO + qo, qm, 0.0)
+                if not FULL_H:
+                    q = tl.load(Q + qo, qm, 0.0)
+                    do = tl.load(DO + qo, qm, 0.0)
                 dk = tl.dot(tl.trans((g * iq[:, None]).to(q.dtype)), q, dk, input_precision=IP)
                 dv = tl.dot(tl.trans((sg * w_s + pg * w_p).to(do.dtype)), do, dv,
                             input_precision=IP)
@@ -726,6 +799,67 @@ if _HAS_TRITON:
 _IP = {0: "ieee", 1: "tf32"}
 
 
+_FLASH3_CUDA_OK: dict[tuple[int, bool], bool] = {}
+
+
+def _flash3_cuda_ext(query: Tensor, *, backward: bool):
+    """Return the native CUDA extension if Flash-3-Way Read CUDA is eligible."""
+    import os
+
+    if not query.is_cuda or query.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    if torch.compiler.is_compiling():
+        return None
+    if os.environ.get("DABSN_READ_FLASH_CUDA", "1") != "1":
+        return None
+    if os.environ.get("DABSN_READ_FLASH_BACKEND", "").lower() == "triton":
+        return None
+    if backward and torch.are_deterministic_algorithms_enabled():
+        return None
+    from .cuda_ext import load_cuda_ext
+
+    ext = load_cuda_ext(query.device)
+    if ext is None or not hasattr(ext, "flash3_read_supported_cuda"):
+        return None
+    dev = 0 if query.device.index is None else int(query.device.index)
+    cache_key = (dev, backward)
+    supported = _FLASH3_CUDA_OK.get(cache_key)
+    if supported is None:
+        supported = bool(ext.flash3_read_supported_cuda(dev, backward))
+        _FLASH3_CUDA_OK[cache_key] = supported
+    return ext if supported else None
+
+
+def _pick_flash_backend(
+    kind: str, query: Tensor, entries: int, *, gather: bool, norm: bool, seq: bool,
+    partial: bool, run_cuda, run_triton,
+) -> str:
+    """Select between native CUDA PTX MMA Flash-3 and Triton Flash-3 via autotune."""
+    import os
+
+    from . import autotune
+
+    forced = autotune.manual("flash_" + kind) or os.environ.get("DABSN_READ_FLASH_BACKEND", "").lower()
+    if forced in ("cuda", "triton"):
+        return forced
+    batch, rows, H = (int(v) for v in query.shape)
+    tkey = (
+        f"read_flash_backend_v1|{kind}|H{H}|{query.dtype}"
+        f"|g{int(gather)}|n{int(norm)}|s{int(seq)}|p{int(partial)}"
+        f"|B{autotune.bucket(batch)}|Q{autotune.bucket(rows)}|N{autotune.bucket(entries)}"
+    )
+    hit = autotune.cached(tkey, query.device)
+    if hit in ("cuda", "triton"):
+        return hit
+    from .read_chunked import _read_probe_fits
+
+    if autotune.measurable(query.device) and _read_probe_fits(batch, rows, entries, H):
+        winner = autotune.choose(tkey, query.device, {"cuda": run_cuda, "triton": run_triton})
+        if winner in ("cuda", "triton"):
+            return winner
+    return "cuda" if H <= 512 else "triton"
+
+
 def _bank_limits(pos: Tensor, T: int, BM: int, mode: int) -> Tensor:
     """Per (batch, query tile): one past the last bank entry any row can see.
 
@@ -733,7 +867,7 @@ def _bank_limits(pos: Tensor, T: int, BM: int, mode: int) -> Tensor:
     the tile's last row gives an exact loop bound for any bank order (tight for
     the front-packed banks the read builds). Device-only: no host sync."""
     B, N = pos.shape
-    nm = triton.cdiv(T, BM)
+    nm = (T + BM - 1) // BM
     if mode != 0:
         return torch.full((B, nm), N, device=pos.device, dtype=torch.int32)
     suffix = pos.flip(1).cummin(1).values.flip(1).contiguous()
@@ -770,14 +904,44 @@ def _launch_forward(q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal, mode
     save_r = _save_reads(B, T, H, save)
     reads = torch.empty((B, 3, T, H) if save_r else (0,), device=q.device, dtype=torch.float32)
 
-    def launch(cfg):
-        grid = (B * triton.cdiv(T, cfg["BM"]) * triton.cdiv(H, cfg["BH"]),)
-        _fwd_kernel[grid](q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos,
-                          _bank_limits(pos, T, cfg["BM"], mode), scal[0:1], scal[1:2],
-                          scal[2:3], scal[3:4], scal[4:5], out, lse, reads, T, N, S, H,
-                          SEQ=mode == 0, SAVE=save_r, GATHER=gather, NORM=norm, IP=_IP[ip], **cfg)
+    same_kv = (k.data_ptr() == v.data_ptr() and k.dtype == v.dtype and k.stride() == v.stride())
 
-    _launch("fwd", q, N, gather, launch)
+    def run_triton():
+        def launch(cfg):
+            grid = (B * triton.cdiv(T, cfg["BM"]) * triton.cdiv(H, cfg["BH"]),)
+            full_h = (H <= cfg["BH"] and cfg["BH"] >= 16 and H <= 512
+                      and cfg["BM"] * cfg["BH"] <= 16384 and cfg["BN"] * cfg["BH"] <= 16384)
+            _fwd_kernel[grid](q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos,
+                              _bank_limits(pos, T, cfg["BM"], mode), scal[0:1], scal[1:2],
+                              scal[2:3], scal[3:4], scal[4:5], out, lse, reads, T, N, S, H,
+                              SEQ=mode == 0, SAVE=save_r, GATHER=gather, NORM=norm, IP=_IP[ip],
+                              FULL_H=full_h, SAME_KV=same_kv, **cfg)
+
+        _launch("fwd", q, N, gather, launch)
+
+    ext = _flash3_cuda_ext(q, backward=False)
+    if ext is not None and k.dtype == q.dtype and v.dtype == q.dtype and vn.dtype == q.dtype:
+        nhi_cuda = _bank_limits(pos, T, 32, mode)
+        def run_cuda():
+            ok = ext.launch_flash3_fwd_cuda(
+                q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, nhi_cuda, scal,
+                out, lse, reads, mode == 0, save_r, gather, norm,
+            )
+            if not ok:
+                raise RuntimeError("flash3_fwd_cuda launch declined")
+
+        backend = _pick_flash_backend(
+            "fwd", q, N, gather=gather, norm=norm, seq=(mode == 0), partial=False,
+            run_cuda=run_cuda, run_triton=run_triton,
+        )
+        if backend == "cuda":
+            if ext.launch_flash3_fwd_cuda(
+                q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, nhi_cuda, scal,
+                out, lse, reads, mode == 0, save_r, gather, norm,
+            ):
+                return out, lse, reads
+
+    run_triton()
     return out, lse, reads
 
 
@@ -800,7 +964,9 @@ def _launch_backward(do, q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal,
     common = dict(SEQ=seq, GATHER=gather, NORM=norm, IP=IP)
     if reads.numel() > 0:
         # Softmax-backward row terms E = rowsum(dO * O) per read, from saved reads.
-        e = torch.einsum("bth,bjth->bjt", do.to(torch.float32), reads).contiguous()
+        # Keep in FP32 even when backward executes under CUDA BF16/FP16 autocast.
+        with torch.autocast("cuda", enabled=False):
+            e = torch.einsum("bth,bjth->bjt", do.to(torch.float32), reads).float().contiguous()
     else:
         e = torch.empty((B, 3, T), **f)
         bm_e = 64 if q.dtype != torch.float32 or _IP[ip] != "ieee" else 32
@@ -812,31 +978,75 @@ def _launch_backward(do, q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal,
             T, N, S, H, BM=bm_e, BN=32, BK=bk_e, num_warps=4, num_stages=1, **common)
     dq = torch.empty((B, T, H), **f)
     dcq = torch.empty((B, T, 4), **f)
-    parts = {}
-
-    def launch_query(cfg):
-        nm = triton.cdiv(T, cfg["BM"])
-        parts["part"] = part = torch.empty((B * nm, 2), **f)
-        _bwd_query_kernel[(B * nm * triton.cdiv(H, cfg["BH"]),)](
-            q, qn, k, kn, v, vn, krow, nrow, do, cq, ck, kb, pos,
-            _bank_limits(pos, T, cfg["BM"], mode), scal[0:1], scal[1:2], scal[2:3], scal[3:4],
-            scal[4:5], lse, e, dq, dcq, part, T, N, S, H, **common, **cfg)
-
-    _launch("query", q, N, gather, launch_query)
     dk = torch.empty((B, N, H), **f)
     dv = torch.empty_like(dk)
     dvn = torch.empty_like(dk)
     dkb = torch.empty((B, N), **f)
     dck = torch.empty((B, N, 4), **f)
+    parts = {}
 
-    def launch_bank(cfg):
-        _bwd_bank_kernel[(B * triton.cdiv(N, cfg["BN"]) * triton.cdiv(H, cfg["BH"]),)](
-            q, qn, k, kn, v, vn, krow, nrow, do, cq, ck, kb, pos, scal[0:1], scal[1:2],
-            scal[2:3], scal[3:4], scal[4:5], lse, e, dk, dv, dvn, dkb, dck,
-            pos if rowlo is None else rowlo, T, N, S, H, PARTIAL=rowlo is not None,
-            **common, **cfg)
+    same_kv = (k.data_ptr() == v.data_ptr() and k.dtype == v.dtype and k.stride() == v.stride())
 
-    _launch("bank", q, N, gather, launch_bank)
+    def run_triton():
+        def launch_query(cfg):
+            nm = triton.cdiv(T, cfg["BM"])
+            parts["part"] = part = torch.empty((B * nm, 2), **f)
+            full_h = (H <= cfg["BH"] and cfg["BH"] >= 16 and H <= 512
+                      and cfg["BM"] * cfg["BH"] <= 16384 and cfg["BN"] * cfg["BH"] <= 16384)
+            _bwd_query_kernel[(B * nm * triton.cdiv(H, cfg["BH"]),)](
+                q, qn, k, kn, v, vn, krow, nrow, do, cq, ck, kb, pos,
+                _bank_limits(pos, T, cfg["BM"], mode), scal[0:1], scal[1:2], scal[2:3], scal[3:4],
+                scal[4:5], lse, e, dq, dcq, part, T, N, S, H,
+                FULL_H=full_h, SAME_KV=same_kv, **common, **cfg)
+
+        _launch("query", q, N, gather, launch_query)
+
+        def launch_bank(cfg):
+            if rowlo is not None and cfg.get("num_stages", 1) > 1:
+                # Partial (online-chunk) bank gradients branch at run time on
+                # whether a tile reaches the chunk. Triton's software pipelining
+                # of that loop miscompiles (measured: wrong chunk-row gradients
+                # at H <= 32 with 2 stages, exact with 1), so it is not pipelined.
+                cfg = dict(cfg, num_stages=1)
+            full_h = (H <= cfg["BH"] and cfg["BH"] >= 16 and H <= 512
+                      and cfg["BM"] * cfg["BH"] <= 16384 and cfg["BN"] * cfg["BH"] <= 16384)
+            _bwd_bank_kernel[(B * triton.cdiv(N, cfg["BN"]) * triton.cdiv(H, cfg["BH"]),)](
+                q, qn, k, kn, v, vn, krow, nrow, do, cq, ck, kb, pos, scal[0:1], scal[1:2],
+                scal[2:3], scal[3:4], scal[4:5], lse, e, dk, dv, dvn, dkb, dck,
+                pos if rowlo is None else rowlo, T, N, S, H, PARTIAL=rowlo is not None,
+                FULL_H=full_h, SAME_KV=same_kv, **common, **cfg)
+
+        _launch("bank", q, N, gather, launch_bank)
+
+    ext = _flash3_cuda_ext(q, backward=True)
+    if (ext is not None and do.dtype == q.dtype and k.dtype == q.dtype
+            and v.dtype == q.dtype and vn.dtype == q.dtype):
+        dpart = torch.zeros((2,), **f)
+        rowlo_arg = pos if rowlo is None else rowlo
+        partial_flag = rowlo is not None
+
+        def run_cuda():
+            ok = ext.launch_flash3_bwd_cuda(
+                do, q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal, lse, e, rowlo_arg,
+                dq, dk, dv, dvn, dkb, dck, dcq, dpart, seq, gather, norm, partial_flag,
+            )
+            if not ok:
+                raise RuntimeError("flash3_bwd_cuda launch declined")
+
+        backend = _pick_flash_backend(
+            "bwd", q, N, gather=gather, norm=norm, seq=seq, partial=partial_flag,
+            run_cuda=run_cuda, run_triton=run_triton,
+        )
+        if backend == "cuda":
+            if ext.launch_flash3_bwd_cuda(
+                do, q, qn, k, kn, v, vn, krow, nrow, cq, ck, kb, pos, scal, lse, e, rowlo_arg,
+                dq, dk, dv, dvn, dkb, dck, dcq, dpart, seq, gather, norm, partial_flag,
+            ):
+                sums = e.sum(dim=(0, 2))
+                dscal = torch.stack([dpart[0], sums[0], sums[1], sums[2], dpart[1]])
+                return dq, dk, dv, dvn, dkb, dck, dcq, dscal
+
+    run_triton()
     sums = e.sum(dim=(0, 2))
     tail = parts["part"].sum(dim=0)
     dscal = torch.stack([tail[0], sums[0], sums[1], sums[2], tail[1]])

@@ -299,7 +299,7 @@ def cuda_core_online_forward(core, inputs, initial_state, eligibility_state):
         # differentiates these values, so autocast must not round y or the
         # recurrent product. FP32 GEMMs follow the matmul precision policy.
         with torch.no_grad():
-            from .core_persistent import online_forward_route, recurrent_operand
+            from .core_persistent import online_forward_route, online_operand
 
             from .core_online_replay import online_operands
 
@@ -307,7 +307,7 @@ def cuda_core_online_forward(core, inputs, initial_state, eligibility_state):
             # accumulation; tapes stay FP32 either way.
             operand = (torch.bfloat16 if online_operands() in ("bf16_forward", "bf16")
                        else torch.float32)
-            recurrent = recurrent_operand(core.Ug.weight, core.A.weight, operand)
+            recurrent = online_operand(core.Ug.weight, core.A.weight, operand)
             params = (
                 core.beta, core.log_kappa, core.logit_recover,
                 core.k_s, core.k_y, core.k_b, core.k_n, core.k_bias,

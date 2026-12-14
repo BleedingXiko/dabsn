@@ -19,6 +19,38 @@ def _model() -> DABSNModel:
     )
 
 
+def test_online_releases_completed_chunks_before_next_forward(monkeypatch):
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    model = _model()
+    state = initial_online_temporal_state(
+        model, 2, device="cpu", dtype=torch.float32,
+        stream_policy="reset_each_batch", stream_ids=(0, 1),
+    )
+    forward = model.forward_sequence_online
+    matrices, outputs = [], []
+
+    def observe(x, current, **kwargs):
+        if outputs:
+            assert outputs[-1].expired()
+            assert matrices[-1].expired()
+        matrices.append(StorageWeakRef(current.layers[0].core_eligibility.w_budget.untyped_storage()))
+        result, pending = forward(x, current, **kwargs)
+        outputs.append(StorageWeakRef(result.untyped_storage()))
+        return result, pending
+
+    monkeypatch.setattr(model, "forward_sequence_online", observe)
+    _, completed, result = _online_backward_step(
+        model, torch.randn(2, 7, 4), torch.randn(2, 7, 3),
+        temporal_state=state, temporal_chunk_size=2,
+    )
+    assert len(outputs) == completed.chunk_position == 4
+    assert outputs[-1] == StorageWeakRef(result.value.untyped_storage())
+    assert result.value.shape == (2, 1, 3) and not result.value.requires_grad
+    assert matrices[-1].expired()
+    completed.assert_checkpointable()
+
+
 def test_single_group_merge_reuses_completed_state_without_allocation() -> None:
     from dabsn.temporal_credit import _merge_online_temporal_states
 

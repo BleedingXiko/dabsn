@@ -166,10 +166,11 @@ def _bank_reference(x, w, cq, ckb, kba, order, pos, valid, scal):
 
 
 @pytest.mark.parametrize("partial", [False, True])
-def test_chunked_bank_read_matches_fp64_reference(partial, monkeypatch):
+@pytest.mark.parametrize("budget", ["1", "1048576"])
+def test_chunked_bank_read_matches_fp64_reference(partial, budget, monkeypatch):
     from dabsn.kernels.read_chunked import admitted_three_way_read_chunked_bank
 
-    monkeypatch.setenv("DABSN_READ_CHUNK_SCORES", "1")
+    monkeypatch.setenv("DABSN_READ_CHUNK_SCORES", budget)
     monkeypatch.setenv("DABSN_READ_CHUNK_MIN_ROWS", "4")
     x, w, cq, ckb, kba, order, pos, valid, scal = _bank_case()
     carried = w.shape[1] - x.shape[1]
@@ -191,6 +192,145 @@ def test_chunked_bank_read_matches_fp64_reference(partial, monkeypatch):
             # rows of the bank write / bank cocktail must carry gradient.
             got, want = got[:, carried:], want[:, carried:]
         torch.testing.assert_close(got, want, atol=1e-10, rtol=1e-9, msg=f"leaf {index}")
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_single_bank_bounds_match_suffix_scan(partial):
+    from dabsn.kernels.read_chunked import _single_bank_bounds
+
+    gen = torch.Generator().manual_seed(213)
+    for width in (2, 17, 257, 16384):
+        pos = torch.randint(-width, 40, (4, width), generator=gen)
+        pos[:, -1] = _INVALID
+        for case in (pos, pos.sort(1).values, torch.full_like(pos, _INVALID),
+                     torch.full_like(pos, -1), pos.clamp_min(0)):
+            suffix = case.flip(1).cummin(1).values.flip(1).contiguous()
+            last = torch.full((4, 1), 12)
+            used = max(1, int(torch.searchsorted(suffix, last, right=True).max()))
+            first = torch.searchsorted(suffix, torch.full_like(last, -1), right=True)
+            start = max(0, int(first.min()) - 1) if partial else 0
+            assert _single_bank_bounds(case, 13, partial) == (used, start)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("budget", ["1048576", "1000", "400"])
+def test_trimmed_bank_reuses_bounds_in_backward(monkeypatch, partial, budget):
+    from dabsn.kernels import read_chunked as rc
+
+    monkeypatch.setenv("DABSN_READ_CHUNK_SCORES", budget)
+    monkeypatch.setenv("DABSN_READ_CHUNK_MIN_ROWS", "2")
+    x, w, cq, ck, kb, order, pos, valid, scal = _bank_case(B=3, T=7, carried=127, H=5)
+    masked = torch.where(valid, pos, torch.full_like(pos, _INVALID))
+    used, plan = rc._bank_tile_plan(masked, 7, partial)
+    assert not partial or min(plan[3::2]) > 0
+    original = list(rc._block_ranges(3, 7, used, masked[:, :used], True, partial, True))
+    assert list(rc._block_ranges(3, 7, used, masked[:, :used], True, partial, True, plan)) == original
+    args = tuple(v.requires_grad_() for v in (x, w, cq, ck, kb, scal))
+    up = torch.randn_like(x)
+
+    def evaluate(bound):
+        out = rc._chunked_bank_op(x, w, cq, ck, kb, order[:, :used].contiguous(),
+                                  masked[:, :used].contiguous(), scal, 0, partial, True, bound)[0]
+        return out, torch.autograd.grad(out, args, up)
+
+    reference = evaluate(None)
+    def unexpected_scan(*args, **kwargs):
+        raise AssertionError("bank read recomputed visibility")
+    monkeypatch.setattr(torch, "searchsorted", unexpected_scan)
+    torch.testing.assert_close(evaluate(plan), reference, atol=1e-12, rtol=1e-10)
+
+
+@pytest.mark.parametrize("budget", ["1", "1048576"])
+def test_appended_write_gradient(monkeypatch, budget):
+    from dabsn.kernels import read_chunked as rc
+
+    monkeypatch.setenv("DABSN_READ_CHUNK_SCORES", budget)
+    monkeypatch.setenv("DABSN_READ_CHUNK_MIN_ROWS", "2")
+    x, w, cq, ck, kb, order, pos, valid, scal = _bank_case(B=3, T=7, carried=127)
+    masked = torch.where(valid, pos, torch.full_like(pos, _INVALID))
+    tail = w[:, 127:].clone()
+    leaves = tuple(v.requires_grad_() for v in (x, tail, cq, ck, kb, scal))
+    up = torch.randn_like(x)
+
+    def evaluate(compact):
+        bank = w if compact else torch.cat((w[:, :127], tail), 1)
+        args = x, bank, cq, ck, kb, order, masked, scal
+        y, lse, *saved = rc._chunked_bank_op(*args, 0, True, False, None,
+                                             tail if compact else None)
+        if compact:
+            dw = rc._chunked_bank_backward_op(*args, lse, *saved, up, 0, True, None, 7)[1]
+            assert dw.untyped_storage().nbytes() <= 3 * 8 * 5 * dw.element_size()
+        return y, torch.autograd.grad(y, leaves, up)
+
+    torch.testing.assert_close(evaluate(True), evaluate(False))
+
+
+def test_full_precision_bank_backward_gathers_values_once(monkeypatch):
+    from dabsn.kernels import read_chunked as rc
+
+    x, w, cq, ck, kb, order, pos, valid, scal = _bank_case()
+    pos = torch.where(valid, pos, torch.full_like(pos, _INVALID))
+    inputs = (x, w, cq, ck, kb, order, pos, scal)
+    out, lse, *saved = rc._chunked_bank_op(*inputs, 0, True, False)
+    gather = torch.gather
+    calls = []
+
+    def count_gathers(source, *args, **kwargs):
+        if source.data_ptr() == w.data_ptr():
+            calls.append(source.shape)
+        return gather(source, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "gather", count_gathers)
+    rc._chunked_bank_backward_op(*inputs, lse, *saved, out, 0, True)
+    assert len(calls) == 2  # values and successors
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_bank_backward_uses_unrounded_writes_for_norm(monkeypatch, dtype):
+    from dabsn.kernels import read_chunked as rc
+
+    # Emulate the low-precision product on CPU, retaining FP32 accumulation.
+    def product(a, b, op, out=None, acc=False):
+        result = torch.bmm(a.to(op).float(), b.to(op).float())
+        if out is None:
+            return result
+        return out.add_(result) if acc else out.copy_(result)
+
+    monkeypatch.setattr(rc, "_mm", product)
+    x, w, cq, ck, kb, order, pos, valid, scal = _bank_case()
+    pos = torch.where(valid, pos, torch.full_like(pos, _INVALID))
+    inputs = (x.float(), w.float(), cq.float(), ck.float(), kb.float(), order, pos, scal.float())
+    expected = torch.gather(inputs[1], 1, order.unsqueeze(-1).expand_as(w))
+    assert not torch.equal(expected, expected.to(dtype).float())
+    normalized = []
+    normalize = rc._normalize_backward
+
+    def observe(rows, grad):
+        normalized.append(rows)
+        return normalize(rows, grad)
+
+    monkeypatch.setattr(rc, "_normalize_backward", observe)
+    operand = rc._OPERANDS.index(dtype)
+    out, lse, *saved = rc._chunked_bank_op(*inputs, operand, False, False)
+    rc._chunked_bank_backward_op(*inputs, lse, *saved, out, operand, False)
+    torch.testing.assert_close(normalized[-1], expected, atol=0, rtol=0)
+
+
+def test_partial_bank_scratch_keeps_predecessor():
+    from dabsn.kernels import read_chunked as rc
+
+    x, w, cq, ck, kb, _, _, _, scal = _bank_case(B=2, T=3, carried=257, H=7)
+    rows = torch.arange(260).expand(2, -1)
+    pos = rows - 257
+    q, k, v, vn, ck, kb = rc._bank_operands(x, w, ck, kb, rows, None)[:6]
+    operands = (q, k, v, vn, cq, ck, kb, pos, scal, True, None)
+    out, lse = rc._chunked_forward(*operands)
+    full = rc._chunked_backward(*operands[:9], lse, True, None, out)
+    tail = rc._chunked_backward(*operands[:9], lse, True, None, out, grad_from_chunk=True)
+    assert tail[-1] == 256
+    for a, b in zip(full[1:4], tail[1:4]):
+        assert b.shape == (2, 4, 7)
+        torch.testing.assert_close(a[:, 256:], b)
 
 
 def test_chunked_bank_read_gradcheck(monkeypatch):

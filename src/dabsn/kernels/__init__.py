@@ -20,6 +20,7 @@ from .permanent import (
     permanent_delta_scan,
     permanent_runtime_status,
 )
+from .selection import KernelChoiceError, kernel_choices, kernel_options
 
 _ACTIVE_BACKEND = "reference"
 
@@ -190,6 +191,9 @@ def status() -> dict[str, object]:
 
 
 __all__ = [
+    "KernelChoiceError",
+    "kernel_choices",
+    "kernel_options",
     "PRIMITIVES",
     "Primitive",
     "admitted_three_way_read",

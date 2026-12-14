@@ -16,13 +16,17 @@ explicitly shared at a rendezvous before the model runs.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
 import torch
+
+from .selection import KernelChoiceError, manual, _namespace
 
 _LOCK = threading.Lock()
 _CACHE: dict[str, str] | None = None
@@ -56,8 +60,13 @@ def _environment(device: torch.device) -> str:
         tv = triton.__version__
     except Exception:  # pragma: no cover
         tv = "none"
-    name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
-    return f"{name}|torch{torch.__version__}|triton{tv}"
+    if device.type == "cuda":
+        name = torch.cuda.get_device_name(device)
+        major, minor = torch.cuda.get_device_capability(device)
+        arch = f"sm{major}{minor}"
+        cu = torch.version.cuda or "none"
+        return f"{name}|{arch}|cu{cu}|torch{torch.__version__}|triton{tv}"
+    return f"cpu|torch{torch.__version__}|triton{tv}"
 
 
 def _load() -> dict[str, str]:
@@ -106,10 +115,40 @@ def measurable(device: torch.device) -> bool:
     return True
 
 
+@lru_cache(maxsize=2)
+def _revision(component: str) -> str:
+    root = Path(__file__).parent
+    digest = hashlib.sha256()
+    sources = [*sorted(root.glob(f"{component}*.py")), *sorted(root.glob(f"{component}*.cu")),
+               root / "dabsn_cuda_ext.cu",
+               root / "autotune.py", root.parent / ("temporal_credit.py" if component == "core" else "read.py")]
+    if component == "core":
+        sources.append(root / "online_trace.py")
+    for path in sources:
+        try:
+            digest.update(path.read_bytes())
+        except OSError:
+            digest.update(b"unavailable")
+    return digest.hexdigest()[:16]
+
+
+def _cache_key(key, device):
+    family = str(key[0] if isinstance(key, tuple) else key)
+    prefix = _environment(device)
+    for component in ("core", "read"):
+        if family.startswith(component):
+            prefix += "|" + _revision(component)
+            break
+    # A parent measured with a manually pinned child has a different cost.
+    return f"{prefix}|{key}{_namespace()}"
+
+
 def cached(key: str | tuple, device: torch.device) -> str | None:
+    if device.type == "cuda" and (forced := manual(key)) is not None:
+        return forced
     if not enabled() or device.type != "cuda":
         return None
-    full = f"{_environment(device)}|{key}"
+    full = _cache_key(key, device)
     if _dist_active():
         shared = _DIST_CACHE
         if (shared is None or shared[0] is not torch.distributed.group.WORLD
@@ -119,27 +158,70 @@ def cached(key: str | tuple, device: torch.device) -> str | None:
     return _load().get(full)
 
 
-def _measure_local(device: torch.device, candidates: dict[str, Callable[[], None]]) -> str | None:
+def _near_tie_runoff(timings, measure, *, margin: float = 1.15):
+    """Compare the top two candidates when within ``margin`` using balanced interleaved order."""
+    if len(timings) < 2:
+        return
+    ranked = sorted(timings, key=timings.get)
+    a, b = ranked[0], ranked[1]
+    if timings[b] > margin * timings[a]:
+        return
+    samples = {a: [], b: []}
+    for name in (a, b, b, a, b, a, a, b):
+        try:
+            samples[name].append(measure(name))
+        except KernelChoiceError:
+            raise
+        except Exception:
+            timings.pop(name, None)
+            return
+    for name, values in samples.items():
+        _, lo, hi, _ = sorted(values)
+        timings[name] = (lo + hi) / 2
+
+
+def _measure_local(device: torch.device, candidates: dict[str, Callable[[], None]],
+                   *, robust: bool = False) -> str | None:
     timings: dict[str, float] = {}
     stream = torch.cuda.current_stream(device)
     with torch.cuda.device(device):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+
+        def measure(name):
+            start.record(stream)
+            candidates[name]()
+            end.record(stream)
+            end.synchronize()
+            return start.elapsed_time(end)
+
         for name, run in candidates.items():
             try:
                 run()  # compile + warm
                 torch.cuda.synchronize(device)
-                start = torch.cuda.Event(enable_timing=True)
-                end = torch.cuda.Event(enable_timing=True)
-                best = float("inf")
-                for _ in range(3):
-                    start.record(stream)
-                    run()
-                    end.record(stream)
-                    end.synchronize()
-                    best = min(best, start.elapsed_time(end))
-                timings[name] = best
-            except Exception:  # OOM, unsupported shape: not a candidate
+                samples = []
+                for _ in range(5 if robust else 3):
+                    samples.append(measure(name))
+                    if robust and len(samples) == 3:
+                        low, middle, high = sorted(samples)
+                        if high - low <= 0.1 * middle:
+                            break
+                # A single unusually fast sample shouldn't decide a persistent
+                # Core/Read choice. Keep other components' timing policy intact.
+                timings[name] = (sorted(samples)[len(samples) // 2] if robust
+                                 else min(samples))
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.synchronize(device)
+                torch.cuda.empty_cache()
+                continue
+            except KernelChoiceError:
+                raise
+            except Exception:  # unsupported shape: not a candidate
                 torch.cuda.synchronize(device)
                 continue
+        if robust and len(timings) >= 2:
+            margin = 1.2 if set(timings) == {"flash", "chunked"} else 1.12
+            _near_tie_runoff(timings, measure, margin=margin)
     if not timings:
         return None
     return min(timings, key=timings.get)
@@ -151,6 +233,8 @@ def choose(key: str | tuple, device: torch.device,
     measured now (capture, compile, failure) and is not cached.
 
     Distributed callers can read a cache published before forward."""
+    if device.type == "cuda" and (forced := manual(key, candidates)) is not None:
+        return forced
     if not enabled() or device.type != "cuda":
         return None
     hit = cached(key, device)
@@ -158,10 +242,14 @@ def choose(key: str | tuple, device: torch.device,
         return hit
     if not measurable(device):
         return None
-    full = f"{_environment(device)}|{key}"
+    full = _cache_key(key, device)
     if full in _FAILED:
         return None
-    winner = _measure_local(device, candidates)
+    family = key[0] if isinstance(key, tuple) else key
+    if str(family).startswith(("core", "read")):
+        winner = _measure_local(device, candidates, robust=True)
+    else:
+        winner = _measure_local(device, candidates)
     if winner is None:
         _FAILED.add(full)
         return None

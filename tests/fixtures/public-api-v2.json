@@ -21,6 +21,7 @@
   "CoreEligibilityState",
   "DABSNBackbone",
   "DABSNBlock",
+  "DABSNCapacitySubsystem",
   "DABSNConfig",
   "DABSNCore",
   "DABSNEngram",

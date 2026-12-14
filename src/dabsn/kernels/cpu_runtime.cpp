@@ -14,9 +14,18 @@
 #include <vector>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <algorithm>
 #include <limits>
 #include <string>
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -197,23 +206,605 @@ inline int64_t recurrent_lane_tile(int64_t batch) {
 #endif
 }
 
+inline float round_bf16_f32(float value) {
+  uint32_t u;
+  std::memcpy(&u, &value, sizeof(uint32_t));
+  uint32_t out_u;
+  if ((u & 0x7fffffffU) > 0x7f800000U) {
+    out_u = (u | 0x00400000U) & 0xffff0000U;
+  } else {
+    const uint32_t bias = 0x00007fffU + ((u >> 16) & 1U);
+    out_u = (u + bias) & 0xffff0000U;
+  }
+  float out;
+  std::memcpy(&out, &out_u, sizeof(float));
+  return out;
+}
+
 inline float round_core_operand(float value, at::ScalarType dtype) {
-  if (dtype == at::kBFloat16) return static_cast<float>(at::BFloat16(value));
+  if (dtype == at::kBFloat16) return round_bf16_f32(value);
   if (dtype == at::kHalf) return static_cast<float>(at::Half(value));
   return value;
 }
 
-// Dot product with eight fixed partial sums (combined in a fixed tree), so the
-// compiler vectorizes it while the result stays deterministic.
-inline float dot8(const float* __restrict__ a, const float* __restrict__ b, int64_t n) {
-  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  int64_t j = 0;
-  for (; j + 8 <= n; j += 8) {
-    for (int k = 0; k < 8; ++k) acc[k] += a[j + k] * b[j + k];
+// Cephes IEEE-754 single-precision exp (<1 ULP across [-88.376, 88.722], exact
+// 0 / +inf / NaN handling). Split-exponent reconstruction (n1 + n2 = n) keeps
+// both 2^n1 and 2^n2 normal across subnormals and near FLT_MAX.
+inline float fast_expf(float x) {
+  if (x < -88.3762626647949f) return 0.0f;
+  if (x > 88.72283905206835f) return std::numeric_limits<float>::infinity();
+  if (std::isnan(x)) return x;
+  const float n = std::rint(x * 1.4426950408889634f);
+  const float r = (x - n * 0.693145751953125f) - n * 1.428606765330187045e-6f;
+  float p = 1.9875691500e-4f;
+  p = p * r + 1.3981999507e-3f;
+  p = p * r + 8.3334519073e-3f;
+  p = p * r + 4.1665795894e-2f;
+  p = p * r + 1.6666665459e-1f;
+  p = p * r + 5.0000001201e-1f;
+  p = p * (r * r) + (r + 1.0f);
+  const int32_t ni = static_cast<int32_t>(n);
+  const int32_t n1 = ni >> 1;
+  const int32_t n2 = ni - n1;
+  const uint32_t b1 = static_cast<uint32_t>(n1 + 127) << 23;
+  const uint32_t b2 = static_cast<uint32_t>(n2 + 127) << 23;
+  float s1, s2;
+  std::memcpy(&s1, &b1, sizeof(float));
+  std::memcpy(&s2, &b2, sizeof(float));
+  return (p * s1) * s2;
+}
+
+// Cephes-hybrid single-precision tanh (<1.5 ULP across all float32): odd
+// polynomial on |x| <= 0.625 (zero cancellation near 0), 1 - 2/(exp(2|x|)+1)
+// on (0.625, 9.010913], exact +-1 above 9.010913, NaN preserved.
+inline float fast_tanhf(float x) {
+  if (std::isnan(x)) return x;
+  uint32_t ux;
+  std::memcpy(&ux, &x, sizeof(uint32_t));
+  const uint32_t sign = ux & 0x80000000U;
+  const uint32_t uax = ux & 0x7fffffffU;
+  float ax;
+  std::memcpy(&ax, &uax, sizeof(float));
+  float mag;
+  if (ax <= 0.625f) {
+    const float z = ax * ax;
+    float p = -5.70498872745e-3f;
+    p = p * z + 2.06390887954e-2f;
+    p = p * z - 5.37397155531e-2f;
+    p = p * z + 1.33314422036e-1f;
+    p = p * z - 3.33332819422e-1f;
+    mag = ax + ax * (z * p);
+  } else if (ax > 9.010913f) {
+    mag = 1.0f;
+  } else {
+    const float e2x = fast_expf(2.0f * ax);
+    mag = 1.0f - 2.0f / (e2x + 1.0f);
   }
-  float sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-  for (; j < n; ++j) sum += a[j] * b[j];
-  return sum;
+  uint32_t umag;
+  std::memcpy(&umag, &mag, sizeof(uint32_t));
+  umag |= sign;
+  float out;
+  std::memcpy(&out, &umag, sizeof(float));
+  return out;
+}
+
+template <typename T>
+inline T fast_exp_t(T x) { return std::exp(x); }
+template <>
+inline float fast_exp_t<float>(float x) { return fast_expf(x); }
+
+// ---------------------------------------------------------------------------
+// Cross-architecture FP32 SIMD layer:
+//   - x86-64 AVX-512 (16-wide, Intel Xeon / AMD Zen 4+)
+//   - x86-64 AVX2 + F16C (8-wide, Intel Haswell+ / AMD Zen 1+)
+//   - ARM64 / ARM NEON (4-wide, Graviton / Ampere / Apple Silicon / Jetson)
+//   - Portable 8-wide auto-vectorized fallback (SSE2 / RISC-V / PowerPC / etc.)
+// ---------------------------------------------------------------------------
+#if defined(__AVX512F__)
+
+struct SimdF32 {
+  static constexpr int64_t kWidth = 16;
+  __m512 v;
+
+  static inline SimdF32 splat(float x) { return {_mm512_set1_ps(x)}; }
+  static inline SimdF32 load(const float* p) { return {_mm512_loadu_ps(p)}; }
+  static inline void store(float* p, SimdF32 a) { _mm512_storeu_ps(p, a.v); }
+  static inline SimdF32 add(SimdF32 a, SimdF32 b) { return {_mm512_add_ps(a.v, b.v)}; }
+  static inline SimdF32 sub(SimdF32 a, SimdF32 b) { return {_mm512_sub_ps(a.v, b.v)}; }
+  static inline SimdF32 mul(SimdF32 a, SimdF32 b) { return {_mm512_mul_ps(a.v, b.v)}; }
+  static inline SimdF32 div(SimdF32 a, SimdF32 b) { return {_mm512_div_ps(a.v, b.v)}; }
+  static inline SimdF32 min(SimdF32 a, SimdF32 b) { return {_mm512_min_ps(a.v, b.v)}; }
+  static inline SimdF32 max(SimdF32 a, SimdF32 b) { return {_mm512_max_ps(a.v, b.v)}; }
+  static inline SimdF32 abs(SimdF32 a) {
+    return {_mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(a.v), _mm512_set1_epi32(0x7fffffff)))};
+  }
+
+  template <typename scalar_t>
+  static inline SimdF32 load_as_f32(const scalar_t* ptr) {
+    if constexpr (std::is_same_v<scalar_t, float>) {
+      return {_mm512_loadu_ps(ptr)};
+    } else if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+#if defined(__AVX512BW__)
+      const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
+      const __m512i wide = _mm512_slli_epi32(_mm512_cvtepu16_epi32(raw), 16);
+      return {_mm512_castsi512_ps(wide)};
+#else
+      const auto* u16 = reinterpret_cast<const uint16_t*>(ptr);
+      const __m256i lo = _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(u16))), 16);
+      const __m256i hi = _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(u16 + 8))), 16);
+      const __m512i wide = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+      return {_mm512_castsi512_ps(wide)};
+#endif
+    } else if constexpr (std::is_same_v<scalar_t, at::Half>) {
+      const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
+      return {_mm512_cvtph_ps(raw)};
+    } else {
+      alignas(64) float tmp[16];
+      for (int k = 0; k < 16; ++k) tmp[k] = static_cast<float>(ptr[k]);
+      return {_mm512_load_ps(tmp)};
+    }
+  }
+
+  static inline SimdF32 round_bf16(SimdF32 a) {
+    const __m512i u = _mm512_castps_si512(a.v);
+    const __m512i abs_u = _mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff));
+    const __mmask16 is_nan = _mm512_cmpgt_epi32_mask(abs_u, _mm512_set1_epi32(0x7f800000));
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    const __m512i bias = _mm512_add_epi32(_mm512_set1_epi32(0x00007fff), lsb);
+    const __m512i mask_hi = _mm512_set1_epi32(static_cast<int>(0xffff0000U));
+    const __m512i rounded = _mm512_and_si512(_mm512_add_epi32(u, bias), mask_hi);
+    const __m512i nan_val = _mm512_and_si512(_mm512_or_si512(u, _mm512_set1_epi32(0x00400000)), mask_hi);
+    return {_mm512_castsi512_ps(_mm512_mask_blend_epi32(is_nan, rounded, nan_val))};
+  }
+
+  static inline SimdF32 round_fp16(SimdF32 a) {
+    return {_mm512_cvtph_ps(_mm512_cvtps_ph(a.v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC))};
+  }
+
+  static inline SimdF32 round_operand(SimdF32 a, at::ScalarType dtype) {
+    if (dtype == at::kBFloat16) return round_bf16(a);
+    if (dtype == at::kHalf) return round_fp16(a);
+    return a;
+  }
+
+  static inline SimdF32 fast_exp(SimdF32 x) {
+    const __m512 min_x = _mm512_set1_ps(-88.3762626647949f);
+    const __m512 max_x = _mm512_set1_ps(88.72283905206835f);
+    const __mmask16 is_nan = _mm512_cmp_ps_mask(x.v, x.v, _CMP_UNORD_Q);
+    const __mmask16 under = _mm512_cmp_ps_mask(x.v, min_x, _CMP_LT_OQ);
+    const __mmask16 over = _mm512_cmp_ps_mask(x.v, max_x, _CMP_GT_OQ);
+    __m512 xc = _mm512_max_ps(_mm512_min_ps(x.v, max_x), min_x);
+    xc = _mm512_mask_blend_ps(is_nan, xc, _mm512_setzero_ps());
+    const __m512 n = _mm512_roundscale_ps(
+        _mm512_mul_ps(xc, _mm512_set1_ps(1.4426950408889634f)),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512 r1 = _mm512_sub_ps(xc, _mm512_mul_ps(n, _mm512_set1_ps(0.693145751953125f)));
+    const __m512 r = _mm512_sub_ps(r1, _mm512_mul_ps(n, _mm512_set1_ps(1.428606765330187045e-6f)));
+    __m512 p = _mm512_set1_ps(1.9875691500e-4f);
+    p = _mm512_add_ps(_mm512_mul_ps(p, r), _mm512_set1_ps(1.3981999507e-3f));
+    p = _mm512_add_ps(_mm512_mul_ps(p, r), _mm512_set1_ps(8.3334519073e-3f));
+    p = _mm512_add_ps(_mm512_mul_ps(p, r), _mm512_set1_ps(4.1665795894e-2f));
+    p = _mm512_add_ps(_mm512_mul_ps(p, r), _mm512_set1_ps(1.6666665459e-1f));
+    p = _mm512_add_ps(_mm512_mul_ps(p, r), _mm512_set1_ps(5.0000001201e-1f));
+    p = _mm512_add_ps(_mm512_mul_ps(p, _mm512_mul_ps(r, r)), _mm512_add_ps(r, _mm512_set1_ps(1.0f)));
+    const __m512i ni = _mm512_cvttps_epi32(n);
+    const __m512i n1 = _mm512_srai_epi32(ni, 1);
+    const __m512i n2 = _mm512_sub_epi32(ni, n1);
+    const __m512i c127 = _mm512_set1_epi32(127);
+    const __m512 s1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(n1, c127), 23));
+    const __m512 s2 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(n2, c127), 23));
+    __m512 res = _mm512_mul_ps(_mm512_mul_ps(p, s1), s2);
+    res = _mm512_mask_blend_ps(under, res, _mm512_setzero_ps());
+    res = _mm512_mask_blend_ps(over, res, _mm512_set1_ps(std::numeric_limits<float>::infinity()));
+    return {_mm512_mask_blend_ps(is_nan, res, x.v)};
+  }
+
+  static inline SimdF32 fast_tanh(SimdF32 x) {
+    const __mmask16 is_nan = _mm512_cmp_ps_mask(x.v, x.v, _CMP_UNORD_Q);
+    const __m512i sign = _mm512_and_si512(_mm512_castps_si512(x.v), _mm512_set1_epi32(static_cast<int>(0x80000000U)));
+    const __m512 ax = abs(x).v;
+    const __m512 z = _mm512_mul_ps(ax, ax);
+    __m512 p = _mm512_set1_ps(-5.70498872745e-3f);
+    p = _mm512_add_ps(_mm512_mul_ps(p, z), _mm512_set1_ps(2.06390887954e-2f));
+    p = _mm512_sub_ps(_mm512_mul_ps(p, z), _mm512_set1_ps(5.37397155531e-2f));
+    p = _mm512_add_ps(_mm512_mul_ps(p, z), _mm512_set1_ps(1.33314422036e-1f));
+    p = _mm512_sub_ps(_mm512_mul_ps(p, z), _mm512_set1_ps(3.33332819422e-1f));
+    const __m512 small_val = _mm512_add_ps(ax, _mm512_mul_ps(ax, _mm512_mul_ps(z, p)));
+
+    const __m512 ax_safe = _mm512_min_ps(_mm512_mask_blend_ps(is_nan, ax, _mm512_set1_ps(1.0f)), _mm512_set1_ps(9.010913f));
+    const __m512 e2x = fast_exp({_mm512_mul_ps(_mm512_set1_ps(2.0f), ax_safe)}).v;
+    const __m512 med_val = _mm512_sub_ps(
+        _mm512_set1_ps(1.0f),
+        _mm512_div_ps(_mm512_set1_ps(2.0f), _mm512_add_ps(e2x, _mm512_set1_ps(1.0f))));
+
+    const __mmask16 use_small = _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.625f), _CMP_LE_OQ);
+    const __mmask16 use_sat = _mm512_cmp_ps_mask(ax, _mm512_set1_ps(9.010913f), _CMP_GT_OQ);
+    __m512 mag = _mm512_mask_blend_ps(use_small, med_val, small_val);
+    mag = _mm512_mask_blend_ps(use_sat, mag, _mm512_set1_ps(1.0f));
+    const __m512 signed_res = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(mag), sign));
+    return {_mm512_mask_blend_ps(is_nan, signed_res, x.v)};
+  }
+
+  static inline float reduce_sum(SimdF32 a) {
+    const __m256 lo256 = _mm512_castps512_ps256(a.v);
+    const __m256 hi256 = _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(a.v), 1));
+    const __m256 s256 = _mm256_add_ps(lo256, hi256);
+    const __m128 lo128 = _mm256_castps256_ps128(s256);
+    const __m128 hi128 = _mm256_extractf128_ps(s256, 1);
+    const __m128 s128 = _mm_add_ps(lo128, hi128);
+    const __m128 shuf = _mm_movehdup_ps(s128);
+    const __m128 sums = _mm_add_ps(s128, shuf);
+    return _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(shuf, sums)));
+  }
+};
+
+#elif defined(__AVX2__)
+
+struct SimdF32 {
+  static constexpr int64_t kWidth = 8;
+  __m256 v;
+
+  static inline SimdF32 splat(float x) { return {_mm256_set1_ps(x)}; }
+  static inline SimdF32 load(const float* p) { return {_mm256_loadu_ps(p)}; }
+  static inline void store(float* p, SimdF32 a) { _mm256_storeu_ps(p, a.v); }
+  static inline SimdF32 add(SimdF32 a, SimdF32 b) { return {_mm256_add_ps(a.v, b.v)}; }
+  static inline SimdF32 sub(SimdF32 a, SimdF32 b) { return {_mm256_sub_ps(a.v, b.v)}; }
+  static inline SimdF32 mul(SimdF32 a, SimdF32 b) { return {_mm256_mul_ps(a.v, b.v)}; }
+  static inline SimdF32 div(SimdF32 a, SimdF32 b) { return {_mm256_div_ps(a.v, b.v)}; }
+  static inline SimdF32 min(SimdF32 a, SimdF32 b) { return {_mm256_min_ps(a.v, b.v)}; }
+  static inline SimdF32 max(SimdF32 a, SimdF32 b) { return {_mm256_max_ps(a.v, b.v)}; }
+  static inline SimdF32 abs(SimdF32 a) {
+    return {_mm256_andnot_ps(_mm256_set1_ps(-0.0f), a.v)};
+  }
+
+  template <typename scalar_t>
+  static inline SimdF32 load_as_f32(const scalar_t* ptr) {
+    if constexpr (std::is_same_v<scalar_t, float>) {
+      return {_mm256_loadu_ps(ptr)};
+    } else if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+      const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+      const __m256i wide = _mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16);
+      return {_mm256_castsi256_ps(wide)};
+    } else if constexpr (std::is_same_v<scalar_t, at::Half>) {
+#if defined(__F16C__)
+      const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+      return {_mm256_cvtph_ps(raw)};
+#else
+      alignas(32) float tmp[8];
+      for (int k = 0; k < 8; ++k) tmp[k] = static_cast<float>(ptr[k]);
+      return {_mm256_load_ps(tmp)};
+#endif
+    } else {
+      alignas(32) float tmp[8];
+      for (int k = 0; k < 8; ++k) tmp[k] = static_cast<float>(ptr[k]);
+      return {_mm256_load_ps(tmp)};
+    }
+  }
+
+  static inline SimdF32 round_bf16(SimdF32 a) {
+    const __m256i u = _mm256_castps_si256(a.v);
+    const __m256i abs_u = _mm256_and_si256(u, _mm256_set1_epi32(0x7fffffff));
+    const __m256i is_nan = _mm256_cmpgt_epi32(abs_u, _mm256_set1_epi32(0x7f800000));
+    const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(1));
+    const __m256i bias = _mm256_add_epi32(_mm256_set1_epi32(0x00007fff), lsb);
+    const __m256i mask_hi = _mm256_set1_epi32(static_cast<int>(0xffff0000U));
+    const __m256i rounded = _mm256_and_si256(_mm256_add_epi32(u, bias), mask_hi);
+    const __m256i nan_val = _mm256_and_si256(_mm256_or_si256(u, _mm256_set1_epi32(0x00400000)), mask_hi);
+    return {_mm256_castsi256_ps(_mm256_blendv_epi8(rounded, nan_val, is_nan))};
+  }
+
+  static inline SimdF32 round_fp16(SimdF32 a) {
+#if defined(__F16C__)
+    return {_mm256_cvtph_ps(_mm256_cvtps_ph(a.v, _MM_FROUND_TO_NEAREST_INT))};
+#else
+    alignas(32) float tmp[8];
+    _mm256_store_ps(tmp, a.v);
+    for (int k = 0; k < 8; ++k) tmp[k] = static_cast<float>(at::Half(tmp[k]));
+    return {_mm256_load_ps(tmp)};
+#endif
+  }
+
+  static inline SimdF32 round_operand(SimdF32 a, at::ScalarType dtype) {
+    if (dtype == at::kBFloat16) return round_bf16(a);
+    if (dtype == at::kHalf) return round_fp16(a);
+    return a;
+  }
+
+  static inline SimdF32 fast_exp(SimdF32 x) {
+    const __m256 min_x = _mm256_set1_ps(-88.3762626647949f);
+    const __m256 max_x = _mm256_set1_ps(88.72283905206835f);
+    const __m256 is_nan = _mm256_cmp_ps(x.v, x.v, _CMP_UNORD_Q);
+    const __m256 under = _mm256_cmp_ps(x.v, min_x, _CMP_LT_OQ);
+    const __m256 over = _mm256_cmp_ps(x.v, max_x, _CMP_GT_OQ);
+    __m256 xc = _mm256_blendv_ps(x.v, _mm256_setzero_ps(), is_nan);
+    xc = _mm256_max_ps(_mm256_min_ps(xc, max_x), min_x);
+    const __m256 n = _mm256_round_ps(
+        _mm256_mul_ps(xc, _mm256_set1_ps(1.4426950408889634f)),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 r1 = _mm256_sub_ps(xc, _mm256_mul_ps(n, _mm256_set1_ps(0.693145751953125f)));
+    const __m256 r = _mm256_sub_ps(r1, _mm256_mul_ps(n, _mm256_set1_ps(1.428606765330187045e-6f)));
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, _mm256_mul_ps(r, r)), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+    const __m256i ni = _mm256_cvttps_epi32(n);
+    const __m256i n1 = _mm256_srai_epi32(ni, 1);
+    const __m256i n2 = _mm256_sub_epi32(ni, n1);
+    const __m256i c127 = _mm256_set1_epi32(127);
+    const __m256 s1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(n1, c127), 23));
+    const __m256 s2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(n2, c127), 23));
+    __m256 res = _mm256_mul_ps(_mm256_mul_ps(p, s1), s2);
+    res = _mm256_blendv_ps(res, _mm256_setzero_ps(), under);
+    res = _mm256_blendv_ps(res, _mm256_set1_ps(std::numeric_limits<float>::infinity()), over);
+    return {_mm256_blendv_ps(res, x.v, is_nan)};
+  }
+
+  static inline SimdF32 fast_tanh(SimdF32 x) {
+    const __m256 is_nan = _mm256_cmp_ps(x.v, x.v, _CMP_UNORD_Q);
+    const __m256 sign = _mm256_and_ps(x.v, _mm256_set1_ps(-0.0f));
+    const __m256 ax = abs(x).v;
+    const __m256 z = _mm256_mul_ps(ax, ax);
+    __m256 p = _mm256_set1_ps(-5.70498872745e-3f);
+    p = _mm256_add_ps(_mm256_mul_ps(p, z), _mm256_set1_ps(2.06390887954e-2f));
+    p = _mm256_sub_ps(_mm256_mul_ps(p, z), _mm256_set1_ps(5.37397155531e-2f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, z), _mm256_set1_ps(1.33314422036e-1f));
+    p = _mm256_sub_ps(_mm256_mul_ps(p, z), _mm256_set1_ps(3.33332819422e-1f));
+    const __m256 small_val = _mm256_add_ps(ax, _mm256_mul_ps(ax, _mm256_mul_ps(z, p)));
+
+    const __m256 ax_safe = _mm256_min_ps(_mm256_blendv_ps(ax, _mm256_set1_ps(1.0f), is_nan), _mm256_set1_ps(9.010913f));
+    const __m256 e2x = fast_exp({_mm256_mul_ps(_mm256_set1_ps(2.0f), ax_safe)}).v;
+    const __m256 med_val = _mm256_sub_ps(
+        _mm256_set1_ps(1.0f),
+        _mm256_div_ps(_mm256_set1_ps(2.0f), _mm256_add_ps(e2x, _mm256_set1_ps(1.0f))));
+
+    const __m256 use_small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.625f), _CMP_LE_OQ);
+    const __m256 use_sat = _mm256_cmp_ps(ax, _mm256_set1_ps(9.010913f), _CMP_GT_OQ);
+    __m256 mag = _mm256_blendv_ps(med_val, small_val, use_small);
+    mag = _mm256_blendv_ps(mag, _mm256_set1_ps(1.0f), use_sat);
+    const __m256 signed_res = _mm256_or_ps(mag, sign);
+    return {_mm256_blendv_ps(signed_res, x.v, is_nan)};
+  }
+
+  static inline float reduce_sum(SimdF32 a) {
+    const __m128 lo = _mm256_castps256_ps128(a.v);
+    const __m128 hi = _mm256_extractf128_ps(a.v, 1);
+    const __m128 s = _mm_add_ps(lo, hi);
+    const __m128 shuf = _mm_movehdup_ps(s);
+    const __m128 sums = _mm_add_ps(s, shuf);
+    return _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(shuf, sums)));
+  }
+};
+
+#elif defined(__aarch64__) || defined(_M_ARM64)
+
+struct SimdF32 {
+  static constexpr int64_t kWidth = 4;
+  float32x4_t v;
+
+  static inline SimdF32 splat(float x) { return {vdupq_n_f32(x)}; }
+  static inline SimdF32 load(const float* p) { return {vld1q_f32(p)}; }
+  static inline void store(float* p, SimdF32 a) { vst1q_f32(p, a.v); }
+  static inline SimdF32 add(SimdF32 a, SimdF32 b) { return {vaddq_f32(a.v, b.v)}; }
+  static inline SimdF32 sub(SimdF32 a, SimdF32 b) { return {vsubq_f32(a.v, b.v)}; }
+  static inline SimdF32 mul(SimdF32 a, SimdF32 b) { return {vmulq_f32(a.v, b.v)}; }
+  static inline SimdF32 div(SimdF32 a, SimdF32 b) { return {vdivq_f32(a.v, b.v)}; }
+  static inline SimdF32 min(SimdF32 a, SimdF32 b) { return {vminq_f32(a.v, b.v)}; }
+  static inline SimdF32 max(SimdF32 a, SimdF32 b) { return {vmaxq_f32(a.v, b.v)}; }
+  static inline SimdF32 abs(SimdF32 a) { return {vabsq_f32(a.v)}; }
+
+  template <typename scalar_t>
+  static inline SimdF32 load_as_f32(const scalar_t* ptr) {
+    if constexpr (std::is_same_v<scalar_t, float>) {
+      return {vld1q_f32(ptr)};
+    } else if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+      const uint16x4_t raw = vld1_u16(reinterpret_cast<const uint16_t*>(ptr));
+      return {vreinterpretq_f32_u32(vshll_n_u16(raw, 16))};
+    } else if constexpr (std::is_same_v<scalar_t, at::Half>) {
+      const uint16x4_t raw = vld1_u16(reinterpret_cast<const uint16_t*>(ptr));
+      return {vcvt_f32_f16(vreinterpret_f16_u16(raw))};
+    } else {
+      alignas(16) float tmp[4];
+      for (int k = 0; k < 4; ++k) tmp[k] = static_cast<float>(ptr[k]);
+      return {vld1q_f32(tmp)};
+    }
+  }
+
+  static inline SimdF32 round_bf16(SimdF32 a) {
+    const uint32x4_t u = vreinterpretq_u32_f32(a.v);
+    const uint32x4_t abs_u = vandq_u32(u, vdupq_n_u32(0x7fffffffU));
+    const uint32x4_t is_nan = vcgtq_u32(abs_u, vdupq_n_u32(0x7f800000U));
+    const uint32x4_t lsb = vandq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(1U));
+    const uint32x4_t bias = vaddq_u32(vdupq_n_u32(0x00007fffU), lsb);
+    const uint32x4_t rounded = vandq_u32(vaddq_u32(u, bias), vdupq_n_u32(0xffff0000U));
+    const uint32x4_t nan_val = vandq_u32(vorrq_u32(u, vdupq_n_u32(0x00400000U)), vdupq_n_u32(0xffff0000U));
+    return {vreinterpretq_f32_u32(vbslq_u32(is_nan, nan_val, rounded))};
+  }
+
+  static inline SimdF32 round_fp16(SimdF32 a) {
+    return {vcvt_f32_f16(vcvt_f16_f32(a.v))};
+  }
+
+  static inline SimdF32 round_operand(SimdF32 a, at::ScalarType dtype) {
+    if (dtype == at::kBFloat16) return round_bf16(a);
+    if (dtype == at::kHalf) return round_fp16(a);
+    return a;
+  }
+
+  static inline SimdF32 fast_exp(SimdF32 x) {
+    const float32x4_t min_x = vdupq_n_f32(-88.3762626647949f);
+    const float32x4_t max_x = vdupq_n_f32(88.72283905206835f);
+    const uint32x4_t under = vcltq_f32(x.v, min_x);
+    const uint32x4_t over = vcgtq_f32(x.v, max_x);
+    const uint32x4_t is_nan = vmvnq_u32(vceqq_f32(x.v, x.v));
+    float32x4_t xc = vmaxq_f32(vminq_f32(x.v, max_x), min_x);
+    xc = vbslq_f32(is_nan, vdupq_n_f32(0.0f), xc);
+    const float32x4_t n = vrndnq_f32(vmulq_f32(xc, vdupq_n_f32(1.4426950408889634f)));
+    const float32x4_t r1 = vsubq_f32(xc, vmulq_f32(n, vdupq_n_f32(0.693145751953125f)));
+    const float32x4_t r = vsubq_f32(r1, vmulq_f32(n, vdupq_n_f32(1.428606765330187045e-6f)));
+    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+    p = vaddq_f32(vmulq_f32(p, r), vdupq_n_f32(1.3981999507e-3f));
+    p = vaddq_f32(vmulq_f32(p, r), vdupq_n_f32(8.3334519073e-3f));
+    p = vaddq_f32(vmulq_f32(p, r), vdupq_n_f32(4.1665795894e-2f));
+    p = vaddq_f32(vmulq_f32(p, r), vdupq_n_f32(1.6666665459e-1f));
+    p = vaddq_f32(vmulq_f32(p, r), vdupq_n_f32(5.0000001201e-1f));
+    p = vaddq_f32(vmulq_f32(p, vmulq_f32(r, r)), vaddq_f32(r, vdupq_n_f32(1.0f)));
+    const int32x4_t ni = vcvtq_s32_f32(n);
+    const int32x4_t n1 = vshrq_n_s32(ni, 1);
+    const int32x4_t n2 = vsubq_s32(ni, n1);
+    const int32x4_t c127 = vdupq_n_s32(127);
+    const float32x4_t s1 = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(n1, c127), 23));
+    const float32x4_t s2 = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(n2, c127), 23));
+    float32x4_t res = vmulq_f32(vmulq_f32(p, s1), s2);
+    res = vbslq_f32(under, vdupq_n_f32(0.0f), res);
+    res = vbslq_f32(over, vdupq_n_f32(std::numeric_limits<float>::infinity()), res);
+    return {vbslq_f32(is_nan, x.v, res)};
+  }
+
+  static inline SimdF32 fast_tanh(SimdF32 x) {
+    const uint32x4_t is_nan = vmvnq_u32(vceqq_f32(x.v, x.v));
+    const uint32x4_t sign = vandq_u32(vreinterpretq_u32_f32(x.v), vdupq_n_u32(0x80000000U));
+    const float32x4_t ax = vabsq_f32(x.v);
+    const float32x4_t z = vmulq_f32(ax, ax);
+    float32x4_t p = vdupq_n_f32(-5.70498872745e-3f);
+    p = vaddq_f32(vmulq_f32(p, z), vdupq_n_f32(2.06390887954e-2f));
+    p = vsubq_f32(vmulq_f32(p, z), vdupq_n_f32(5.37397155531e-2f));
+    p = vaddq_f32(vmulq_f32(p, z), vdupq_n_f32(1.33314422036e-1f));
+    p = vsubq_f32(vmulq_f32(p, z), vdupq_n_f32(3.33332819422e-1f));
+    const float32x4_t small_val = vaddq_f32(ax, vmulq_f32(ax, vmulq_f32(z, p)));
+
+    const float32x4_t ax_clamped = vminq_f32(vbslq_f32(is_nan, vdupq_n_f32(1.0f), ax), vdupq_n_f32(9.010913f));
+    const float32x4_t e2x = fast_exp({vmulq_f32(vdupq_n_f32(2.0f), ax_clamped)}).v;
+    const float32x4_t med_val = vsubq_f32(
+        vdupq_n_f32(1.0f),
+        vdivq_f32(vdupq_n_f32(2.0f), vaddq_f32(e2x, vdupq_n_f32(1.0f))));
+
+    const uint32x4_t use_small = vcleq_f32(ax, vdupq_n_f32(0.625f));
+    const uint32x4_t use_sat = vcgtq_f32(ax, vdupq_n_f32(9.010913f));
+    float32x4_t mag = vbslq_f32(use_small, small_val, med_val);
+    mag = vbslq_f32(use_sat, vdupq_n_f32(1.0f), mag);
+    const float32x4_t signed_res = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(mag), sign));
+    return {vbslq_f32(is_nan, x.v, signed_res)};
+  }
+
+  static inline float reduce_sum(SimdF32 a) {
+    const float32x2_t s = vpadd_f32(vget_low_f32(a.v), vget_high_f32(a.v));
+    return vget_lane_f32(s, 0) + vget_lane_f32(s, 1);
+  }
+};
+
+#else
+
+struct SimdF32 {
+  static constexpr int64_t kWidth = 8;
+  alignas(32) float v[8];
+
+  static inline SimdF32 splat(float x) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = x;
+    return r;
+  }
+  static inline SimdF32 load(const float* p) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = p[k];
+    return r;
+  }
+  static inline void store(float* p, const SimdF32& a) {
+    for (int k = 0; k < 8; ++k) p[k] = a.v[k];
+  }
+  static inline SimdF32 add(const SimdF32& a, const SimdF32& b) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = a.v[k] + b.v[k];
+    return r;
+  }
+  static inline SimdF32 sub(const SimdF32& a, const SimdF32& b) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = a.v[k] - b.v[k];
+    return r;
+  }
+  static inline SimdF32 mul(const SimdF32& a, const SimdF32& b) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = a.v[k] * b.v[k];
+    return r;
+  }
+  static inline SimdF32 div(const SimdF32& a, const SimdF32& b) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = a.v[k] / b.v[k];
+    return r;
+  }
+  static inline SimdF32 min(const SimdF32& a, const SimdF32& b) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = std::min(a.v[k], b.v[k]);
+    return r;
+  }
+  static inline SimdF32 max(const SimdF32& a, const SimdF32& b) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = std::max(a.v[k], b.v[k]);
+    return r;
+  }
+  static inline SimdF32 abs(const SimdF32& a) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = std::fabs(a.v[k]);
+    return r;
+  }
+
+  template <typename scalar_t>
+  static inline SimdF32 load_as_f32(const scalar_t* ptr) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = static_cast<float>(ptr[k]);
+    return r;
+  }
+
+  static inline SimdF32 round_operand(const SimdF32& a, at::ScalarType dtype) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = round_core_operand(a.v[k], dtype);
+    return r;
+  }
+
+  static inline SimdF32 fast_exp(const SimdF32& x) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = fast_expf(x.v[k]);
+    return r;
+  }
+
+  static inline SimdF32 fast_tanh(const SimdF32& x) {
+    SimdF32 r;
+    for (int k = 0; k < 8; ++k) r.v[k] = fast_tanhf(x.v[k]);
+    return r;
+  }
+
+  static inline float reduce_sum(const SimdF32& a) {
+    return ((a.v[0] + a.v[1]) + (a.v[2] + a.v[3])) + ((a.v[4] + a.v[5]) + (a.v[6] + a.v[7]));
+  }
+};
+
+#endif
+
+// Dot product with deterministic SIMD reduction across AVX-512, AVX2, NEON, and portable CPUs.
+inline float dot8(const float* __restrict__ a, const float* __restrict__ b, int64_t n) {
+  constexpr int64_t W = SimdF32::kWidth;
+  int64_t j = 0;
+  if constexpr (W == 4) {
+    SimdF32 acc0 = SimdF32::splat(0.0f);
+    SimdF32 acc1 = SimdF32::splat(0.0f);
+    for (; j + 8 <= n; j += 8) {
+      acc0 = SimdF32::add(acc0, SimdF32::mul(SimdF32::load(a + j), SimdF32::load(b + j)));
+      acc1 = SimdF32::add(acc1, SimdF32::mul(SimdF32::load(a + j + 4), SimdF32::load(b + j + 4)));
+    }
+    float sum = SimdF32::reduce_sum(acc0) + SimdF32::reduce_sum(acc1);
+    for (; j < n; ++j) sum += a[j] * b[j];
+    return sum;
+  } else {
+    SimdF32 acc = SimdF32::splat(0.0f);
+    for (; j + W <= n; j += W) {
+      acc = SimdF32::add(acc, SimdF32::mul(SimdF32::load(a + j), SimdF32::load(b + j)));
+    }
+    float sum = SimdF32::reduce_sum(acc);
+    for (; j < n; ++j) sum += a[j] * b[j];
+    return sum;
+  }
 }
 
 // [ug; ay] = [Ug; A] @ y, reading GAT = [Ug; A]^T stored row-major (H, 2H).
@@ -369,6 +960,16 @@ void linrec_backward_impl(
 }  // namespace
 
 
+std::vector<torch::Tensor> dabsn_core_scan_fwd_train_t(
+    torch::Tensor Wx, torch::Tensor Wgx, torch::Tensor GA_w,
+    torch::Tensor beta, torch::Tensor log_kappa, torch::Tensor logit_recover,
+    torch::Tensor k_s, torch::Tensor k_y, torch::Tensor k_b, torch::Tensor k_n, torch::Tensor k_bias,
+    torch::Tensor r_s, torch::Tensor r_y, torch::Tensor r_b, torch::Tensor r_n, torch::Tensor r_bias,
+    torch::Tensor logit_c_decay, torch::Tensor k_c, torch::Tensor r_c,
+    torch::Tensor initial_b, torch::Tensor initial_e, torch::Tensor initial_c,
+    double gate_alpha_d, double lam_d, double c_suppress_d, torch::Tensor GA_t,
+    bool save_training_tape);
+
 std::vector<torch::Tensor> dabsn_core_scan_cpu(
     torch::Tensor Wx, torch::Tensor Wgx, torch::Tensor GA_w,   // GA_w=(2H,H): [Ug;A]
     torch::Tensor beta, torch::Tensor log_kappa, torch::Tensor logit_recover,
@@ -377,243 +978,12 @@ std::vector<torch::Tensor> dabsn_core_scan_cpu(
     torch::Tensor logit_c_decay, torch::Tensor k_c, torch::Tensor r_c,
     torch::Tensor initial_b, torch::Tensor initial_e, torch::Tensor initial_c,
     double gate_alpha_d, double lam_d, double c_suppress_d) {
-
-  Wx = Wx.contiguous(); Wgx = Wgx.contiguous(); GA_w = GA_w.contiguous();
-  initial_b = initial_b.contiguous(); initial_e = initial_e.contiguous(); initial_c = initial_c.contiguous();
-  const int64_t B = Wx.size(0), T = Wx.size(1), H = Wx.size(2);
-
-  auto opts = Wx.options().dtype(torch::kFloat32);
-  torch::Tensor U     = torch::empty({B, T, 2 * H}, opts);
-  torch::Tensor novel = torch::empty({B, T, H}, opts);
-  torch::Tensor pout  = torch::empty({B, T, H}, opts);
-  torch::Tensor ayout = torch::empty({B, T, H}, opts);
-  torch::Tensor wout  = torch::empty({B, T, H}, opts);
-  // cocktail tape (for the admission read): energy = PRE-update e, saturation = updated c.
-  torch::Tensor eout  = torch::empty({B, T, H}, opts);
-  torch::Tensor cout  = torch::empty({B, T, H}, opts);
-  torch::Tensor bfinal = torch::empty({B, H}, opts);
-  torch::Tensor efinal = torch::empty({B, H}, opts);
-  torch::Tensor cfinal = torch::empty({B, H}, opts);
-
-  const float* Wxp  = Wx.data_ptr<float>();
-  const float* Wgxp = Wgx.data_ptr<float>();
-  const float* GA   = GA_w.data_ptr<float>();      // row-major (2H, H)
-  torch::Tensor GAT_tensor = GA_w.transpose(0, 1).contiguous();
-  const float* GAT = GAT_tensor.data_ptr<float>();   // (H, 2H) for recurrent_matvec
-  const float* betap = beta.data_ptr<float>();
-  const float* logk  = log_kappa.data_ptr<float>();
-  const float* logr  = logit_recover.data_ptr<float>();
-  const float* ks = k_s.data_ptr<float>(); const float* ky = k_y.data_ptr<float>();
-  const float* kb = k_b.data_ptr<float>(); const float* kn = k_n.data_ptr<float>();
-  const float* kbias = k_bias.data_ptr<float>();
-  const float* rs = r_s.data_ptr<float>(); const float* ry = r_y.data_ptr<float>();
-  const float* rb = r_b.data_ptr<float>(); const float* rn = r_n.data_ptr<float>();
-  const float* rbias = r_bias.data_ptr<float>();
-  const float* lcd = logit_c_decay.data_ptr<float>();
-  const float* kcp = k_c.data_ptr<float>(); const float* rcp = r_c.data_ptr<float>();
-  const float* Binit = initial_b.data_ptr<float>();
-  const float* Einit = initial_e.data_ptr<float>();
-  const float* Cinit = initial_c.data_ptr<float>();
-
-  float* Up = U.data_ptr<float>(); float* Np = novel.data_ptr<float>();
-  float* Pp = pout.data_ptr<float>(); float* Ap = ayout.data_ptr<float>();
-  float* Wp = wout.data_ptr<float>();
-  float* Ep = eout.data_ptr<float>(); float* Cp = cout.data_ptr<float>();
-  float* Bfinal = bfinal.data_ptr<float>();
-  float* Efinal = efinal.data_ptr<float>();
-  float* Cfinal = cfinal.data_ptr<float>();
-
-  const float gate_alpha = (float)gate_alpha_d;
-  const float lam = (float)lam_d;
-  const float c_suppress = (float)c_suppress_d;
-
-  if (use_local_field_blas_shape(B, T)) {
-    torch::Tensor b = initial_b.clone();
-    torch::Tensor e = initial_e.clone();
-    torch::Tensor c = initial_c.clone();
-    torch::Tensor GA_t = GA_w.transpose(0, 1).contiguous();
-    torch::Tensor gate_alpha_t = torch::tensor(gate_alpha, opts);
-    torch::Tensor lam_t = torch::tensor(lam, opts);
-    torch::Tensor c_suppress_t = torch::tensor(c_suppress, opts);
-    torch::Tensor kappa = torch::nn::functional::softplus(log_kappa);
-    torch::Tensor recover = torch::sigmoid(logit_recover);
-    torch::Tensor c_decay = torch::sigmoid(logit_c_decay);
-
-    for (int64_t t = 0; t < T; ++t) {
-      torch::Tensor wx = Wx.select(1, t);
-      torch::Tensor wgx = Wgx.select(1, t);
-      torch::Tensor y = torch::tanh(wx + b);
-      torch::Tensor ugay = torch::matmul(y, GA_t);
-      torch::Tensor ug = ugay.slice(1, 0, H);
-      torch::Tensor ay = ugay.slice(1, H, 2 * H);
-      torch::Tensor s = torch::clamp(wgx + ug + 3.0, 0.0, 6.0) * (1.0 / 6.0);
-      torch::Tensor novelty = torch::tanh(torch::abs(ay - b));
-      torch::Tensor stress = novelty * (1.0 - e);
-      c = c_decay * c + (1.0 - c_decay) * stress;
-      torch::Tensor novelty_eff = novelty * (1.0 - c_suppress_t * c);
-      torch::Tensor energy_nov = novelty_eff;
-      torch::Tensor tb = torch::tanh(b);
-      torch::Tensor k_sig = k_s * s + k_y * y + k_b * tb + k_n * energy_nov + k_bias;
-      torch::Tensor r_sig = r_s * s + r_y * y + r_b * tb + r_n * energy_nov + r_bias;
-      k_sig = k_sig + k_c * c;
-      r_sig = r_sig + r_c * c;
-      torch::Tensor k_t = kappa * torch::exp(0.5 * torch::tanh(k_sig));
-      torch::Tensor r_t = torch::clamp(recover * torch::exp(0.5 * torch::tanh(r_sig)), 0.0, 1.0);
-      torch::Tensor p = s * e;
-      torch::Tensor write = p * ay;
-      torch::Tensor bn = (1.0 - gate_alpha_t) * b + beta + lam_t * write;
-      torch::Tensor en = torch::clamp(e + r_t * (1.0 - e) - k_t * p, 0.0, 1.0);
-
-      torch::Tensor Ut = U.select(1, t);
-      Ut.slice(1, 0, H).copy_(y);
-      Ut.slice(1, H, 2 * H).copy_(bn);
-      novel.select(1, t).copy_(novelty);
-      pout.select(1, t).copy_(p);
-      ayout.select(1, t).copy_(ay);
-      wout.select(1, t).copy_(write);
-      eout.select(1, t).copy_(e);
-      cout.select(1, t).copy_(c);
-      b = bn;
-      e = en;
-    }
-    return {U, novel, pout, ayout, wout, eout, cout, b, e, c};
-  }
-
-  // Loop-invariant per-unit transforms (same function of the same input every
-  // step, so hoisting them leaves every value bit-identical).
-  std::vector<float> c_decay_v(H), kappa_v(H), recover_v(H);
-  for (int64_t i = 0; i < H; ++i) {
-    c_decay_v[i] = sigmoidf(lcd[i]);
-    kappa_v[i] = softplusf(logk[i]);
-    recover_v[i] = sigmoidf(logr[i]);
-  }
-  // One unit's step. Shared by the per-sequence path and the threaded
-  // single-sequence path below, so both compute identical values.
-  auto unit_step = [&](int64_t i, const float* wgx, const float* y, const float* ug,
-                       const float* ay, float* b, float* e, float* c, float* up, float* np,
-                       float* pp, float* ap, float* wp, float* eg, float* cg) {
-    float s = hardsigmoidf(wgx[i] + ug[i]);
-    float novelty = std::tanh(std::fabs(ay[i] - b[i]));
-    float c_decay = c_decay_v[i];
-    float stress = novelty * (1.0f - e[i]);
-    c[i] = c_decay * c[i] + (1.0f - c_decay) * stress;
-    float novelty_eff = novelty * (1.0f - c_suppress * c[i]);
-    float energy_nov = novelty_eff;
-    float tb = std::tanh(b[i]);
-    float k_sig = ks[i] * s + ky[i] * y[i] + kb[i] * tb + kn[i] * energy_nov + kbias[i];
-    float r_sig = rs[i] * s + ry[i] * y[i] + rb[i] * tb + rn[i] * energy_nov + rbias[i];
-    k_sig += kcp[i] * c[i]; r_sig += rcp[i] * c[i];
-    float kappa = kappa_v[i];
-    float recover = recover_v[i];
-    float k_t = kappa * std::exp(0.5f * std::tanh(k_sig));
-    float r_t = std::min(std::max(recover * std::exp(0.5f * std::tanh(r_sig)), 0.0f), 1.0f);
-    float p = s * e[i];                                 // uses OLD e
-    float write = p * ay[i];
-    float bn = (1.0f - gate_alpha) * b[i] + betap[i] + lam * (p * ay[i]);
-    float en = std::min(std::max(e[i] + r_t * (1.0f - e[i]) - k_t * p, 0.0f), 1.0f);
-    // outputs (U = cat[y, b_new]); cocktail: energy = OLD e (pre-update), saturation = c
-    up[i] = y[i]; up[H + i] = bn;
-    np[i] = novelty; pp[i] = p; ap[i] = ay[i]; wp[i] = write;
-    eg[i] = e[i]; cg[i] = c[i];
-    b[i] = bn; e[i] = en;
-  };
-
-#ifdef _OPENMP
-  if (B >= 1 && B < omp_get_max_threads() && H >= 128 && omp_get_max_threads() > 1) {
-    // Small batch (< thread count): split hidden units across all threads inside
-    // each step AND share GAT row loads across all B lanes simultaneously.
-    std::vector<float> b(B * H), e(B * H), c(B * H), ybuf(2 * B * H), ug(B * H), ay(B * H);
-    std::copy(Binit, Binit + B * H, b.begin());
-    std::copy(Einit, Einit + B * H, e.begin());
-    std::copy(Cinit, Cinit + B * H, c.begin());
-    #pragma omp parallel
-    {
-      const int64_t nth = omp_get_num_threads();
-      const int64_t tid = omp_get_thread_num();
-      const int64_t chunk = (H + nth - 1) / nth;
-      const int64_t lo = std::min<int64_t>(H, tid * chunk);
-      const int64_t hi = std::min<int64_t>(H, lo + chunk);
-      for (int64_t t = 0; t < T; ++t) {
-        float* y_step = ybuf.data() + (t & 1) * (B * H);
-        for (int64_t bi = 0; bi < B; ++bi) {
-          const float* wx = Wxp + (bi * T + t) * H;
-          float* y = y_step + bi * H;
-          float* bb = b.data() + bi * H;
-          for (int64_t i = lo; i < hi; ++i) y[i] = std::tanh(wx[i] + bb[i]);
-        }
-        #pragma omp barrier
-        for (int64_t bi = 0; bi < B; ++bi) {
-          for (int64_t i = lo; i < hi; ++i) {
-            ug[bi * H + i] = 0.0f;
-            ay[bi * H + i] = 0.0f;
-          }
-        }
-        for (int64_t j = 0; j < H; ++j) {
-          const float* row = GAT + j * 2 * H;
-          for (int64_t bi = 0; bi < B; ++bi) {
-            const float yj = y_step[bi * H + j];
-            float* ugb = ug.data() + bi * H;
-            float* ayb = ay.data() + bi * H;
-            for (int64_t i = lo; i < hi; ++i) ugb[i] += row[i] * yj;
-            for (int64_t i = lo; i < hi; ++i) ayb[i] += row[H + i] * yj;
-          }
-        }
-        for (int64_t bi = 0; bi < B; ++bi) {
-          const int64_t off = (bi * T + t) * H;
-          const float* wgx = Wgxp + off;
-          const float* y = y_step + bi * H;
-          float* up = Up + (bi * T + t) * 2 * H;
-          for (int64_t i = lo; i < hi; ++i) {
-            unit_step(i, wgx, y, ug.data() + bi * H, ay.data() + bi * H,
-                      b.data() + bi * H, e.data() + bi * H, c.data() + bi * H, up,
-                      Np + off, Pp + off, Ap + off, Wp + off, Ep + off, Cp + off);
-          }
-        }
-      }
-    }
-    std::copy(b.begin(), b.end(), Bfinal);
-    std::copy(e.begin(), e.end(), Efinal);
-    std::copy(c.begin(), c.end(), Cfinal);
-    return {U, novel, pout, ayout, wout, eout, cout, bfinal, efinal, cfinal};
-  }
-#endif
-
-  const int64_t LB = recurrent_lane_tile(B);
-  const int64_t n_blocks = (B + LB - 1) / LB;
-  #pragma omp parallel for schedule(static) if (n_blocks > 1)
-  for (int64_t blk = 0; blk < n_blocks; ++blk) {
-    const int64_t b0 = blk * LB;
-    const int64_t nb = std::min<int64_t>(LB, B - b0);
-    std::vector<float> b(nb * H), e(nb * H), c(nb * H);
-    std::copy(Binit + b0 * H, Binit + (b0 + nb) * H, b.begin());
-    std::copy(Einit + b0 * H, Einit + (b0 + nb) * H, e.begin());
-    std::copy(Cinit + b0 * H, Cinit + (b0 + nb) * H, c.begin());
-    std::vector<float> y(nb * H), ug(nb * H), ay(nb * H);
-    for (int64_t t = 0; t < T; ++t) {
-      for (int64_t k = 0; k < nb; ++k) {
-        const float* wx = Wxp + ((b0 + k) * T + t) * H;
-        float* yk = y.data() + k * H;
-        const float* bk = b.data() + k * H;
-        for (int64_t i = 0; i < H; ++i) yk[i] = std::tanh(wx[i] + bk[i]);
-      }
-      recurrent_matvec_blocked(GAT, y.data(), ug.data(), ay.data(), nb, H);
-      for (int64_t k = 0; k < nb; ++k) {
-        const int64_t bi = b0 + k;
-        const int64_t off = (bi * T + t) * H;
-        const float* wgx = Wgxp + off;
-        float* up = Up + (bi * T + t) * 2 * H;
-        for (int64_t i = 0; i < H; ++i) {
-          unit_step(i, wgx, y.data() + k * H, ug.data() + k * H, ay.data() + k * H,
-                    b.data() + k * H, e.data() + k * H, c.data() + k * H,
-                    up, Np + off, Pp + off, Ap + off, Wp + off, Ep + off, Cp + off);
-        }
-      }
-    }
-    std::copy(b.begin(), b.end(), Bfinal + b0 * H);
-    std::copy(e.begin(), e.end(), Efinal + b0 * H);
-    std::copy(c.begin(), c.end(), Cfinal + b0 * H);
-  }
-  return {U, novel, pout, ayout, wout, eout, cout, bfinal, efinal, cfinal};
+  auto out = dabsn_core_scan_fwd_train_t(
+      Wx, Wgx, GA_w.to(torch::kFloat32), beta, log_kappa, logit_recover,
+      k_s, k_y, k_b, k_n, k_bias, r_s, r_y, r_b, r_n, r_bias,
+      logit_c_decay, k_c, r_c, initial_b, initial_e, initial_c,
+      gate_alpha_d, lam_d, c_suppress_d, torch::Tensor(), false);
+  return {out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[9], out[10], out[11]};
 }
 
 // The native read also accepts an allowed-prefix length per query in place of
@@ -778,6 +1148,9 @@ torch::Tensor three_way_read_cpu_impl(
 
         const int64_t wstride = ws_tile.stride(0);
         bool blk_s = false, blk_p = false, blk_i = false;
+        scalar_t s_buf[BN];
+        const scalar_t* kbg_tile = kbg + bi * N + n0;
+        const scalar_t* adm_tile = adm + bi * N + n0;
         for (int64_t r = 0; r < bm; ++r) {
           const int64_t row = bi * T + t0 + r;
           bool allow_tile[BN], induct_tile[BN];
@@ -789,11 +1162,15 @@ torch::Tensor three_way_read_cpu_impl(
           scalar_t* wp_r = wpp + r * wstride;
           scalar_t* wi_r = wip + r * wstride;
 
+          for (int64_t c_idx = 0; c_idx < bn; ++c_idx) {
+            s_buf[c_idx] = rrow[c_idx] * scale + kbg_tile[c_idx] + adm_tile[c_idx];
+          }
+
           scalar_t ms_new = ms[r], mp_new = mp[r], mi_new = mi[r];
           for (int64_t c_idx = 0; c_idx < bn; ++c_idx) {
             const bool a = am[c_idx], in = im[c_idx];
             if (!a && !in) continue;
-            const scalar_t s_val = rrow[c_idx] * scale + kbg[bi * N + n0 + c_idx] + adm[bi * N + n0 + c_idx];
+            const scalar_t s_val = s_buf[c_idx];
             if (a) {
               if (row_use_s[r]) ms_new = std::max(ms_new, s_val);
               if (row_use_p[r]) mp_new = std::max(mp_new, s_val + crow[c_idx] * cocktail_gain);
@@ -802,7 +1179,7 @@ torch::Tensor three_way_read_cpu_impl(
           }
 
           if (row_use_s[r] && ms_new != neg_inf) {
-            const scalar_t alpha_s = (ms[r] == neg_inf) ? 0.0f : std::exp(ms[r] - ms_new);
+            const scalar_t alpha_s = (ms[r] == neg_inf) ? 0.0f : fast_exp_t<scalar_t>(ms[r] - ms_new);
             if (alpha_s != 1.0f) {
               scalar_t* as_r = asp + r * H;
               for (int64_t h = 0; h < H; ++h) as_r[h] *= alpha_s;
@@ -810,8 +1187,7 @@ torch::Tensor three_way_read_cpu_impl(
             scalar_t sum_s = 0.0f;
             for (int64_t c_idx = 0; c_idx < bn; ++c_idx) {
               if (am[c_idx]) {
-                const scalar_t s_val = rrow[c_idx] * scale + kbg[bi * N + n0 + c_idx] + adm[bi * N + n0 + c_idx];
-                const scalar_t pr = std::exp(s_val - ms_new);
+                const scalar_t pr = fast_exp_t<scalar_t>(s_buf[c_idx] - ms_new);
                 ws_r[c_idx] = pr;
                 sum_s += pr;
                 blk_s = true;
@@ -826,7 +1202,7 @@ torch::Tensor three_way_read_cpu_impl(
           }
 
           if (row_use_p[r] && mp_new != neg_inf) {
-            const scalar_t alpha_p = (mp[r] == neg_inf) ? 0.0f : std::exp(mp[r] - mp_new);
+            const scalar_t alpha_p = (mp[r] == neg_inf) ? 0.0f : fast_exp_t<scalar_t>(mp[r] - mp_new);
             if (alpha_p != 1.0f) {
               scalar_t* ap_r = app + r * H;
               for (int64_t h = 0; h < H; ++h) ap_r[h] *= alpha_p;
@@ -834,9 +1210,8 @@ torch::Tensor three_way_read_cpu_impl(
             scalar_t sum_p = 0.0f;
             for (int64_t c_idx = 0; c_idx < bn; ++c_idx) {
               if (am[c_idx]) {
-                const scalar_t s_val = rrow[c_idx] * scale + kbg[bi * N + n0 + c_idx] + adm[bi * N + n0 + c_idx];
-                const scalar_t p_val = s_val + crow[c_idx] * cocktail_gain;
-                const scalar_t pr = std::exp(p_val - mp_new);
+                const scalar_t p_val = s_buf[c_idx] + crow[c_idx] * cocktail_gain;
+                const scalar_t pr = fast_exp_t<scalar_t>(p_val - mp_new);
                 wp_r[c_idx] = pr;
                 sum_p += pr;
                 blk_p = true;
@@ -851,7 +1226,7 @@ torch::Tensor three_way_read_cpu_impl(
           }
 
           if (row_use_i[r] && mi_new != neg_inf) {
-            const scalar_t alpha_i = (mi[r] == neg_inf) ? 0.0f : std::exp(mi[r] - mi_new);
+            const scalar_t alpha_i = (mi[r] == neg_inf) ? 0.0f : fast_exp_t<scalar_t>(mi[r] - mi_new);
             if (alpha_i != 1.0f) {
               scalar_t* ai_r = aip + r * H;
               for (int64_t h = 0; h < H; ++h) ai_r[h] *= alpha_i;
@@ -859,8 +1234,7 @@ torch::Tensor three_way_read_cpu_impl(
             scalar_t sum_i = 0.0f;
             for (int64_t c_idx = 0; c_idx < bn; ++c_idx) {
               if (im[c_idx]) {
-                const scalar_t s_val = rrow[c_idx] * scale + kbg[bi * N + n0 + c_idx] + adm[bi * N + n0 + c_idx];
-                const scalar_t pr = std::exp(s_val - mi_new);
+                const scalar_t pr = fast_exp_t<scalar_t>(s_buf[c_idx] - mi_new);
                 wi_r[c_idx] = pr;
                 sum_i += pr;
                 blk_i = true;
@@ -1512,6 +1886,193 @@ std::vector<torch::Tensor> three_way_read_bwd(
 //                     bpre, cpre}.
 // ``GA_t``: the caller's (H, 2H) transpose of ``GA_w`` (reused across calls
 // by inference), or an empty tensor to transpose here.
+namespace {
+
+inline void core_pre_step_lane(
+    const float* __restrict__ wx, const float* __restrict__ bk,
+    float* __restrict__ yk, float* __restrict__ yop_f32, double* __restrict__ yop_f64,
+    int64_t H, bool round_operand, bool double_operand, at::ScalarType operand_dtype) {
+  constexpr int64_t W = SimdF32::kWidth;
+  int64_t i = 0;
+  if (!double_operand) {
+    for (; i + W <= H; i += W) {
+      const SimdF32 yv = SimdF32::fast_tanh(SimdF32::add(SimdF32::load(wx + i), SimdF32::load(bk + i)));
+      SimdF32::store(yk + i, yv);
+      if (round_operand) {
+        SimdF32::store(yop_f32 + i, SimdF32::round_operand(yv, operand_dtype));
+      }
+    }
+  }
+  if (double_operand) {
+    for (; i < H; ++i) {
+      const float yv = std::tanh(wx[i] + bk[i]);
+      yk[i] = yv;
+      yop_f64[i] = static_cast<double>(yv);
+    }
+  } else {
+    for (; i < H; ++i) {
+      const float yv = fast_tanhf(wx[i] + bk[i]);
+      yk[i] = yv;
+      if (round_operand) yop_f32[i] = round_core_operand(yv, operand_dtype);
+    }
+  }
+}
+
+inline void core_post_step_lane(
+    int64_t off, int64_t H,
+    const float* __restrict__ wgx, const float* __restrict__ yk,
+    const float* __restrict__ ug_f32, const float* __restrict__ ay_f32,
+    const double* __restrict__ ug_f64, const double* __restrict__ ay_f64,
+    const float* __restrict__ c_decay_v, const float* __restrict__ kappa_v,
+    const float* __restrict__ recover_v, const float* __restrict__ betap,
+    const float* __restrict__ ks, const float* __restrict__ ky,
+    const float* __restrict__ kb, const float* __restrict__ kn,
+    const float* __restrict__ kbias, const float* __restrict__ kcp,
+    const float* __restrict__ rs, const float* __restrict__ ry,
+    const float* __restrict__ rb, const float* __restrict__ rn,
+    const float* __restrict__ rbias, const float* __restrict__ rcp,
+    float gate_alpha, float lam, float c_suppress,
+    bool round_operand, bool double_operand, at::ScalarType operand_dtype,
+    bool save_training_tape,
+    float* __restrict__ bk, float* __restrict__ ek_s, float* __restrict__ ck,
+    float* __restrict__ up, float* __restrict__ Np, float* __restrict__ Pp,
+    float* __restrict__ Ap, float* __restrict__ Wp, float* __restrict__ Ep,
+    float* __restrict__ Cp, float* __restrict__ Bpre, float* __restrict__ Cpre,
+    float* __restrict__ Gatepre, float* __restrict__ TBp, float* __restrict__ TKp,
+    float* __restrict__ EKp, float* __restrict__ TRp, float* __restrict__ ERp) {
+  constexpr int64_t W = SimdF32::kWidth;
+  const float one_minus_alpha = 1.0f - gate_alpha;
+  int64_t i = 0;
+  if (!double_operand) {
+    const SimdF32 v_zero = SimdF32::splat(0.0f);
+    const SimdF32 v_half = SimdF32::splat(0.5f);
+    const SimdF32 v_one = SimdF32::splat(1.0f);
+    const SimdF32 v_three = SimdF32::splat(3.0f);
+    const SimdF32 v_six = SimdF32::splat(6.0f);
+    const SimdF32 v_inv_six = SimdF32::splat(1.0f / 6.0f);
+    const SimdF32 v_one_m_alpha = SimdF32::splat(one_minus_alpha);
+    const SimdF32 v_lam = SimdF32::splat(lam);
+    const SimdF32 v_csup = SimdF32::splat(c_suppress);
+    for (; i + W <= H; i += W) {
+      const SimdF32 b0 = SimdF32::load(bk + i);
+      const SimdF32 e0 = SimdF32::load(ek_s + i);
+      const SimdF32 c0 = SimdF32::load(ck + i);
+      SimdF32::store(Ep + off + i, e0);
+      SimdF32 ugv = SimdF32::load(ug_f32 + i);
+      SimdF32 ayv = SimdF32::load(ay_f32 + i);
+      if (round_operand) {
+        ugv = SimdF32::round_operand(ugv, operand_dtype);
+        ayv = SimdF32::round_operand(ayv, operand_dtype);
+      }
+      const SimdF32 gate_pre = SimdF32::add(SimdF32::load(wgx + i), ugv);
+      const SimdF32 s = SimdF32::mul(
+          SimdF32::min(SimdF32::max(SimdF32::add(gate_pre, v_three), v_zero), v_six), v_inv_six);
+      const SimdF32 novelty = SimdF32::fast_tanh(SimdF32::abs(SimdF32::sub(ayv, b0)));
+      const SimdF32 c_dec = SimdF32::load(c_decay_v + i);
+      const SimdF32 one_m_e0 = SimdF32::sub(v_one, e0);
+      const SimdF32 stress = SimdF32::mul(novelty, one_m_e0);
+      const SimdF32 cpost = SimdF32::add(SimdF32::mul(c_dec, c0),
+                                         SimdF32::mul(SimdF32::sub(v_one, c_dec), stress));
+      const SimdF32 nov_eff = SimdF32::mul(novelty, SimdF32::sub(v_one, SimdF32::mul(v_csup, cpost)));
+      const SimdF32 tb = SimdF32::fast_tanh(b0);
+      const SimdF32 yv = SimdF32::load(yk + i);
+
+      SimdF32 k_sig = SimdF32::add(SimdF32::mul(SimdF32::load(ks + i), s),
+                                   SimdF32::mul(SimdF32::load(ky + i), yv));
+      k_sig = SimdF32::add(k_sig, SimdF32::mul(SimdF32::load(kb + i), tb));
+      k_sig = SimdF32::add(k_sig, SimdF32::mul(SimdF32::load(kn + i), nov_eff));
+      k_sig = SimdF32::add(k_sig, SimdF32::load(kbias + i));
+      k_sig = SimdF32::add(k_sig, SimdF32::mul(SimdF32::load(kcp + i), cpost));
+
+      SimdF32 r_sig = SimdF32::add(SimdF32::mul(SimdF32::load(rs + i), s),
+                                   SimdF32::mul(SimdF32::load(ry + i), yv));
+      r_sig = SimdF32::add(r_sig, SimdF32::mul(SimdF32::load(rb + i), tb));
+      r_sig = SimdF32::add(r_sig, SimdF32::mul(SimdF32::load(rn + i), nov_eff));
+      r_sig = SimdF32::add(r_sig, SimdF32::load(rbias + i));
+      r_sig = SimdF32::add(r_sig, SimdF32::mul(SimdF32::load(rcp + i), cpost));
+
+      const SimdF32 tk = SimdF32::fast_tanh(k_sig);
+      const SimdF32 ek = SimdF32::fast_exp(SimdF32::mul(v_half, tk));
+      const SimdF32 tr = SimdF32::fast_tanh(r_sig);
+      const SimdF32 er = SimdF32::fast_exp(SimdF32::mul(v_half, tr));
+      const SimdF32 k_t = SimdF32::mul(SimdF32::load(kappa_v + i), ek);
+      const SimdF32 r_t = SimdF32::min(SimdF32::max(SimdF32::mul(SimdF32::load(recover_v + i), er), v_zero), v_one);
+
+      if (save_training_tape) {
+        SimdF32::store(Bpre + off + i, b0);
+        SimdF32::store(Cpre + off + i, c0);
+        SimdF32::store(Gatepre + off + i, gate_pre);
+        SimdF32::store(TBp + off + i, tb);
+        SimdF32::store(TKp + off + i, tk);
+        SimdF32::store(EKp + off + i, ek);
+        SimdF32::store(TRp + off + i, tr);
+        SimdF32::store(ERp + off + i, er);
+      }
+
+      const SimdF32 p = SimdF32::mul(s, e0);
+      const SimdF32 write = SimdF32::mul(p, ayv);
+      const SimdF32 bn = SimdF32::add(
+          SimdF32::add(SimdF32::mul(v_one_m_alpha, b0), SimdF32::load(betap + i)),
+          SimdF32::mul(v_lam, write));
+      const SimdF32 en = SimdF32::min(
+          SimdF32::max(SimdF32::sub(SimdF32::add(e0, SimdF32::mul(r_t, one_m_e0)), SimdF32::mul(k_t, p)), v_zero),
+          v_one);
+
+      SimdF32::store(up + i, yv);
+      SimdF32::store(up + H + i, bn);
+      SimdF32::store(Np + off + i, novelty);
+      SimdF32::store(Pp + off + i, p);
+      SimdF32::store(Ap + off + i, ayv);
+      SimdF32::store(Wp + off + i, write);
+      SimdF32::store(Cp + off + i, cpost);
+      SimdF32::store(bk + i, bn);
+      SimdF32::store(ek_s + i, en);
+      SimdF32::store(ck + i, cpost);
+    }
+  }
+  for (; i < H; ++i) {
+    const float b0 = bk[i], e0 = ek_s[i], c0 = ck[i];
+    Ep[off + i] = e0;
+    float ugv = double_operand ? static_cast<float>(ug_f64[i]) : ug_f32[i];
+    float ayv = double_operand ? static_cast<float>(ay_f64[i]) : ay_f32[i];
+    if (round_operand) {
+      ugv = round_core_operand(ugv, operand_dtype);
+      ayv = round_core_operand(ayv, operand_dtype);
+    }
+    const float gate_pre = wgx[i] + ugv;
+    const float s = hardsigmoidf(gate_pre);
+    const float novelty = double_operand ? std::tanh(std::fabs(ayv - b0))
+                                         : fast_tanhf(std::fabs(ayv - b0));
+    const float c_decay = c_decay_v[i];
+    const float stress = novelty * (1.0f - e0);
+    const float cpost = c_decay * c0 + (1.0f - c_decay) * stress;
+    const float novelty_eff = novelty * (1.0f - c_suppress * cpost);
+    const float tb = double_operand ? std::tanh(b0) : fast_tanhf(b0);
+    const float k_sig = ks[i] * s + ky[i] * yk[i] + kb[i] * tb + kn[i] * novelty_eff + kbias[i] + kcp[i] * cpost;
+    const float r_sig = rs[i] * s + ry[i] * yk[i] + rb[i] * tb + rn[i] * novelty_eff + rbias[i] + rcp[i] * cpost;
+    const float tk = double_operand ? std::tanh(k_sig) : fast_tanhf(k_sig);
+    const float ek = double_operand ? std::exp(0.5f * tk) : fast_expf(0.5f * tk);
+    const float tr = double_operand ? std::tanh(r_sig) : fast_tanhf(r_sig);
+    const float er = double_operand ? std::exp(0.5f * tr) : fast_expf(0.5f * tr);
+    const float k_t = kappa_v[i] * ek;
+    const float r_t = std::min(std::max(recover_v[i] * er, 0.0f), 1.0f);
+    if (save_training_tape) {
+      Bpre[off + i] = b0; Cpre[off + i] = c0; Gatepre[off + i] = gate_pre;
+      TBp[off + i] = tb; TKp[off + i] = tk; EKp[off + i] = ek; TRp[off + i] = tr; ERp[off + i] = er;
+    }
+    const float p = s * e0;
+    const float write = p * ayv;
+    const float bn = (one_minus_alpha * b0 + betap[i]) + lam * write;
+    const float en = std::min(std::max((e0 + r_t * (1.0f - e0)) - k_t * p, 0.0f), 1.0f);
+    up[i] = yk[i]; up[H + i] = bn;
+    Np[off + i] = novelty; Pp[off + i] = p; Ap[off + i] = ayv; Wp[off + i] = write;
+    Cp[off + i] = cpost;
+    bk[i] = bn; ek_s[i] = en; ck[i] = cpost;
+  }
+}
+
+}  // namespace
+
 std::vector<torch::Tensor> dabsn_core_scan_fwd_train_t(
     torch::Tensor Wx, torch::Tensor Wgx, torch::Tensor GA_w,
     torch::Tensor beta, torch::Tensor log_kappa, torch::Tensor logit_recover,
@@ -1522,11 +2083,11 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train_t(
     double gate_alpha_d, double lam_d, double c_suppress_d, torch::Tensor GA_t,
     bool save_training_tape) {
 
+  torch::NoGradGuard no_grad;
   const auto operand_dtype = GA_w.scalar_type();
   const bool round_operand = operand_dtype == at::kBFloat16 || operand_dtype == at::kHalf;
   const bool double_operand = operand_dtype == at::kDouble;
   Wx = Wx.contiguous(); Wgx = Wgx.contiguous();
-  GA_w = GA_w.to(double_operand ? at::kDouble : at::kFloat).contiguous();
   initial_b = initial_b.contiguous(); initial_e = initial_e.contiguous(); initial_c = initial_c.contiguous();
   const int64_t B = Wx.size(0), T = Wx.size(1), H = Wx.size(2);
   auto opts = Wx.options().dtype(torch::kFloat32);
@@ -1543,8 +2104,6 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train_t(
   torch::Tensor bpre = training_buffer();     // b entering step t
   torch::Tensor cpre = training_buffer();     // c entering step t
   torch::Tensor gatepre = training_buffer();  // gate preactivation
-  // Transcendental values the reverse scan needs, saved instead of recomputed
-  // (the same values; the backward then evaluates no tanh/exp).
   torch::Tensor tbt = training_buffer();   // tanh(b)
   torch::Tensor tkt = training_buffer();   // tanh(k_sig)
   torch::Tensor ekt = training_buffer();   // exp(tanh(k_sig)/2)
@@ -1558,7 +2117,13 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train_t(
   const float* Wgxp = Wgx.data_ptr<float>();
   torch::Tensor GAT_tensor = (GA_t.defined() && GA_t.dim() == 2 && GA_t.size(0) == GA_w.size(1)
                               && GA_t.size(1) == GA_w.size(0))
-      ? GA_t.contiguous() : GA_w.transpose(0, 1).contiguous();
+      ? GA_t.contiguous()
+      : GA_w.to(double_operand ? at::kDouble : at::kFloat).transpose(0, 1).contiguous();
+  if (double_operand && GAT_tensor.scalar_type() != at::kDouble) {
+    GAT_tensor = GAT_tensor.to(at::kDouble).contiguous();
+  } else if (!double_operand && GAT_tensor.scalar_type() != at::kFloat) {
+    GAT_tensor = GAT_tensor.to(at::kFloat).contiguous();
+  }
   const float* GAT = double_operand ? nullptr : GAT_tensor.data_ptr<float>();
   const double* double_weights = double_operand ? GAT_tensor.data_ptr<double>() : nullptr;
   const float* betap = beta.data_ptr<float>();
@@ -1594,76 +2159,14 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train_t(
 
   const float gate_alpha = (float)gate_alpha_d, lam = (float)lam_d, c_suppress = (float)c_suppress_d;
 
-  if (operand_dtype == at::kFloat && use_local_field_blas_shape(B, T)) {
-    torch::Tensor b = initial_b.clone();
-    torch::Tensor e = initial_e.clone();
-    torch::Tensor c = initial_c.clone();
-    torch::Tensor gate_alpha_t = torch::tensor(gate_alpha, opts);
-    torch::Tensor lam_t = torch::tensor(lam, opts);
-    torch::Tensor c_suppress_t = torch::tensor(c_suppress, opts);
-    torch::Tensor kappa = torch::nn::functional::softplus(log_kappa);
-    torch::Tensor recover = torch::sigmoid(logit_recover);
-    torch::Tensor c_decay = torch::sigmoid(logit_c_decay);
-
-    for (int64_t t = 0; t < T; ++t) {
-      torch::Tensor wx = Wx.select(1, t);
-      torch::Tensor wgx = Wgx.select(1, t);
-      if (save_training_tape) {
-        bpre.select(1, t).copy_(b);
-        cpre.select(1, t).copy_(c);
-      }
-      eout.select(1, t).copy_(e);
-      torch::Tensor y = torch::tanh(wx + b);
-      torch::Tensor ugay = torch::matmul(y, GAT_tensor);
-      torch::Tensor ug = ugay.slice(1, 0, H);
-      torch::Tensor ay = ugay.slice(1, H, 2 * H);
-      torch::Tensor gate_pre = wgx + ug;
-      if (save_training_tape) gatepre.select(1, t).copy_(gate_pre);
-      torch::Tensor s = torch::clamp(gate_pre + 3.0, 0.0, 6.0) * (1.0 / 6.0);
-      torch::Tensor novelty = torch::tanh(torch::abs(ay - b));
-      torch::Tensor stress = novelty * (1.0 - e);
-      c = c_decay * c + (1.0 - c_decay) * stress;
-      torch::Tensor novelty_eff = novelty * (1.0 - c_suppress_t * c);
-      torch::Tensor energy_nov = novelty_eff;
-      torch::Tensor tb = torch::tanh(b);
-      torch::Tensor k_sig = k_s * s + k_y * y + k_b * tb + k_n * energy_nov + k_bias;
-      torch::Tensor r_sig = r_s * s + r_y * y + r_b * tb + r_n * energy_nov + r_bias;
-      k_sig = k_sig + k_c * c;
-      r_sig = r_sig + r_c * c;
-      torch::Tensor tk = torch::tanh(k_sig);
-      torch::Tensor ek = torch::exp(0.5 * tk);
-      torch::Tensor tr = torch::tanh(r_sig);
-      torch::Tensor er = torch::exp(0.5 * tr);
-      torch::Tensor k_t = kappa * ek;
-      torch::Tensor r_t = torch::clamp(recover * er, 0.0, 1.0);
-      if (save_training_tape) {
-        tbt.select(1, t).copy_(tb);
-        tkt.select(1, t).copy_(tk);
-        ekt.select(1, t).copy_(ek);
-        trt.select(1, t).copy_(tr);
-        ert.select(1, t).copy_(er);
-      }
-      torch::Tensor p = s * e;
-      torch::Tensor write = p * ay;
-      torch::Tensor bn = (1.0 - gate_alpha_t) * b + beta + lam_t * write;
-      torch::Tensor en = torch::clamp(e + r_t * (1.0 - e) - k_t * p, 0.0, 1.0);
-
-      torch::Tensor Ut = U.select(1, t);
-      Ut.slice(1, 0, H).copy_(y);
-      Ut.slice(1, H, 2 * H).copy_(bn);
-      novel.select(1, t).copy_(novelty);
-      pout.select(1, t).copy_(p);
-      ayout.select(1, t).copy_(ay);
-      wout.select(1, t).copy_(write);
-      cout.select(1, t).copy_(c);
-      b = bn;
-      e = en;
-    }
-    return {U, novel, pout, ayout, wout, eout, cout, bpre, cpre, b, e, c, gatepre,
+  std::copy(Binit, Binit + B * H, Bfinal);
+  std::copy(Einit, Einit + B * H, Efinal);
+  std::copy(Cinit, Cinit + B * H, Cfinal);
+  if (B == 0 || T == 0 || H == 0) {
+    return {U, novel, pout, ayout, wout, eout, cout, bpre, cpre, bfinal, efinal, cfinal, gatepre,
             tbt, tkt, ekt, trt, ert};
   }
 
-  // Time-invariant per-unit parameter transforms, once (bitwise the same).
   std::vector<float> c_decay_v(H), kappa_v(H), recover_v(H);
   for (int64_t i = 0; i < H; ++i) {
     c_decay_v[i] = sigmoidf(lcd[i]);
@@ -1671,182 +2174,107 @@ std::vector<torch::Tensor> dabsn_core_scan_fwd_train_t(
     recover_v[i] = sigmoidf(logr[i]);
   }
 
-#ifdef _OPENMP
-  if (operand_dtype == at::kFloat && B >= 1 && B < omp_get_max_threads() && H >= 128 && omp_get_max_threads() > 1) {
-    std::vector<float> b(B * H), e(B * H), c(B * H), ybuf(2 * B * H), ug(B * H), ay(B * H);
-    std::copy(Binit, Binit + B * H, b.begin());
-    std::copy(Einit, Einit + B * H, e.begin());
-    std::copy(Cinit, Cinit + B * H, c.begin());
-    #pragma omp parallel
-    {
-      const int64_t nth = omp_get_num_threads();
-      const int64_t tid = omp_get_thread_num();
-      const int64_t chunk = (H + nth - 1) / nth;
-      const int64_t lo = std::min<int64_t>(H, tid * chunk);
-      const int64_t hi = std::min<int64_t>(H, lo + chunk);
-      for (int64_t t = 0; t < T; ++t) {
-        float* y_step = ybuf.data() + (t & 1) * (B * H);
-        for (int64_t bi = 0; bi < B; ++bi) {
-          const float* wx = Wxp + (bi * T + t) * H;
-          float* y = y_step + bi * H;
-          const float* bb = b.data() + bi * H;
-          for (int64_t i = lo; i < hi; ++i) y[i] = std::tanh(wx[i] + bb[i]);
-        }
-        #pragma omp barrier
-        for (int64_t bi = 0; bi < B; ++bi) {
-          for (int64_t i = lo; i < hi; ++i) {
-            ug[bi * H + i] = 0.0f;
-            ay[bi * H + i] = 0.0f;
-          }
-        }
-        for (int64_t j = 0; j < H; ++j) {
-          const float* row = GAT + j * 2 * H;
-          for (int64_t bi = 0; bi < B; ++bi) {
-            const float yj = y_step[bi * H + j];
-            float* ugb = ug.data() + bi * H;
-            float* ayb = ay.data() + bi * H;
-            for (int64_t i = lo; i < hi; ++i) ugb[i] += row[i] * yj;
-            for (int64_t i = lo; i < hi; ++i) ayb[i] += row[H + i] * yj;
-          }
-        }
-        for (int64_t bi = 0; bi < B; ++bi) {
+  // Zero-allocation BLAS + SIMD scan for model widths (H >= 128) across FP32,
+  // BF16, FP16, and FP64: dispatches [B, H] @ [H, 2H] to Accelerate AMX / BLAS
+  // and runs the fused recurrent unit dynamics in SIMD registers.
+  if (H >= 128) {
+    auto mm_dtype = double_operand ? torch::kDouble : torch::kFloat;
+    torch::Tensor y_raw_t = torch::empty({B, H}, opts);
+    torch::Tensor mm_in = (double_operand || round_operand)
+        ? torch::empty({B, H}, Wx.options().dtype(mm_dtype))
+        : y_raw_t;
+    torch::Tensor ugay_t = torch::empty({B, 2 * H}, Wx.options().dtype(mm_dtype));
+    float* Yraw = y_raw_t.data_ptr<float>();
+    float* Yop_f32 = (!double_operand && round_operand) ? mm_in.data_ptr<float>() : Yraw;
+    double* Yop_f64 = double_operand ? mm_in.data_ptr<double>() : nullptr;
+    const float* UGAY_f32 = double_operand ? nullptr : ugay_t.data_ptr<float>();
+    const double* UGAY_f64 = double_operand ? ugay_t.data_ptr<double>() : nullptr;
+    const bool parallel_lanes = (B >= 4 && B * H >= 4096);
+
+    for (int64_t t = 0; t < T; ++t) {
+      for (int64_t bi = 0; bi < B; ++bi) {
+        core_pre_step_lane(
+            Wxp + (bi * T + t) * H, Bfinal + bi * H,
+            Yraw + bi * H, Yop_f32 + bi * H, double_operand ? (Yop_f64 + bi * H) : nullptr,
+            H, round_operand, double_operand, operand_dtype);
+      }
+
+      at::mm_out(ugay_t, mm_in, GAT_tensor);
+
+      auto post_fn = [&](int64_t b0_i, int64_t b1_i) {
+        for (int64_t bi = b0_i; bi < b1_i; ++bi) {
           const int64_t off = (bi * T + t) * H;
-          const float* wgx = Wgxp + off;
-          const float* y = y_step + bi * H;
-          const float* ugb = ug.data() + bi * H;
-          const float* ayb = ay.data() + bi * H;
-          float* bb = b.data() + bi * H;
-          float* eb = e.data() + bi * H;
-          float* cb = c.data() + bi * H;
-          float* up = Up + (bi * T + t) * 2 * H;
-          for (int64_t i = lo; i < hi; ++i) {
-            float b0 = bb[i], e0 = eb[i], c0 = cb[i];
-            Ep[off + i] = e0;
-            float gate_pre = wgx[i] + ugb[i];
-            float s = hardsigmoidf(gate_pre);
-            float novelty = std::tanh(std::fabs(ayb[i] - b0));
-            float c_decay = c_decay_v[i];
-            float stress = novelty * (1.0f - e0);
-            float cpost = c_decay * c0 + (1.0f - c_decay) * stress;
-            float novelty_eff = novelty * (1.0f - c_suppress * cpost);
-            float tb = std::tanh(b0);
-            float k_sig = ks[i] * s + ky[i] * y[i] + kb[i] * tb + kn[i] * novelty_eff + kbias[i] + kcp[i] * cpost;
-            float r_sig = rs[i] * s + ry[i] * y[i] + rb[i] * tb + rn[i] * novelty_eff + rbias[i] + rcp[i] * cpost;
-            const float tk = std::tanh(k_sig);
-            const float ek = std::exp(0.5f * tk);
-            const float tr = std::tanh(r_sig);
-            const float er = std::exp(0.5f * tr);
-            float k_t = kappa_v[i] * ek;
-            float r_t = std::min(std::max(recover_v[i] * er, 0.0f), 1.0f);
-            if (save_training_tape) {
-              Bpre[off + i] = b0; Cpre[off + i] = c0; Gatepre[off + i] = gate_pre;
-              TBp[off + i] = tb; TKp[off + i] = tk; EKp[off + i] = ek; TRp[off + i] = tr; ERp[off + i] = er;
-            }
-            float p = s * e0;
-            float write = p * ayb[i];
-            float bn = (1.0f - gate_alpha) * b0 + betap[i] + lam * (p * ayb[i]);
-            float en = std::min(std::max(e0 + r_t * (1.0f - e0) - k_t * p, 0.0f), 1.0f);
-            up[i] = y[i]; up[H + i] = bn;
-            Np[off + i] = novelty; Pp[off + i] = p; Ap[off + i] = ayb[i]; Wp[off + i] = write;
-            Cp[off + i] = cpost;
-            bb[i] = bn; eb[i] = en; cb[i] = cpost;
-          }
+          core_post_step_lane(
+              off, H, Wgxp + off, Yraw + bi * H,
+              double_operand ? nullptr : (UGAY_f32 + bi * 2 * H),
+              double_operand ? nullptr : (UGAY_f32 + bi * 2 * H + H),
+              double_operand ? (UGAY_f64 + bi * 2 * H) : nullptr,
+              double_operand ? (UGAY_f64 + bi * 2 * H + H) : nullptr,
+              c_decay_v.data(), kappa_v.data(), recover_v.data(), betap,
+              ks, ky, kb, kn, kbias, kcp, rs, ry, rb, rn, rbias, rcp,
+              gate_alpha, lam, c_suppress, round_operand, double_operand, operand_dtype,
+              save_training_tape,
+              Bfinal + bi * H, Efinal + bi * H, Cfinal + bi * H,
+              Up + (bi * T + t) * 2 * H, Np, Pp, Ap, Wp, Ep, Cp,
+              Bpre, Cpre, Gatepre, TBp, TKp, EKp, TRp, ERp);
         }
+      };
+      if (parallel_lanes) {
+        at::parallel_for(0, B, 1, post_fn);
+      } else {
+        post_fn(0, B);
       }
     }
-    std::copy(b.begin(), b.end(), Bfinal);
-    std::copy(e.begin(), e.end(), Efinal);
-    std::copy(c.begin(), c.end(), Cfinal);
     return {U, novel, pout, ayout, wout, eout, cout, bpre, cpre, bfinal, efinal, cfinal, gatepre,
             tbt, tkt, ekt, trt, ert};
   }
-#endif
 
+  // Small-width path (H < 128): stays in L1 registers without ATen dispatch overhead.
   const int64_t LB = recurrent_lane_tile(B);
   const int64_t n_blocks = (B + LB - 1) / LB;
   #pragma omp parallel for schedule(static) if (n_blocks > 1)
   for (int64_t blk = 0; blk < n_blocks; ++blk) {
     const int64_t b0_lane = blk * LB;
     const int64_t nb = std::min<int64_t>(LB, B - b0_lane);
-    std::vector<float> b(nb * H), e(nb * H), c(nb * H);
-    std::copy(Binit + b0_lane * H, Binit + (b0_lane + nb) * H, b.begin());
-    std::copy(Einit + b0_lane * H, Einit + (b0_lane + nb) * H, e.begin());
-    std::copy(Cinit + b0_lane * H, Cinit + (b0_lane + nb) * H, c.begin());
     std::vector<float> y(nb * H), ug(nb * H), ay(nb * H);
     std::vector<float> y_operand(round_operand ? nb * H : 0);
+    std::vector<double> y_double(double_operand ? nb * H : 0);
     std::vector<double> wide_gate(double_operand ? nb * H : 0), wide_expression(wide_gate.size());
     for (int64_t t = 0; t < T; ++t) {
       for (int64_t k = 0; k < nb; ++k) {
-        const float* wx = Wxp + ((b0_lane + k) * T + t) * H;
-        float* yk = y.data() + k * H;
-        const float* bk = b.data() + k * H;
-        for (int64_t i = 0; i < H; ++i) yk[i] = std::tanh(wx[i] + bk[i]);
+        const int64_t bi = b0_lane + k;
+        core_pre_step_lane(
+            Wxp + (bi * T + t) * H, Bfinal + bi * H,
+            y.data() + k * H,
+            round_operand ? (y_operand.data() + k * H) : (y.data() + k * H),
+            double_operand ? (y_double.data() + k * H) : nullptr,
+            H, round_operand, double_operand, operand_dtype);
       }
       if (round_operand) {
-        for (int64_t i = 0; i < nb * H; ++i) y_operand[i] = round_core_operand(y[i], operand_dtype);
         recurrent_matvec_blocked(GAT, y_operand.data(), ug.data(), ay.data(), nb, H);
-        for (int64_t i = 0; i < nb * H; ++i) {
-          ug[i] = round_core_operand(ug[i], operand_dtype);
-          ay[i] = round_core_operand(ay[i], operand_dtype);
-        }
       } else if (double_operand) {
         recurrent_matvec_blocked(double_weights, y.data(), wide_gate.data(), wide_expression.data(), nb, H);
-        std::copy(wide_gate.begin(), wide_gate.end(), ug.begin());
-        std::copy(wide_expression.begin(), wide_expression.end(), ay.begin());
       } else {
         recurrent_matvec_blocked(GAT, y.data(), ug.data(), ay.data(), nb, H);
       }
       for (int64_t k = 0; k < nb; ++k) {
         const int64_t bi = b0_lane + k;
         const int64_t off = (bi * T + t) * H;
-        const float* wgx = Wgxp + off;
-        const float* yk = y.data() + k * H;
-        const float* ugk = ug.data() + k * H;
-        const float* ayk = ay.data() + k * H;
-        float* bk = b.data() + k * H;
-        float* ek_s = e.data() + k * H;
-        float* ck = c.data() + k * H;
-        float* up = Up + (bi * T + t) * 2 * H;
-        for (int64_t i = 0; i < H; ++i) {
-          float b0 = bk[i], e0 = ek_s[i], c0 = ck[i];
-          Ep[off + i] = e0;
-          float gate_pre = wgx[i] + ugk[i];
-          float s = hardsigmoidf(gate_pre);
-          float novelty = std::tanh(std::fabs(ayk[i] - b0));
-          float c_decay = c_decay_v[i];
-          float stress = novelty * (1.0f - e0);
-          float cpost = c_decay * c0 + (1.0f - c_decay) * stress;
-          float novelty_eff = novelty * (1.0f - c_suppress * cpost);
-          float energy_nov = novelty_eff;
-          float tb = std::tanh(b0);
-          float k_sig = ks[i] * s + ky[i] * yk[i] + kb[i] * tb + kn[i] * energy_nov + kbias[i];
-          float r_sig = rs[i] * s + ry[i] * yk[i] + rb[i] * tb + rn[i] * energy_nov + rbias[i];
-          k_sig += kcp[i] * cpost; r_sig += rcp[i] * cpost;
-          float kappa = kappa_v[i], recover = recover_v[i];
-          const float tk = std::tanh(k_sig);
-          const float ek = std::exp(0.5f * tk);
-          const float tr = std::tanh(r_sig);
-          const float er = std::exp(0.5f * tr);
-          float k_t = kappa * ek;
-          float r_t = std::min(std::max(recover * er, 0.0f), 1.0f);
-          if (save_training_tape) {
-            Bpre[off + i] = b0; Cpre[off + i] = c0; Gatepre[off + i] = gate_pre;
-            TBp[off + i] = tb; TKp[off + i] = tk; EKp[off + i] = ek; TRp[off + i] = tr; ERp[off + i] = er;
-          }
-          float p = s * e0;
-          float write = p * ayk[i];
-          float bn = (1.0f - gate_alpha) * b0 + betap[i] + lam * (p * ayk[i]);
-          float en = std::min(std::max(e0 + r_t * (1.0f - e0) - k_t * p, 0.0f), 1.0f);
-          up[i] = yk[i]; up[H + i] = bn;
-          Np[off + i] = novelty; Pp[off + i] = p; Ap[off + i] = ayk[i]; Wp[off + i] = write;
-          Cp[off + i] = cpost;
-          bk[i] = bn; ek_s[i] = en; ck[i] = cpost;
-        }
+        core_post_step_lane(
+            off, H, Wgxp + off, y.data() + k * H,
+            double_operand ? nullptr : (ug.data() + k * H),
+            double_operand ? nullptr : (ay.data() + k * H),
+            double_operand ? (wide_gate.data() + k * H) : nullptr,
+            double_operand ? (wide_expression.data() + k * H) : nullptr,
+            c_decay_v.data(), kappa_v.data(), recover_v.data(), betap,
+            ks, ky, kb, kn, kbias, kcp, rs, ry, rb, rn, rbias, rcp,
+            gate_alpha, lam, c_suppress, round_operand, double_operand, operand_dtype,
+            save_training_tape,
+            Bfinal + bi * H, Efinal + bi * H, Cfinal + bi * H,
+            Up + (bi * T + t) * 2 * H, Np, Pp, Ap, Wp, Ep, Cp,
+            Bpre, Cpre, Gatepre, TBp, TKp, EKp, TRp, ERp);
       }
     }
-    std::copy(b.begin(), b.end(), Bfinal + b0_lane * H);
-    std::copy(e.begin(), e.end(), Efinal + b0_lane * H);
-    std::copy(c.begin(), c.end(), Cfinal + b0_lane * H);
   }
   return {U, novel, pout, ayout, wout, eout, cout, bpre, cpre, bfinal, efinal, cfinal, gatepre,
           tbt, tkt, ekt, trt, ert};
@@ -1967,6 +2395,10 @@ std::vector<torch::Tensor> dabsn_core_scan_bwd(
     std::vector<float> y(nb * H), ay(nb * H), gugv(nb * H), gayv(nb * H), gyv(nb * H);
     std::vector<float> recurrent_grad(round_operand ? nb * H : 0);
     std::vector<double> wide_grad(double_operand ? nb * H : 0);
+    torch::NoGradGuard bwd_no_grad;
+    auto bwd_mm_dtype = double_operand ? torch::kDouble : torch::kFloat;
+    torch::Tensor gua_buf = (H >= 128) ? torch::empty({nb, 2 * H}, Wx.options().dtype(bwd_mm_dtype)) : torch::Tensor();
+    torch::Tensor rg_buf = (H >= 128) ? torch::empty({nb, H}, Wx.options().dtype(bwd_mm_dtype)) : torch::Tensor();
     for (int64_t t = T - 1; t >= 0; --t) {
       for (int64_t k = 0; k < nb; ++k) {
         const int64_t bi = b0_lane + k;
@@ -2020,15 +2452,15 @@ std::vector<torch::Tensor> dabsn_core_scan_bwd(
             hsp = (s > 0.0f && s < 1.0f) ? (1.0f / 6.0f) : 0.0f;
             dnv = ayk[i] - b0;
             sgn = (dnv > 0.0f) - (dnv < 0.0f);
-            novelty = std::tanh(std::fabs(dnv));
+            novelty = fast_tanhf(std::fabs(dnv));
             stress = novelty * (1.0f - e0);
             c_for_novelty = c_decay * c0 + (1.0f - c_decay) * stress;
             energy_nov = novelty * (1.0f - c_suppress * cpost);
-            tb = std::tanh(b0);
-            tk = std::tanh(ks[i] * s + ky[i] * yk[i] + kb[i] * tb + kn[i] * energy_nov + kbias[i] + kcp[i] * cpost);
-            tr = std::tanh(rs[i] * s + ry[i] * yk[i] + rb[i] * tb + rn[i] * energy_nov + rbias[i] + rcp[i] * cpost);
-            ek = std::exp(0.5f * tk);
-            er = std::exp(0.5f * tr);
+            tb = fast_tanhf(b0);
+            tk = fast_tanhf(ks[i] * s + ky[i] * yk[i] + kb[i] * tb + kn[i] * energy_nov + kbias[i] + kcp[i] * cpost);
+            tr = fast_tanhf(rs[i] * s + ry[i] * yk[i] + rb[i] * tb + rn[i] * energy_nov + rbias[i] + rcp[i] * cpost);
+            ek = fast_expf(0.5f * tk);
+            er = fast_expf(0.5f * tr);
           }
           const float k_t = kappa * ek;
           const float r_pre = recover * er;
@@ -2112,7 +2544,33 @@ std::vector<torch::Tensor> dabsn_core_scan_bwd(
           yt[i] = yk[i];
         }
       }
-      if (round_operand) {
+      if (H >= 128) {
+        if (double_operand) {
+          double* gp_d = gua_buf.data_ptr<double>();
+          for (int64_t k = 0; k < nb; ++k) {
+            for (int64_t i = 0; i < H; ++i) {
+              gp_d[k * 2 * H + i] = static_cast<double>(gugv[k * H + i]);
+              gp_d[k * 2 * H + H + i] = static_cast<double>(gayv[k * H + i]);
+            }
+          }
+          at::mm_out(rg_buf, gua_buf, GA_w);
+          const double* rg_p = rg_buf.data_ptr<double>();
+          for (int64_t i = 0; i < nb * H; ++i) gyv[i] += static_cast<float>(rg_p[i]);
+        } else {
+          float* gp_f = gua_buf.data_ptr<float>();
+          for (int64_t k = 0; k < nb; ++k) {
+            std::memcpy(gp_f + k * 2 * H, gugv.data() + k * H, H * sizeof(float));
+            std::memcpy(gp_f + k * 2 * H + H, gayv.data() + k * H, H * sizeof(float));
+          }
+          at::mm_out(rg_buf, gua_buf, GA_w);
+          const float* rg_p = rg_buf.data_ptr<float>();
+          if (round_operand) {
+            for (int64_t i = 0; i < nb * H; ++i) gyv[i] += round_core_operand(rg_p[i], operand_dtype);
+          } else {
+            for (int64_t i = 0; i < nb * H; ++i) gyv[i] += rg_p[i];
+          }
+        }
+      } else if (round_operand) {
         std::fill(recurrent_grad.begin(), recurrent_grad.end(), 0.0f);
         recurrent_matvec_adjoint(GA, gugv.data(), gayv.data(), recurrent_grad.data(), nb, H);
         for (int64_t i = 0; i < nb * H; ++i) gyv[i] += round_core_operand(recurrent_grad[i], operand_dtype);
@@ -2499,34 +2957,38 @@ torch::Tensor permanent_delta_scan_cpu(
   const int64_t B = key.size(0), T = key.size(1), H = key.size(2);
   auto opts = key.options().dtype(torch::kFloat32);
   torch::Tensor output = torch::empty({B, T, H}, opts);
+  if (B == 0 || T == 0 || H == 0) return output;
   const float* kp = key.data_ptr<float>();
   const float* vp = value.data_ptr<float>();
   const float* bp = beta.data_ptr<float>();
   float* op = output.data_ptr<float>();
 
-  #pragma omp parallel for schedule(static) if (B > 1)
-  for (int64_t bi = 0; bi < B; ++bi) {
-    std::vector<float> state(H * H, 0.0f);
-    std::vector<float> recon(H, 0.0f);
-    for (int64_t t = 0; t < T; ++t) {
-      const int64_t off = (bi * T + t) * H;
-      for (int64_t row = 0; row < H; ++row) {
-        float sum = 0.0f;
-        for (int64_t col = 0; col < H; ++col) {
-          sum += state[row * H + col] * kp[off + col];
-        }
-        recon[row] = sum;
-        op[off + row] = sum;
-      }
-      const float bt = bp[bi * T + t];
-      for (int64_t row = 0; row < H; ++row) {
-        const float scaled_error = bt * (vp[off + row] - recon[row]);
-        for (int64_t col = 0; col < H; ++col) {
-          state[row * H + col] += scaled_error * kp[off + col];
+  constexpr int64_t BR = 32;
+  const int64_t nr = (H + BR - 1) / BR;
+  at::parallel_for(0, B * nr, 1, [&](int64_t task0, int64_t task1) {
+    std::vector<float> state_slab(BR * H);
+    for (int64_t task = task0; task < task1; ++task) {
+      const int64_t bi = task / nr;
+      const int64_t r0 = (task % nr) * BR;
+      const int64_t rows = std::min<int64_t>(BR, H - r0);
+      std::fill(state_slab.begin(), state_slab.begin() + rows * H, 0.0f);
+      for (int64_t t = 0; t < T; ++t) {
+        const int64_t off = (bi * T + t) * H;
+        const float* kt = kp + off;
+        const float* vt = vp + off;
+        const float bt = bp[bi * T + t];
+        for (int64_t r = 0; r < rows; ++r) {
+          float* srow = state_slab.data() + r * H;
+          const float recon = dot8(srow, kt, H);
+          op[off + r0 + r] = recon;
+          const float scaled_error = bt * (vt[r0 + r] - recon);
+          for (int64_t col = 0; col < H; ++col) {
+            srow[col] += scaled_error * kt[col];
+          }
         }
       }
     }
-  }
+  });
   return output;
 }
 
@@ -2612,23 +3074,26 @@ std::vector<torch::Tensor> permanent_delta_scan_bwd_cpu(
 torch::Tensor local_field_gather_cpu(torch::Tensor inputs, torch::Tensor patch) {
   inputs = inputs.contiguous(); patch = patch.contiguous();
   const int64_t B = inputs.size(0), N = inputs.size(1), D = inputs.size(2);
-  const int64_t K = patch.size(1);
-  torch::Tensor output = torch::empty({B, N, K, D}, inputs.options().dtype(torch::kFloat32));
+  const int64_t M = patch.size(0), K = patch.size(1);
+  torch::Tensor output = torch::empty({B, M, K, D}, inputs.options().dtype(torch::kFloat32));
+  if (B == 0 || M == 0 || K == 0 || D == 0) return output;
   const float* xp = inputs.data_ptr<float>();
   const int64_t* pp = patch.data_ptr<int64_t>();
   float* op = output.data_ptr<float>();
-  #pragma omp parallel for schedule(static) if (B > 1)
-  for (int64_t bi = 0; bi < B; ++bi) {
-    for (int64_t cell = 0; cell < N; ++cell) {
+  at::parallel_for(0, B * M, 16, [&](int64_t begin, int64_t end) {
+    for (int64_t idx = begin; idx < end; ++idx) {
+      const int64_t bi = idx / M;
+      const int64_t cell = idx % M;
       for (int64_t neighbor = 0; neighbor < K; ++neighbor) {
-        const int64_t source = pp[cell * K + neighbor];
-        for (int64_t dim = 0; dim < D; ++dim) {
-          op[((bi * N + cell) * K + neighbor) * D + dim] =
-              xp[(bi * N + source) * D + dim];
-        }
+        int64_t source = pp[cell * K + neighbor];
+        if (source < 0) source += N;
+        std::memcpy(
+            op + ((bi * M + cell) * K + neighbor) * D,
+            xp + (bi * N + source) * D,
+            D * sizeof(float));
       }
     }
-  }
+  });
   return output;
 }
 
@@ -2663,59 +3128,165 @@ torch::Tensor local_field_gather_bwd_cpu(
 // retention and long recurrences of kernels/long.py fused_long_scan_from_state
 // in one pass, elementwise in the same operation order (``-ffp-contract=off``).
 // Returns (long [B,T,H], long_final, expected_final, retention_final).
-std::vector<torch::Tensor> dabsn_long_scan_infer_cpu(
-    torch::Tensor write, torch::Tensor plasticity,
-    torch::Tensor l0, torch::Tensor e0, torch::Tensor r0,
+template <typename scalar_t>
+void dabsn_long_scan_infer_impl(
+    const torch::Tensor& write, const torch::Tensor& plasticity,
+    const torch::Tensor& l0, const torch::Tensor& e0, const torch::Tensor& r0,
+    torch::Tensor& out, torch::Tensor& lf, torch::Tensor& ef, torch::Tensor& rf,
+    at::ScalarType out_dtype, at::ScalarType state_dtype,
     double retain_d, double eretain_d, double rdecay_d, double rstrength_d) {
-  write = write.contiguous(); plasticity = plasticity.contiguous();
-  l0 = l0.contiguous(); e0 = e0.contiguous(); r0 = r0.contiguous();
+  using compute_t = at::opmath_type<scalar_t>;
   const int64_t B = write.size(0), T = write.size(1), H = write.size(2);
-  const float retain = (float)retain_d, er = (float)eretain_d, rd = (float)rdecay_d,
-              rs = (float)rstrength_d;
-  const float one_er = 1.0f - er, one_rd = 1.0f - rd, one_retain = 1.0f - retain;
-  torch::Tensor out = torch::empty({B, T, H}, write.options());
-  torch::Tensor lf = torch::empty({B, H}, write.options());
-  torch::Tensor ef = torch::empty({B, H}, write.options());
-  torch::Tensor rf = torch::empty({B, H}, write.options());
-  const float* W = write.data_ptr<float>(); const float* Pp = plasticity.data_ptr<float>();
-  const float* L0 = l0.data_ptr<float>(); const float* E0 = e0.data_ptr<float>();
-  const float* R0 = r0.data_ptr<float>();
-  float* O = out.data_ptr<float>(); float* LF = lf.data_ptr<float>();
-  float* EF = ef.data_ptr<float>(); float* RF = rf.data_ptr<float>();
+  torch::Tensor l0_c = (state_dtype == out_dtype) ? l0 : l0.to(at::CppTypeToScalarType<compute_t>::value).contiguous();
+  torch::Tensor e0_c = (state_dtype == out_dtype) ? e0 : e0.to(at::CppTypeToScalarType<compute_t>::value).contiguous();
+  torch::Tensor r0_c = (state_dtype == out_dtype) ? r0 : r0.to(at::CppTypeToScalarType<compute_t>::value).contiguous();
+  const bool same_state_dtype = (state_dtype == out_dtype);
+
+  const compute_t retain = static_cast<compute_t>(retain_d);
+  const compute_t er = static_cast<compute_t>(eretain_d);
+  const compute_t rd = static_cast<compute_t>(rdecay_d);
+  const compute_t rs = static_cast<compute_t>(rstrength_d);
+  const compute_t one_er = static_cast<compute_t>(1) - er;
+  const compute_t one_rd = static_cast<compute_t>(1) - rd;
+  const compute_t one_retain = static_cast<compute_t>(1) - retain;
+
+  const scalar_t* W = write.data_ptr<scalar_t>();
+  const scalar_t* Pp = plasticity.data_ptr<scalar_t>();
+  scalar_t* O = out.data_ptr<scalar_t>();
+
+  torch::Tensor lf_c = same_state_dtype ? lf : torch::empty({B, H}, l0_c.options());
+  torch::Tensor ef_c = same_state_dtype ? ef : torch::empty({B, H}, e0_c.options());
+  torch::Tensor rf_c = same_state_dtype ? rf : torch::empty({B, H}, r0_c.options());
+
   constexpr int64_t BH = 64;
   const int64_t nh = (H + BH - 1) / BH;
   at::parallel_for(0, B * nh, 1, [&](int64_t task0, int64_t task1) {
-    float L[BH], E[BH], R[BH];
+    alignas(32) compute_t L[BH], E[BH], R[BH];
     for (int64_t task = task0; task < task1; ++task) {
       const int64_t b = task / nh;
       const int64_t h0 = (task % nh) * BH;
       const int64_t w_len = std::min<int64_t>(BH, H - h0);
-      for (int64_t k = 0; k < w_len; ++k) {
-        L[k] = L0[b * H + h0 + k];
-        E[k] = E0[b * H + h0 + k];
-        R[k] = R0[b * H + h0 + k];
-      }
-      for (int64_t t = 0; t < T; ++t) {
-        const int64_t base = (b * T + t) * H + h0;
+      if (same_state_dtype) {
+        const scalar_t* L0s = l0.data_ptr<scalar_t>() + b * H + h0;
+        const scalar_t* E0s = e0.data_ptr<scalar_t>() + b * H + h0;
+        const scalar_t* R0s = r0.data_ptr<scalar_t>() + b * H + h0;
         for (int64_t k = 0; k < w_len; ++k) {
-          const float w = W[base + k];
-          const float e_prev = E[k];
-          E[k] = er * E[k] + one_er * w;
-          const float pe = std::tanh(std::fabs(w - e_prev));
-          const float ps = Pp[base + k] * pe;
-          R[k] = rd * R[k] + one_rd * (1.0f - pe);
-          const float eff = retain + one_retain * rs * R[k];
-          const float upd = (1.0f - eff) * (ps * w);
-          L[k] = eff * L[k] + upd;
-          O[base + k] = L[k];
+          L[k] = static_cast<compute_t>(L0s[k]);
+          E[k] = static_cast<compute_t>(E0s[k]);
+          R[k] = static_cast<compute_t>(R0s[k]);
+        }
+      } else {
+        const compute_t* L0c = l0_c.data_ptr<compute_t>() + b * H + h0;
+        const compute_t* E0c = e0_c.data_ptr<compute_t>() + b * H + h0;
+        const compute_t* R0c = r0_c.data_ptr<compute_t>() + b * H + h0;
+        for (int64_t k = 0; k < w_len; ++k) {
+          L[k] = L0c[k]; E[k] = E0c[k]; R[k] = R0c[k];
         }
       }
-      for (int64_t k = 0; k < w_len; ++k) {
-        LF[b * H + h0 + k] = L[k];
-        EF[b * H + h0 + k] = E[k];
-        RF[b * H + h0 + k] = R[k];
+
+      for (int64_t t = 0; t < T; ++t) {
+        const int64_t base = (b * T + t) * H + h0;
+        int64_t k = 0;
+        if constexpr (std::is_same_v<compute_t, float>) {
+          constexpr int64_t SW = SimdF32::kWidth;
+          const SimdF32 v_er = SimdF32::splat(er);
+          const SimdF32 v_one_er = SimdF32::splat(one_er);
+          const SimdF32 v_rd = SimdF32::splat(rd);
+          const SimdF32 v_one_rd = SimdF32::splat(one_rd);
+          const SimdF32 v_ret = SimdF32::splat(retain);
+          const SimdF32 v_one_ret_rs = SimdF32::splat(one_retain * rs);
+          const SimdF32 v_one = SimdF32::splat(1.0f);
+          for (; k + SW <= w_len; k += SW) {
+            const SimdF32 wv = SimdF32::load_as_f32(W + base + k);
+            const SimdF32 pv = SimdF32::load_as_f32(Pp + base + k);
+            SimdF32 ev = SimdF32::load(E + k);
+            SimdF32 rv = SimdF32::load(R + k);
+            SimdF32 lv = SimdF32::load(L + k);
+
+            const SimdF32 pe = SimdF32::fast_tanh(SimdF32::abs(SimdF32::sub(wv, ev)));
+            ev = SimdF32::add(SimdF32::mul(v_er, ev), SimdF32::mul(v_one_er, wv));
+            rv = SimdF32::add(SimdF32::mul(v_rd, rv), SimdF32::mul(v_one_rd, SimdF32::sub(v_one, pe)));
+            const SimdF32 eff = SimdF32::add(v_ret, SimdF32::mul(v_one_ret_rs, rv));
+            const SimdF32 upd = SimdF32::mul(SimdF32::sub(v_one, eff), SimdF32::mul(SimdF32::mul(pv, pe), wv));
+            lv = SimdF32::add(SimdF32::mul(eff, lv), upd);
+
+            SimdF32::store(E + k, ev);
+            SimdF32::store(R + k, rv);
+            SimdF32::store(L + k, lv);
+            if constexpr (std::is_same_v<scalar_t, float>) {
+              SimdF32::store(O + base + k, lv);
+            } else {
+              for (int64_t m = 0; m < SW; ++m) O[base + k + m] = static_cast<scalar_t>(L[k + m]);
+            }
+          }
+        }
+        for (; k < w_len; ++k) {
+          const compute_t w = static_cast<compute_t>(W[base + k]);
+          const compute_t e_prev = E[k];
+          E[k] = er * E[k] + one_er * w;
+          compute_t pe;
+          if constexpr (std::is_same_v<compute_t, float>) {
+            pe = fast_tanhf(std::fabs(w - e_prev));
+          } else {
+            pe = std::tanh(std::fabs(w - e_prev));
+          }
+          const compute_t ps = static_cast<compute_t>(Pp[base + k]) * pe;
+          R[k] = rd * R[k] + one_rd * (static_cast<compute_t>(1) - pe);
+          const compute_t eff = retain + one_retain * rs * R[k];
+          const compute_t upd = (static_cast<compute_t>(1) - eff) * (ps * w);
+          L[k] = eff * L[k] + upd;
+          O[base + k] = static_cast<scalar_t>(L[k]);
+        }
+      }
+      if (same_state_dtype) {
+        scalar_t* LFs = lf.data_ptr<scalar_t>() + b * H + h0;
+        scalar_t* EFs = ef.data_ptr<scalar_t>() + b * H + h0;
+        scalar_t* RFs = rf.data_ptr<scalar_t>() + b * H + h0;
+        for (int64_t k = 0; k < w_len; ++k) {
+          LFs[k] = static_cast<scalar_t>(L[k]);
+          EFs[k] = static_cast<scalar_t>(E[k]);
+          RFs[k] = static_cast<scalar_t>(R[k]);
+        }
+      } else {
+        compute_t* LFc = lf_c.data_ptr<compute_t>() + b * H + h0;
+        compute_t* EFc = ef_c.data_ptr<compute_t>() + b * H + h0;
+        compute_t* RFc = rf_c.data_ptr<compute_t>() + b * H + h0;
+        for (int64_t k = 0; k < w_len; ++k) {
+          LFc[k] = L[k]; EFc[k] = E[k]; RFc[k] = R[k];
+        }
       }
     }
+  });
+  if (!same_state_dtype) {
+    lf.copy_(lf_c);
+    ef.copy_(ef_c);
+    rf.copy_(rf_c);
+  }
+}
+
+std::vector<torch::Tensor> dabsn_long_scan_infer_cpu(
+    torch::Tensor write, torch::Tensor plasticity,
+    torch::Tensor l0, torch::Tensor e0, torch::Tensor r0,
+    double retain_d, double eretain_d, double rdecay_d, double rstrength_d) {
+  const auto out_dtype = write.scalar_type();
+  const auto state_dtype = l0.scalar_type();
+  write = write.contiguous();
+  plasticity = plasticity.to(out_dtype).contiguous();
+  l0 = l0.contiguous();
+  e0 = e0.to(state_dtype).contiguous();
+  r0 = r0.to(state_dtype).contiguous();
+  const int64_t B = write.size(0), T = write.size(1), H = write.size(2);
+  torch::Tensor out = torch::empty({B, T, H}, write.options());
+  torch::Tensor lf = torch::empty({B, H}, l0.options());
+  torch::Tensor ef = torch::empty({B, H}, e0.options());
+  torch::Tensor rf = torch::empty({B, H}, r0.options());
+  if (B == 0 || H == 0) return {out, lf, ef, rf};
+
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, out_dtype,
+                                  "dabsn_long_scan_infer_cpu", [&] {
+    dabsn_long_scan_infer_impl<scalar_t>(
+        write, plasticity, l0, e0, r0, out, lf, ef, rf,
+        out_dtype, state_dtype, retain_d, eretain_d, rdecay_d, rstrength_d);
   });
   return {out, lf, ef, rf};
 }
@@ -2774,11 +3345,37 @@ std::vector<torch::Tensor> dabsn_long_scan_train_cpu(
           const int64_t t1 = std::min<int64_t>(t0 + CL, T);
           for (int64_t t = t0; t < t1; ++t) {
             const int64_t base = (b * T + t) * H + h0;
-            for (int64_t k = 0; k < w_len; ++k) {
+            constexpr int64_t SW = SimdF32::kWidth;
+            const SimdF32 v_er = SimdF32::splat(er);
+            const SimdF32 v_one_er = SimdF32::splat(one_er);
+            const SimdF32 v_rd = SimdF32::splat(rd);
+            const SimdF32 v_one_rd = SimdF32::splat(one_rd);
+            const SimdF32 v_ret = SimdF32::splat(retain);
+            const SimdF32 v_one_ret_rs = SimdF32::splat(one_retain * rs);
+            const SimdF32 v_one = SimdF32::splat(1.0f);
+            int64_t k = 0;
+            for (; k + SW <= w_len; k += SW) {
+              const SimdF32 wv = SimdF32::load(W + base + k);
+              const SimdF32 pv = SimdF32::load(Pp + base + k);
+              SimdF32 ev = SimdF32::load(E + k);
+              SimdF32 rv = SimdF32::load(R + k);
+              SimdF32 lv = SimdF32::load(L + k);
+              const SimdF32 pe = SimdF32::fast_tanh(SimdF32::abs(SimdF32::sub(wv, ev)));
+              ev = SimdF32::add(SimdF32::mul(v_er, ev), SimdF32::mul(v_one_er, wv));
+              rv = SimdF32::add(SimdF32::mul(v_rd, rv), SimdF32::mul(v_one_rd, SimdF32::sub(v_one, pe)));
+              const SimdF32 eff = SimdF32::add(v_ret, SimdF32::mul(v_one_ret_rs, rv));
+              const SimdF32 upd = SimdF32::mul(SimdF32::sub(v_one, eff), SimdF32::mul(SimdF32::mul(pv, pe), wv));
+              lv = SimdF32::add(SimdF32::mul(eff, lv), upd);
+              SimdF32::store(E + k, ev);
+              SimdF32::store(R + k, rv);
+              SimdF32::store(L + k, lv);
+              SimdF32::store(O + base + k, lv);
+            }
+            for (; k < w_len; ++k) {
               const float w = W[base + k];
               const float e_prev = E[k];
               E[k] = er * E[k] + one_er * w;
-              const float pe = std::tanh(std::fabs(w - e_prev));
+              const float pe = fast_tanhf(std::fabs(w - e_prev));
               const float ps = Pp[base + k] * pe;
               R[k] = rd * R[k] + one_rd * (1.0f - pe);
               const float eff = retain + one_retain * rs * R[k];
@@ -2867,7 +3464,7 @@ std::vector<torch::Tensor> dabsn_long_scan_bwd_cpu(
             lp_ch[s + k] = L[k];
             ep_ch[s + k] = E[k];
             rp_ch[s + k] = R[k];
-            const float pe = std::tanh(std::fabs(w - E[k]));
+            const float pe = fast_tanhf(std::fabs(w - E[k]));
             E[k] = ae * E[k] + (1.0f - ae) * w;
             R[k] = ar * R[k] + (1.0f - ar) * (1.0f - pe);
             rt_ch[s + k] = R[k];
@@ -2886,7 +3483,7 @@ std::vector<torch::Tensor> dabsn_long_scan_bwd_cpu(
             const float rp = rp_ch[s + k];
             const float rt = rt_ch[s + k];
             const float d = w - ep;
-            const float pe = std::tanh(std::fabs(d));
+            const float pe = fast_tanhf(std::fabs(d));
             const float eff = R_p + (1.0f - R_p) * S_p * rt;
             const float u = p * pe * w;
             const float lam = GO[base + k] + cL[k];
@@ -2999,6 +3596,30 @@ inline compute_t dot_mixed(const compute_t* __restrict__ q, const scalar_t* __re
   if constexpr (std::is_same_v<compute_t, float> && std::is_same_v<scalar_t, float>) {
     return dot8(q, w, n);
   }
+  if constexpr (std::is_same_v<compute_t, float> &&
+                (std::is_same_v<scalar_t, at::BFloat16> || std::is_same_v<scalar_t, at::Half>)) {
+    constexpr int64_t W = SimdF32::kWidth;
+    int64_t j = 0;
+    if constexpr (W == 4) {
+      SimdF32 acc0 = SimdF32::splat(0.0f);
+      SimdF32 acc1 = SimdF32::splat(0.0f);
+      for (; j + 8 <= n; j += 8) {
+        acc0 = SimdF32::add(acc0, SimdF32::mul(SimdF32::load(q + j), SimdF32::load_as_f32(w + j)));
+        acc1 = SimdF32::add(acc1, SimdF32::mul(SimdF32::load(q + j + 4), SimdF32::load_as_f32(w + j + 4)));
+      }
+      float sum = SimdF32::reduce_sum(acc0) + SimdF32::reduce_sum(acc1);
+      for (; j < n; ++j) sum += q[j] * static_cast<float>(w[j]);
+      return sum;
+    } else {
+      SimdF32 acc = SimdF32::splat(0.0f);
+      for (; j + W <= n; j += W) {
+        acc = SimdF32::add(acc, SimdF32::mul(SimdF32::load(q + j), SimdF32::load_as_f32(w + j)));
+      }
+      float sum = SimdF32::reduce_sum(acc);
+      for (; j < n; ++j) sum += q[j] * static_cast<float>(w[j]);
+      return sum;
+    }
+  }
   compute_t acc[8] = {};
   int64_t j = 0;
   for (; j + 8 <= n; j += 8) {
@@ -3014,6 +3635,38 @@ inline float row_norm_sq_mixed(const scalar_t* __restrict__ w, int64_t n) {
   if constexpr (std::is_same_v<scalar_t, float>) {
     return dot8(w, w, n);
   }
+  if constexpr (std::is_same_v<scalar_t, at::BFloat16> || std::is_same_v<scalar_t, at::Half>) {
+    constexpr int64_t W = SimdF32::kWidth;
+    int64_t j = 0;
+    if constexpr (W == 4) {
+      SimdF32 acc0 = SimdF32::splat(0.0f);
+      SimdF32 acc1 = SimdF32::splat(0.0f);
+      for (; j + 8 <= n; j += 8) {
+        const SimdF32 w0 = SimdF32::load_as_f32(w + j);
+        const SimdF32 w1 = SimdF32::load_as_f32(w + j + 4);
+        acc0 = SimdF32::add(acc0, SimdF32::mul(w0, w0));
+        acc1 = SimdF32::add(acc1, SimdF32::mul(w1, w1));
+      }
+      float sum = SimdF32::reduce_sum(acc0) + SimdF32::reduce_sum(acc1);
+      for (; j < n; ++j) {
+        const float v = static_cast<float>(w[j]);
+        sum += v * v;
+      }
+      return sum;
+    } else {
+      SimdF32 acc = SimdF32::splat(0.0f);
+      for (; j + W <= n; j += W) {
+        const SimdF32 wv = SimdF32::load_as_f32(w + j);
+        acc = SimdF32::add(acc, SimdF32::mul(wv, wv));
+      }
+      float sum = SimdF32::reduce_sum(acc);
+      for (; j < n; ++j) {
+        const float v = static_cast<float>(w[j]);
+        sum += v * v;
+      }
+      return sum;
+    }
+  }
   float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   int64_t j = 0;
   for (; j + 8 <= n; j += 8) {
@@ -3028,6 +3681,56 @@ inline float row_norm_sq_mixed(const scalar_t* __restrict__ w, int64_t n) {
     sum += v * v;
   }
   return sum;
+}
+
+template <typename compute_t, typename scalar_t>
+inline void simd_axpy_mixed(compute_t* __restrict__ out, compute_t alpha,
+                            const scalar_t* __restrict__ src, int64_t n) {
+  if constexpr (std::is_same_v<compute_t, float> &&
+                (std::is_same_v<scalar_t, float> ||
+                 std::is_same_v<scalar_t, at::BFloat16> ||
+                 std::is_same_v<scalar_t, at::Half>)) {
+    constexpr int64_t W = SimdF32::kWidth;
+    const SimdF32 va = SimdF32::splat(alpha);
+    int64_t j = 0;
+    for (; j + W <= n; j += W) {
+      const SimdF32 sv = SimdF32::load_as_f32(src + j);
+      SimdF32::store(out + j, SimdF32::add(SimdF32::load(out + j), SimdF32::mul(va, sv)));
+    }
+    for (; j < n; ++j) out[j] += alpha * static_cast<float>(src[j]);
+    return;
+  }
+  for (int64_t j = 0; j < n; ++j) out[j] += alpha * static_cast<compute_t>(src[j]);
+}
+
+template <typename scalar_t>
+inline void simd_axpy2_same_src_f32(float* __restrict__ out0, float a0,
+                                    float* __restrict__ out1, float a1,
+                                    const scalar_t* __restrict__ src, int64_t n) {
+  if constexpr (std::is_same_v<scalar_t, float> ||
+                std::is_same_v<scalar_t, at::BFloat16> ||
+                std::is_same_v<scalar_t, at::Half>) {
+    constexpr int64_t W = SimdF32::kWidth;
+    const SimdF32 va0 = SimdF32::splat(a0);
+    const SimdF32 va1 = SimdF32::splat(a1);
+    int64_t j = 0;
+    for (; j + W <= n; j += W) {
+      const SimdF32 sv = SimdF32::load_as_f32(src + j);
+      SimdF32::store(out0 + j, SimdF32::add(SimdF32::load(out0 + j), SimdF32::mul(va0, sv)));
+      SimdF32::store(out1 + j, SimdF32::add(SimdF32::load(out1 + j), SimdF32::mul(va1, sv)));
+    }
+    for (; j < n; ++j) {
+      const float sv = static_cast<float>(src[j]);
+      out0[j] += a0 * sv;
+      out1[j] += a1 * sv;
+    }
+    return;
+  }
+  for (int64_t j = 0; j < n; ++j) {
+    const float sv = static_cast<float>(src[j]);
+    out0[j] += a0 * sv;
+    out1[j] += a1 * sv;
+  }
 }
 
 void prepare_bank_decode_metadata_cpu(torch::Tensor write, torch::Tensor tags,
@@ -3119,7 +3822,7 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> bank_read_decode_cpu_impl(
                                   "dabsn_bank_read_decode_cpu", [&] {
     const scalar_t* W = bank_write.data_ptr<scalar_t>();
     at::parallel_for(0, B * Q, 1, [&](int64_t qtask0, int64_t qtask1) {
-      std::vector<compute_t> qn(H), qc(4), sshort(n_max), sperm(n_max), sinduct(n_max), coef(N);
+      std::vector<compute_t> qn(H), qc(4), sshort(n_max), sperm(n_max), sinduct(n_max);
       std::vector<char> allow(n_max), induct(n_max);
       for (int64_t qtask = qtask0; qtask < qtask1; ++qtask) {
         const int64_t b = qtask / Q;
@@ -3166,37 +3869,49 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> bank_read_decode_cpu_impl(
         for (int64_t j = 0; j < cnt; ++j) {
           if (!allow[j]) continue;
           const compute_t short_score = sshort[j];
-          sshort[j] = std::exp(short_score - max_s);
-          sperm[j] = std::exp(sperm[j] - max_p);
+          sshort[j] = fast_exp_t<compute_t>(short_score - max_s);
+          sperm[j] = fast_exp_t<compute_t>(sperm[j] - max_p);
           zs += sshort[j];
           zp += sperm[j];
           if (induct[j]) {
-            sinduct[j] = max_i == max_s ? sshort[j] : std::exp(short_score - max_i);
+            sinduct[j] = max_i == max_s ? sshort[j] : fast_exp_t<compute_t>(short_score - max_i);
             zi += sinduct[j];
           }
         }
-        std::fill(coef.begin(), coef.end(), 0.0f);
         const compute_t inv_zs = (any_allow && zs > 0.0f) ? (sg / zs) : 0.0f;
         const compute_t inv_zp = (any_allow && zp > 0.0f) ? (pg / zp) : 0.0f;
         const compute_t inv_zi = (any_induct && zi > 0.0f) ? (ig / zi) : 0.0f;
+        // Admitted indices are strictly increasing. Contributions to n and
+        // min(n+1,N-1) therefore arrive in row order, including collisions.
+        // Combine them before multiplying, as in the dense coefficient array.
+        compute_t* o = O + (b * Q + r) * H;
+        int64_t pending = -1;
+        compute_t cf = 0;
+        auto flush = [&]() {
+          if (cf == 0) return;
+          const scalar_t* w = W + b * wb_stride + pending * H;
+          simd_axpy_mixed(o, cf, w, H);
+        };
+        auto add = [&](int64_t row, compute_t value) {
+          if (row != pending) {
+            flush();
+            pending = row;
+            cf = 0;
+          }
+          cf += value;
+        };
         for (int64_t j = 0; j < cnt; ++j) {
           if (allow[j] && (inv_zs != 0.0f || inv_zp != 0.0f)) {
             const int64_t n = order[b * N + j];
-            coef[n] += inv_zs * sshort[j] + inv_zp * sperm[j];
+            add(n, inv_zs * sshort[j] + inv_zp * sperm[j]);
           }
           if (induct[j] && inv_zi != 0.0f) {
             const int64_t n = order[b * N + j];
             const int64_t f = std::min<int64_t>(n + 1, N - 1);
-            coef[f] += inv_zi * sinduct[j];
+            add(f, inv_zi * sinduct[j]);
           }
         }
-        compute_t* o = O + (b * Q + r) * H;
-        for (int64_t n = 0; n < N; ++n) {
-          const compute_t cf = coef[n];
-          if (cf == 0.0f) continue;
-          const scalar_t* w = W + b * wb_stride + n * H;
-          for (int64_t h = 0; h < H; ++h) o[h] += cf * static_cast<compute_t>(w[h]);
-        }
+        flush();
       }
     });
   });
@@ -3217,139 +3932,463 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> dabsn_bank_read_decode_cpu(
 using PreparedPageTensors = std::array<torch::Tensor, 8>;
 
 template <typename scalar_t>
-struct PreparedDecodePage {
-  explicit PreparedDecodePage(const PreparedPageTensors& page)
-      : writes(page[0].accessor<scalar_t, 3>()), successors(page[1].accessor<scalar_t, 3>()),
-        positions(page[2].accessor<int64_t, 2>()), features(page[3].accessor<scalar_t, 3>()),
-        norm(page[4].accessor<float, 2>()), admission(page[5].accessor<scalar_t, 2>()),
-        bias(page[6].accessor<scalar_t, 2>()), valid(page[7].accessor<bool, 2>()) {}
+struct RawPreparedDecodePage {
+  explicit RawPreparedDecodePage(const PreparedPageTensors& page) {
+    for (int m = 0; m < 8; ++m) {
+      holders[m] = page[m].is_contiguous() ? page[m] : page[m].contiguous();
+    }
+    page_len = holders[0].size(1);
+    hidden = holders[0].size(2);
+    writes = holders[0].template data_ptr<scalar_t>();
+    successors = holders[1].template data_ptr<scalar_t>();
+    positions = holders[2].template data_ptr<int64_t>();
+    features = holders[3].template data_ptr<scalar_t>();
+    norm = holders[4].template data_ptr<float>();
+    admission = holders[5].template data_ptr<scalar_t>();
+    bias = holders[6].template data_ptr<scalar_t>();
+    valid = holders[7].template data_ptr<bool>();
+  }
 
-  torch::TensorAccessor<scalar_t, 3> writes, successors;
-  torch::TensorAccessor<int64_t, 2> positions;
-  torch::TensorAccessor<scalar_t, 3> features;
-  torch::TensorAccessor<float, 2> norm;
-  torch::TensorAccessor<scalar_t, 2> admission, bias;
-  torch::TensorAccessor<bool, 2> valid;
+  PreparedPageTensors holders;
+  int64_t page_len = 0;
+  int64_t hidden = 0;
+  const scalar_t* writes = nullptr;
+  const scalar_t* successors = nullptr;
+  const int64_t* positions = nullptr;
+  const scalar_t* features = nullptr;
+  const float* norm = nullptr;
+  const scalar_t* admission = nullptr;
+  const scalar_t* bias = nullptr;
+  const bool* valid = nullptr;
 };
 
 template <typename scalar_t>
-float prepared_dot(const float* query, torch::TensorAccessor<scalar_t, 1> row, int64_t size) {
-  if constexpr (std::is_same_v<scalar_t, float>) {
-    if (row.stride(0) == 1) return dot8(query, row.data(), size);
-  }
-  float result = 0.0f;
-  for (int64_t h = 0; h < size; ++h) result += query[h] * static_cast<float>(row[h]);
-  return result;
+inline float dot4_features(const float* __restrict__ c, const scalar_t* __restrict__ f) {
+  return c[0] * static_cast<float>(f[0]) + c[1] * static_cast<float>(f[1])
+       + c[2] * static_cast<float>(f[2]) + c[3] * static_cast<float>(f[3]);
 }
 
 torch::Tensor prepared_bank_read_decode_cpu(
     torch::Tensor query, torch::Tensor cocktail, torch::Tensor query_starts,
     const std::vector<PreparedPageTensors>& tensors, int64_t entries,
     float scale, float cocktail_gain, float short_gain, float pad_gain, float induct_gain) {
+  torch::NoGradGuard no_grad;
   query = query.contiguous(); cocktail = cocktail.contiguous(); query_starts = query_starts.contiguous();
   const int64_t B = query.size(0), Q = query.size(1), H = query.size(2);
   TORCH_CHECK(cocktail.sizes() == at::IntArrayRef({B, Q, 4}) &&
               query_starts.sizes() == at::IntArrayRef({B}),
               "CPU prepared decode expects cocktail [B,Q,4] and query starts [B]");
   auto result = torch::zeros_like(query);
-  if (entries == 0 || B == 0 || Q == 0) return result;
+  if (entries == 0 || B == 0 || Q == 0 || H == 0) return result;
   TORCH_CHECK(!tensors.empty(), "CPU prepared decode is missing bank pages");
   const int64_t page_size = tensors.front()[0].size(1);
   const int64_t page_count = (entries + page_size - 1) / page_size;
   TORCH_CHECK(page_count <= static_cast<int64_t>(tensors.size()),
               "CPU prepared decode entry bound exceeds page capacity");
-  const int64_t shards = std::min(page_count, std::max<int64_t>(1, at::get_num_threads() / (B * Q)));
+
   const float gains[3] = {short_gain, pad_gain, induct_gain};
+  const bool use_s = gains[0] != 0.0f;
+  const bool use_p = gains[1] != 0.0f;
+  const bool use_i = gains[2] != 0.0f;
+  if (!use_s && !use_p && !use_i) return result;
+
   const float neg_inf = -std::numeric_limits<float>::infinity();
   const float* queries = query.data_ptr<float>();
   const float* cocktails = cocktail.data_ptr<float>();
   const int64_t* starts = query_starts.data_ptr<int64_t>();
-  auto sums = torch::zeros({B * Q, shards, 3, H}, query.options());
-  auto stats = torch::empty({B * Q, shards, 3, 2}, query.options());
-  float* sum_data = sums.data_ptr<float>();
-  float* stat_data = stats.data_ptr<float>();
   float* out = result.data_ptr<float>();
 
   AT_DISPATCH_FLOATING_TYPES_AND2(torch::kHalf, torch::kBFloat16, tensors.front()[0].scalar_type(),
                                "prepared_bank_read_decode_cpu", [&] {
-    std::vector<PreparedDecodePage<scalar_t>> pages;
+    std::vector<RawPreparedDecodePage<scalar_t>> pages;
     pages.reserve(page_count);
     for (int64_t page = 0; page < page_count; ++page) pages.emplace_back(tensors[page]);
 
-    at::parallel_for(0, B * Q * shards, 1, [&](int64_t begin, int64_t end) {
+    // Multi-query BLAS path (prefill / chunked read against a prepared bank).
+    if (Q >= 16 && H >= 64) {
+      constexpr int64_t BM = 64;
+      const int64_t nm = (Q + BM - 1) / BM;
+      auto opts = query.options();
+      at::parallel_for(0, B * nm, 1, [&](int64_t task0, int64_t task1) {
+        torch::NoGradGuard worker_no_grad;
+        auto raw_tile = torch::empty({BM, page_size}, opts);
+        auto cd_tile = torch::empty({BM, page_size}, opts);
+        auto ws_tile = torch::empty({BM, page_size}, opts);
+        auto wp_tile = torch::empty({BM, page_size}, opts);
+        auto wi_tile = torch::empty({BM, page_size}, opts);
+        auto acc_s = torch::empty({BM, H}, opts);
+        auto acc_p = torch::empty({BM, H}, opts);
+        auto acc_i = torch::empty({BM, H}, opts);
+        auto w_f32_buf = std::is_same_v<scalar_t, float> ? torch::Tensor() : torch::empty({page_size, H}, opts);
+        auto n_f32_buf = (std::is_same_v<scalar_t, float> || !use_i) ? torch::Tensor() : torch::empty({page_size, H}, opts);
+        auto f_f32_buf = (std::is_same_v<scalar_t, float> || !use_p) ? torch::Tensor() : torch::empty({page_size, 4}, opts);
+        float ms[BM], mp[BM], mi[BM], ls[BM], lp[BM], li[BM];
+
+        for (int64_t task = task0; task < task1; ++task) {
+          const int64_t b = task / nm;
+          const int64_t q0 = (task % nm) * BM;
+          const int64_t bm = std::min<int64_t>(BM, Q - q0);
+          for (int64_t r = 0; r < bm; ++r) {
+            ms[r] = neg_inf; mp[r] = neg_inf; mi[r] = neg_inf;
+            ls[r] = 0.0f; lp[r] = 0.0f; li[r] = 0.0f;
+          }
+          if (use_s) acc_s.narrow(0, 0, bm).zero_();
+          if (use_p) acc_p.narrow(0, 0, bm).zero_();
+          if (use_i) acc_i.narrow(0, 0, bm).zero_();
+
+          auto q_sub = query.select(0, b).narrow(0, q0, bm);
+          auto c_sub = cocktail.select(0, b).narrow(0, q0, bm);
+          const int64_t max_qpos = starts[b] + q0 + bm - 1;
+
+          for (int64_t pi = 0; pi < page_count; ++pi) {
+            const auto& page = pages[pi];
+            const int64_t rows = std::min(page_size, entries - pi * page_size);
+            const int64_t P = page.page_len;
+            const bool* valid_b = page.valid + b * P;
+            const int64_t* pos_b = page.positions + b * P;
+            bool page_any = false;
+            for (int64_t i = 0; i < rows; ++i) {
+              if (valid_b[i] && pos_b[i] <= max_qpos) { page_any = true; break; }
+            }
+            if (!page_any) continue;
+
+            torch::Tensor w_mat, n_mat, f_mat;
+            if constexpr (std::is_same_v<scalar_t, float>) {
+              w_mat = page.holders[0].select(0, b).narrow(0, 0, rows);
+              if (use_i) n_mat = page.holders[1].select(0, b).narrow(0, 0, rows);
+              if (use_p) f_mat = page.holders[3].select(0, b).narrow(0, 0, rows);
+            } else {
+              w_mat = w_f32_buf.narrow(0, 0, rows);
+              float* dst_w = w_mat.data_ptr<float>();
+              const scalar_t* src_w = page.writes + b * P * H;
+              for (int64_t e = 0; e < rows * H; ++e) dst_w[e] = static_cast<float>(src_w[e]);
+              if (use_i) {
+                n_mat = n_f32_buf.narrow(0, 0, rows);
+                float* dst_n = n_mat.data_ptr<float>();
+                const scalar_t* src_n = page.successors + b * P * H;
+                for (int64_t e = 0; e < rows * H; ++e) dst_n[e] = static_cast<float>(src_n[e]);
+              }
+              if (use_p) {
+                f_mat = f_f32_buf.narrow(0, 0, rows);
+                float* dst_f = f_mat.data_ptr<float>();
+                const scalar_t* src_f = page.features + b * P * 4;
+                for (int64_t e = 0; e < rows * 4; ++e) dst_f[e] = static_cast<float>(src_f[e]);
+              }
+            }
+
+            auto raw_sub = raw_tile.narrow(0, 0, bm).narrow(1, 0, rows);
+            at::mm_out(raw_sub, q_sub, w_mat.transpose(0, 1));
+            if (use_p) {
+              auto cd_sub = cd_tile.narrow(0, 0, bm).narrow(1, 0, rows);
+              at::mm_out(cd_sub, c_sub, f_mat.transpose(0, 1));
+            }
+
+            const float* norm_b = page.norm + b * P;
+            const scalar_t* adm_b = page.admission + b * P;
+            const scalar_t* bias_b = page.bias + b * P;
+            const int64_t rstride = raw_tile.stride(0);
+            const int64_t cstride = cd_tile.stride(0);
+            const int64_t wstride = ws_tile.stride(0);
+            bool blk_s = false, blk_p = false, blk_i = false;
+
+            for (int64_t r = 0; r < bm; ++r) {
+              const int64_t qpos = starts[b] + q0 + r;
+              const float* rrow = raw_tile.data_ptr<float>() + r * rstride;
+              const float* crow = cd_tile.data_ptr<float>() + r * cstride;
+              float* wsr = ws_tile.data_ptr<float>() + r * wstride;
+              float* wpr = wp_tile.data_ptr<float>() + r * wstride;
+              float* wir = wi_tile.data_ptr<float>() + r * wstride;
+              float ms_new = ms[r], mp_new = mp[r], mi_new = mi[r];
+
+              for (int64_t i = 0; i < rows; ++i) {
+                if (!valid_b[i] || pos_b[i] > qpos) continue;
+                const float s_val = rrow[i] * norm_b[i] * scale
+                    + (static_cast<float>(bias_b[i]) + static_cast<float>(adm_b[i]));
+                if (use_s) ms_new = std::max(ms_new, s_val);
+                if (use_p) mp_new = std::max(mp_new, s_val + cocktail_gain * crow[i]);
+                if (use_i && pos_b[i] < qpos) mi_new = std::max(mi_new, s_val);
+              }
+
+              if (use_s && ms_new != neg_inf) {
+                const float alpha = (ms[r] == neg_inf) ? 0.0f : fast_expf(ms[r] - ms_new);
+                if (alpha != 1.0f) {
+                  float* as_r = acc_s.data_ptr<float>() + r * H;
+                  for (int64_t h = 0; h < H; ++h) as_r[h] *= alpha;
+                }
+                float sum = 0.0f;
+                for (int64_t i = 0; i < rows; ++i) {
+                  if (valid_b[i] && pos_b[i] <= qpos) {
+                    const float s_val = rrow[i] * norm_b[i] * scale
+                        + (static_cast<float>(bias_b[i]) + static_cast<float>(adm_b[i]));
+                    const float pr = fast_expf(s_val - ms_new);
+                    wsr[i] = pr;
+                    sum += pr;
+                    blk_s = true;
+                  } else {
+                    wsr[i] = 0.0f;
+                  }
+                }
+                ls[r] = ls[r] * alpha + sum;
+                ms[r] = ms_new;
+              } else if (use_s) {
+                std::fill(wsr, wsr + rows, 0.0f);
+              }
+
+              if (use_p && mp_new != neg_inf) {
+                const float alpha = (mp[r] == neg_inf) ? 0.0f : fast_expf(mp[r] - mp_new);
+                if (alpha != 1.0f) {
+                  float* ap_r = acc_p.data_ptr<float>() + r * H;
+                  for (int64_t h = 0; h < H; ++h) ap_r[h] *= alpha;
+                }
+                float sum = 0.0f;
+                for (int64_t i = 0; i < rows; ++i) {
+                  if (valid_b[i] && pos_b[i] <= qpos) {
+                    const float s_val = rrow[i] * norm_b[i] * scale
+                        + (static_cast<float>(bias_b[i]) + static_cast<float>(adm_b[i]));
+                    const float pr = fast_expf(s_val + cocktail_gain * crow[i] - mp_new);
+                    wpr[i] = pr;
+                    sum += pr;
+                    blk_p = true;
+                  } else {
+                    wpr[i] = 0.0f;
+                  }
+                }
+                lp[r] = lp[r] * alpha + sum;
+                mp[r] = mp_new;
+              } else if (use_p) {
+                std::fill(wpr, wpr + rows, 0.0f);
+              }
+
+              if (use_i && mi_new != neg_inf) {
+                const float alpha = (mi[r] == neg_inf) ? 0.0f : fast_expf(mi[r] - mi_new);
+                if (alpha != 1.0f) {
+                  float* ai_r = acc_i.data_ptr<float>() + r * H;
+                  for (int64_t h = 0; h < H; ++h) ai_r[h] *= alpha;
+                }
+                float sum = 0.0f;
+                for (int64_t i = 0; i < rows; ++i) {
+                  if (valid_b[i] && pos_b[i] < qpos) {
+                    const float s_val = rrow[i] * norm_b[i] * scale
+                        + (static_cast<float>(bias_b[i]) + static_cast<float>(adm_b[i]));
+                    const float pr = fast_expf(s_val - mi_new);
+                    wir[i] = pr;
+                    sum += pr;
+                    blk_i = true;
+                  } else {
+                    wir[i] = 0.0f;
+                  }
+                }
+                li[r] = li[r] * alpha + sum;
+                mi[r] = mi_new;
+              } else if (use_i) {
+                std::fill(wir, wir + rows, 0.0f);
+              }
+            }
+
+            if (blk_s) {
+              auto as_sub = acc_s.narrow(0, 0, bm);
+              at::addmm_out(as_sub, as_sub, ws_tile.narrow(0, 0, bm).narrow(1, 0, rows), w_mat, 1.0f, 1.0f);
+            }
+            if (blk_p) {
+              auto ap_sub = acc_p.narrow(0, 0, bm);
+              at::addmm_out(ap_sub, ap_sub, wp_tile.narrow(0, 0, bm).narrow(1, 0, rows), w_mat, 1.0f, 1.0f);
+            }
+            if (blk_i) {
+              auto ai_sub = acc_i.narrow(0, 0, bm);
+              at::addmm_out(ai_sub, ai_sub, wi_tile.narrow(0, 0, bm).narrow(1, 0, rows), n_mat, 1.0f, 1.0f);
+            }
+          }
+
+          for (int64_t r = 0; r < bm; ++r) {
+            float* dst = out + (b * Q + q0 + r) * H;
+            const float inv_s = (use_s && ls[r] > 0.0f) ? (short_gain / ls[r]) : 0.0f;
+            const float inv_p = (use_p && lp[r] > 0.0f) ? (pad_gain / lp[r]) : 0.0f;
+            const float inv_i = (use_i && li[r] > 0.0f) ? (induct_gain / li[r]) : 0.0f;
+            const float* as_r = acc_s.data_ptr<float>() + r * H;
+            const float* ap_r = acc_p.data_ptr<float>() + r * H;
+            const float* ai_r = acc_i.data_ptr<float>() + r * H;
+            for (int64_t h = 0; h < H; ++h) {
+              dst[h] = inv_s * as_r[h] + inv_p * ap_r[h] + inv_i * ai_r[h];
+            }
+          }
+        }
+      });
+      return;
+    }
+
+    // Few-query SIMD decode path: shard across 64-entry blocks (even within a
+    // single page), stream raw contiguous pointers, and fuse short + permanent
+    // value accumulation into a single bank-write load.
+    constexpr int64_t SHARD_GRANULARITY = 64;
+    const int64_t entry_blocks = (entries >= 128) ? ((entries + SHARD_GRANULARITY - 1) / SHARD_GRANULARITY) : 1;
+    const int64_t shards = std::min(
+        entry_blocks,
+        std::max<int64_t>(int64_t{1}, at::get_num_threads() / std::max<int64_t>(int64_t{1}, B * Q)));
+
+    auto sums = (shards > 1) ? torch::zeros({B * Q, shards, 3, H}, query.options()) : torch::Tensor();
+    auto stats = (shards > 1) ? torch::empty({B * Q, shards, 3, 2}, query.options()) : torch::Tensor();
+    float* sum_data = (shards > 1) ? sums.data_ptr<float>() : nullptr;
+    float* stat_data = (shards > 1) ? stats.data_ptr<float>() : nullptr;
+
+    auto worker = [&](int64_t begin, int64_t end) {
       std::vector<float> short_scores(page_size), permanent_scores(page_size);
+      std::vector<int32_t> valid_indices(page_size);
+      std::vector<float> local_num((shards == 1) ? (3 * H) : 0);
+
       for (int64_t task = begin; task < end; ++task) {
         const int64_t query_index = task / shards, shard = task % shards;
         const int64_t batch = query_index / Q, position = starts[batch] + query_index % Q;
         const float* q = queries + query_index * H;
         const float* c = cocktails + query_index * 4;
-        float* numerator = sum_data + task * 3 * H;
+        float* numerator = (shards == 1) ? local_num.data() : (sum_data + task * 3 * H);
+        if (shards == 1) std::fill(local_num.begin(), local_num.end(), 0.0f);
+
         float max_score[3] = {neg_inf, neg_inf, neg_inf};
-        float denominator[3] = {};
-        for (int64_t pi = page_count * shard / shards; pi < page_count * (shard + 1) / shards; ++pi) {
+        float denominator[3] = {0.0f, 0.0f, 0.0f};
+
+        const int64_t e_begin = (entries * shard) / shards;
+        const int64_t e_end = (entries * (shard + 1)) / shards;
+        const int64_t p_first = e_begin / page_size;
+        const int64_t p_last = (e_end + page_size - 1) / page_size;
+
+        for (int64_t pi = p_first; pi < p_last; ++pi) {
           const auto& page = pages[pi];
-          const int64_t rows = std::min(page_size, entries - pi * page_size);
+          const int64_t page_base = pi * page_size;
+          const int64_t r0 = std::max<int64_t>(int64_t{0}, e_begin - page_base);
+          const int64_t r1 = std::min<int64_t>(page_size, e_end - page_base);
+          if (r0 >= r1) continue;
+
+          const int64_t P = page.page_len;
+          const scalar_t* w_base = page.writes + batch * P * H;
+          const scalar_t* next_base = page.successors + batch * P * H;
+          const int64_t* pos_b = page.positions + batch * P;
+          const scalar_t* feat_b = page.features + batch * P * 4;
+          const float* norm_b = page.norm + batch * P;
+          const scalar_t* adm_b = page.admission + batch * P;
+          const scalar_t* bias_b = page.bias + batch * P;
+          const bool* valid_b = page.valid + batch * P;
+
           float page_max[3] = {neg_inf, neg_inf, neg_inf};
-          for (int64_t i = 0; i < rows; ++i) {
-            if (!page.valid[batch][i] || page.positions[batch][i] > position) continue;
-            const float bias = static_cast<float>(page.bias[batch][i]);
-            const float admission = static_cast<float>(page.admission[batch][i]);
-            const float short_score = prepared_dot(q, page.writes[batch][i], H)
-                                      * page.norm[batch][i] * scale + (bias + admission);
-            const float permanent_score = short_score + cocktail_gain * prepared_dot(c, page.features[batch][i], 4);
+          int64_t n_valid = 0;
+          for (int64_t i = r0; i < r1; ++i) {
+            if (!valid_b[i]) continue;
+            const int64_t pos_i = pos_b[i];
+            if (pos_i > position) continue;
+            valid_indices[n_valid++] = static_cast<int32_t>(i);
+            const float short_score = dot_mixed<float, scalar_t>(q, w_base + i * H, H)
+                                      * norm_b[i] * scale
+                                      + (static_cast<float>(bias_b[i]) + static_cast<float>(adm_b[i]));
             short_scores[i] = short_score;
-            permanent_scores[i] = permanent_score;
-            page_max[0] = std::max(page_max[0], short_score);
-            page_max[1] = std::max(page_max[1], permanent_score);
-            if (page.positions[batch][i] < position) page_max[2] = std::max(page_max[2], short_score);
+            if (use_s) page_max[0] = std::max(page_max[0], short_score);
+            if (use_p) {
+              const float perm_score = short_score + cocktail_gain * dot4_features(c, feat_b + i * 4);
+              permanent_scores[i] = perm_score;
+              page_max[1] = std::max(page_max[1], perm_score);
+            }
+            if (use_i && pos_i < position) page_max[2] = std::max(page_max[2], short_score);
           }
+          if (n_valid == 0) continue;
+
           for (int k = 0; k < 3; ++k) {
             if (gains[k] == 0.0f || page_max[k] <= max_score[k]) continue;
-            const float factor = std::exp(max_score[k] - page_max[k]);
-            for (int64_t h = 0; h < H; ++h) numerator[k * H + h] *= factor;
-            denominator[k] *= factor;
+            if (max_score[k] != neg_inf) {
+              const float factor = fast_expf(max_score[k] - page_max[k]);
+              float* num_k = numerator + k * H;
+              for (int64_t h = 0; h < H; ++h) num_k[h] *= factor;
+              denominator[k] *= factor;
+            }
             max_score[k] = page_max[k];
           }
-          for (int64_t i = 0; i < rows; ++i) {
-            if (!page.valid[batch][i] || page.positions[batch][i] > position) continue;
-            const auto w = page.writes[batch][i];
-            const auto next = page.successors[batch][i];
-            const float scores[3] = {short_scores[i], permanent_scores[i], short_scores[i]};
-            const bool older = page.positions[batch][i] < position;
-            for (int k = 0; k < 3; ++k) {
-              if (gains[k] == 0.0f || max_score[k] == neg_inf || (k == 2 && !older)) continue;
-              const float weight = std::exp(scores[k] - max_score[k]);
-              denominator[k] += weight;
-              const auto values = k == 2 ? next : w;
-              for (int64_t h = 0; h < H; ++h) numerator[k * H + h] += weight * static_cast<float>(values[h]);
+
+          const bool active_s = use_s && max_score[0] != neg_inf;
+          const bool active_p = use_p && max_score[1] != neg_inf;
+          const bool active_i = use_i && max_score[2] != neg_inf;
+          const bool same_max_si = active_s && active_i && (max_score[0] == max_score[2]);
+          float* num_s = numerator;
+          float* num_p = numerator + H;
+          float* num_i = numerator + 2 * H;
+
+          for (int64_t vi = 0; vi < n_valid; ++vi) {
+            const int64_t i = valid_indices[vi];
+            const float ws = active_s ? fast_expf(short_scores[i] - max_score[0]) : 0.0f;
+            const float wp = active_p ? fast_expf(permanent_scores[i] - max_score[1]) : 0.0f;
+            denominator[0] += ws;
+            denominator[1] += wp;
+            if (active_s && active_p) {
+              simd_axpy2_same_src_f32(num_s, ws, num_p, wp, w_base + i * H, H);
+            } else if (active_s) {
+              simd_axpy_mixed(num_s, ws, w_base + i * H, H);
+            } else if (active_p) {
+              simd_axpy_mixed(num_p, wp, w_base + i * H, H);
+            }
+            if (active_i && pos_b[i] < position) {
+              const float wi = same_max_si ? ws : fast_expf(short_scores[i] - max_score[2]);
+              denominator[2] += wi;
+              simd_axpy_mixed(num_i, wi, next_base + i * H, H);
             }
           }
         }
-        for (int k = 0; k < 3; ++k) {
-          stat_data[task * 6 + k * 2] = max_score[k];
-          stat_data[task * 6 + k * 2 + 1] = denominator[k];
+
+        if (shards == 1) {
+          float* dst = out + query_index * H;
+          const float f0 = (use_s && denominator[0] > 0.0f) ? (gains[0] / denominator[0]) : 0.0f;
+          const float f1 = (use_p && denominator[1] > 0.0f) ? (gains[1] / denominator[1]) : 0.0f;
+          const float f2 = (use_i && denominator[2] > 0.0f) ? (gains[2] / denominator[2]) : 0.0f;
+          const float* n0 = numerator;
+          const float* n1 = numerator + H;
+          const float* n2 = numerator + 2 * H;
+          for (int64_t h = 0; h < H; ++h) {
+            dst[h] = f0 * n0[h] + f1 * n1[h] + f2 * n2[h];
+          }
+        } else {
+          for (int k = 0; k < 3; ++k) {
+            stat_data[task * 6 + k * 2] = max_score[k];
+            stat_data[task * 6 + k * 2 + 1] = denominator[k];
+          }
         }
       }
-    });
-  });
+    };
 
-  at::parallel_for(0, B * Q, 1, [&](int64_t begin, int64_t end) {
-    for (int64_t q = begin; q < end; ++q) {
-      for (int k = 0; k < 3; ++k) {
-        float maximum = neg_inf;
-        for (int64_t s = 0; s < shards; ++s) maximum = std::max(maximum, stat_data[(q * shards + s) * 6 + k * 2]);
-        if (maximum == neg_inf) continue;
-        float denominator = 0.0f;
-        for (int64_t s = 0; s < shards; ++s) {
-          const int64_t index = (q * shards + s) * 6 + k * 2;
-          denominator += stat_data[index + 1] * std::exp(stat_data[index] - maximum);
+    const int64_t total_tasks = B * Q * shards;
+    if (total_tasks > 1) {
+      at::parallel_for(0, total_tasks, 1, worker);
+    } else {
+      worker(0, total_tasks);
+    }
+
+    if (shards > 1) {
+      auto reduce_fn = [&](int64_t begin, int64_t end) {
+        for (int64_t q_idx = begin; q_idx < end; ++q_idx) {
+          float* dst = out + q_idx * H;
+          for (int k = 0; k < 3; ++k) {
+            if (gains[k] == 0.0f) continue;
+            float maximum = neg_inf;
+            for (int64_t s = 0; s < shards; ++s) {
+              maximum = std::max(maximum, stat_data[(q_idx * shards + s) * 6 + k * 2]);
+            }
+            if (maximum == neg_inf) continue;
+            float denom = 0.0f;
+            for (int64_t s = 0; s < shards; ++s) {
+              const int64_t index = (q_idx * shards + s) * 6 + k * 2;
+              if (stat_data[index] != neg_inf) {
+                denom += stat_data[index + 1] * fast_expf(stat_data[index] - maximum);
+              }
+            }
+            if (denom <= 0.0f) continue;
+            for (int64_t s = 0; s < shards; ++s) {
+              const int64_t index = (q_idx * shards + s) * 6 + k * 2;
+              if (stat_data[index] == neg_inf) continue;
+              const float factor = gains[k] * fast_expf(stat_data[index] - maximum) / denom;
+              const float* num = sum_data + ((q_idx * shards + s) * 3 + k) * H;
+              for (int64_t h = 0; h < H; ++h) dst[h] += factor * num[h];
+            }
+          }
         }
-        for (int64_t s = 0; s < shards; ++s) {
-          const int64_t index = (q * shards + s) * 6 + k * 2;
-          const float factor = gains[k] * std::exp(stat_data[index] - maximum) / denominator;
-          const float* numerator = sum_data + ((q * shards + s) * 3 + k) * H;
-          for (int64_t h = 0; h < H; ++h) out[q * H + h] += factor * numerator[h];
-        }
+      };
+      if (B * Q > 1) {
+        at::parallel_for(0, B * Q, 1, reduce_fn);
+      } else {
+        reduce_fn(0, B * Q);
       }
     }
   });

@@ -54,8 +54,14 @@ class MLPRMSNorm(nn.Module):
         return (inputs.float() * scale).to(inputs.dtype) * self.weight
 
 
+def _residual_mlp(inputs: Tensor, norm: MLPRMSNorm, fc1: nn.Linear, fc2: nn.Linear) -> Tensor:
+    from .kernels.grouped_gemm import fused_relu2
+
+    return inputs + fc2(fused_relu2(fc1(norm(inputs))))
+
+
 class ResidualMLPComponent(nn.Module):
-    """Standalone copy of the canonical post-DABSN residual MLP branch."""
+    """Standalone post-DABSN residual MLP branch."""
 
     def __init__(self, dim: int, ratio: float) -> None:
         super().__init__()
@@ -71,10 +77,76 @@ class ResidualMLPComponent(nn.Module):
         nn.init.zeros_(self.fc2.weight)
 
     def forward(self, inputs: Tensor) -> Tensor:
-        from .kernels.grouped_gemm import fused_relu2
+        return _residual_mlp(inputs, self.norm, self.fc1, self.fc2)
 
-        branch = self.fc2(fused_relu2(self.fc1(self.norm(inputs))))
-        return inputs + branch
+
+class _AppendBankSlice(torch.autograd.Function):
+    """Append one chunk's rows into a preallocated growing online bank buffer.
+
+    Eliminates O(T^2 / chunk) ``torch.cat`` copies across chunks of a multi-chunk
+    online step while preserving exact logical length ``pos1`` (no scanning over
+    unused capacity) and exact O(chunk) autograd routing.
+    """
+
+    @staticmethod
+    def forward(ctx, buffer: Tensor, rows: Tensor, pos0: int, pos1: int) -> Tensor:
+        with torch.no_grad():
+            buffer[:, pos0:pos1].copy_(rows.detach().to(buffer.dtype))
+        ctx.pos0 = pos0
+        ctx.pos1 = pos1
+        ctx.rows_dtype = rows.dtype
+        return buffer.detach()[:, :pos1]
+
+    @staticmethod
+    def backward(ctx, grad: Tensor):
+        return None, grad[:, ctx.pos0 : ctx.pos1].to(ctx.rows_dtype), None, None
+
+
+def _append_growing_bank(
+    workspace: dict[str, Any],
+    carried: Mapping[str, Tensor],
+    chunk_bank: Mapping[str, Tensor],
+) -> dict[str, Tensor] | None:
+    """Append ``chunk_bank`` into a step-scoped preallocated growing bank.
+
+    Returns None when the workspace is unavailable or does not match the chunk.
+    """
+    write = chunk_bank["write"]
+    batch, steps = int(write.shape[0]), int(write.shape[1])
+    cap = int(workspace["capacity"])
+    if batch != int(workspace["batch"]):
+        return None
+    buffers: dict[str, Tensor] | None = workspace.get("buffers")
+    cur_len = int(workspace["length"])
+    if cur_len + steps > cap:
+        return None
+    if buffers is None:
+        existing = int(carried["write"].shape[1]) if carried else 0
+        if existing != cur_len:
+            return None
+        buffers = {}
+        for name in _FIXED_BANK_NAMES:
+            val = chunk_bank[name]
+            buf = val.detach().new_empty((batch, cap) + tuple(val.shape[2:]))
+            if existing > 0:
+                buf[:, :existing].copy_(carried[name].detach().to(buf.dtype))
+            buffers[name] = buf
+        workspace["buffers"] = buffers
+    elif carried and int(carried["write"].shape[1]) != cur_len:
+        return None
+
+    pos0, pos1 = cur_len, cur_len + steps
+    bank: dict[str, Tensor] = {}
+    for name in _FIXED_BANK_NAMES:
+        val = chunk_bank[name]
+        if name in ("valid", "position"):
+            with torch.no_grad():
+                buffers[name][:, pos0:pos1].copy_(val)
+            bank[name] = buffers[name][:, :pos1]
+        else:
+            bank[name] = _AppendBankSlice.apply(buffers[name], val, pos0, pos1)
+    workspace["length"] = pos1
+    return bank
 
 
 class _WriteBankRows(torch.autograd.Function):
@@ -228,10 +300,15 @@ class DABSNBlock(nn.Module):
         )
         resolved_capacity = capacity_config(capacity)
         self.capacity_config = resolved_capacity
+        self.capacity_behind = resolved_capacity is not None and resolved_capacity.placement == "behind"
         self.capacity_module = (
             None
             if resolved_capacity is None
-            else DABSNCapacitySubsystem(input_dim, state_dim, resolved_capacity)
+            else DABSNCapacitySubsystem(
+                hidden_dim if self.capacity_behind else input_dim,
+                hidden_dim if self.capacity_behind else state_dim,
+                resolved_capacity,
+            )
         )
         self.state_to_hidden = (
             nn.Identity() if state_dim == hidden_dim else nn.Linear(state_dim, hidden_dim)
@@ -279,10 +356,19 @@ class DABSNBlock(nn.Module):
         if self.mlp_fc2 is None:
             return hidden
         assert self.mlp_fc1 is not None and self.mlp_norm is not None
-        from .kernels.grouped_gemm import fused_relu2
+        return _residual_mlp(hidden, self.mlp_norm, self.mlp_fc1, self.mlp_fc2)
 
-        branch = self.mlp_fc2(fused_relu2(self.mlp_fc1(self.mlp_norm(hidden))))
-        return hidden + branch
+    def _merge_world(self, inputs, fused, initial_features=None, *, carry=False):
+        """Merge Capacity once, on the configured side of projection and residual."""
+        capacity = self.capacity_module
+        if capacity is None:
+            return self._finish_block(inputs, self.state_to_hidden(fused)), None
+        source = self._finish_block(inputs, self.state_to_hidden(fused)) if self.capacity_behind else inputs
+        result = capacity(source, initial_features=initial_features, return_state=carry)
+        contribution, state = result if carry else (result, None)
+        if self.capacity_behind:
+            return source + contribution, state
+        return self._finish_block(inputs, self.state_to_hidden(fused + contribution)), state
 
     def _resolve_block_chunk_t(self, inputs: Tensor) -> int:
         """Decide the time-chunk width for the core scan.
@@ -424,10 +510,7 @@ class DABSNBlock(nn.Module):
             field_shape=None,
         )
         fused_state = y + self.read_gain * read
-        if self.capacity_module is not None:
-            fused_state = fused_state + self.capacity_module.forward_sequence(inputs)
-        dabsn_output = self.state_to_hidden(fused_state)
-        output = self._finish_block(inputs, dabsn_output)
+        output, _ = self._merge_world(inputs, fused_state)
         compiling = torch.compiler.is_compiling()
         fake_tensor = not compiling and is_fake(inputs)
         trace_enabled = (
@@ -481,9 +564,7 @@ class DABSNBlock(nn.Module):
             OnlineLongReadFrame,
         )
 
-        validate_training_architecture(
-            "online", self.capacity_config, mlp_ratio=self.mlp_ratio, moe=None,
-        )
+        self.validate_online()
         if not isinstance(layer_state, OnlineLayerState):
             raise TypeError("forward_world_online requires OnlineLayerState")
         core_frame = OnlineCoreFrame(layer_state.core_eligibility)
@@ -523,14 +604,25 @@ class DABSNBlock(nn.Module):
                 bank = _fixed_online_bank(layer_state.read_bank, chunk_bank, old_counts,
                                           int(capacity))
             else:
-                bank = (
-                    chunk_bank
-                    if not layer_state.read_bank
-                    else {
-                        name: torch.cat((layer_state.read_bank[name], value), dim=1)
-                        for name, value in chunk_bank.items()
-                    }
-                )
+                growing = None
+                if write.is_cuda and not torch.compiler.is_compiling() and not _stream_is_capturing():
+                    from .kernels.core_persistent import _ONLINE_OPERANDS
+                    scope = _ONLINE_OPERANDS.get()
+                    if scope is not None:
+                        ws = scope.get("growing_bank")
+                        if ws is not None:
+                            growing = _append_growing_bank(ws, layer_state.read_bank, chunk_bank)
+                if growing is not None:
+                    bank = growing
+                else:
+                    bank = (
+                        chunk_bank
+                        if not layer_state.read_bank
+                        else {
+                            name: torch.cat((layer_state.read_bank[name], value), dim=1)
+                            for name, value in chunk_bank.items()
+                        }
+                    )
 
             def widen(name: str) -> Tensor:
                 return bank[f"{name}_mean"].unsqueeze(-1).expand(-1, -1, self.state_dim)
@@ -561,6 +653,7 @@ class DABSNBlock(nn.Module):
                 long_eligibility_state=layer_state.long_eligibility,
                 online_long_frame=long_frame,
                 _static_bank_width=bool(capacity),
+                _appended_write_tail=bool(layer_state.read_bank) and not capacity,
                 # Only the current chunk's bank rows carry gradient; carried
                 # rows are detached (fixed bank: slots from old_counts; growing
                 # bank: the appended tail).
@@ -616,15 +709,57 @@ class DABSNBlock(nn.Module):
     def capacity_routing_health(self, inputs: Tensor) -> dict[str, object] | None:
         if self.capacity_module is None:
             return None
+        if self.capacity_behind:
+            raise ValueError("call capacity_module.routing_health on the completed Block output")
         return self.capacity_module.routing_health(inputs)
 
     def forward_online(self, inputs: Tensor, layer_state):
         return self.forward_world_online(inputs, layer_state)
 
-    def forward(self, inputs: Tensor, *, _online_state=None):
+    def validate_online(self) -> None:
+        validate_training_architecture(
+            "online", self.capacity_config, mlp_ratio=self.mlp_ratio, moe=None,
+        )
+
+    def forward_sequence_online(self, inputs: Tensor, temporal_state, *, with_terms=False):
+        return self(inputs, temporal_state=temporal_state, with_terms=with_terms)
+
+    def forward(self, inputs: Tensor, *, _online_state=None, temporal_state=None, with_terms=False):
+        if temporal_state is not None:
+            if _online_state is not None:
+                raise ValueError("pass only one online state")
+            return self._online_chunk(inputs, temporal_state, with_terms=with_terms)
         if _online_state is not None:
             return self.forward_online(inputs, _online_state)
-        return self.forward_mlp(self.forward_world(inputs))
+        hidden = self.forward_mlp(self.forward_world(inputs))
+        return ComponentOutput(hidden) if with_terms else hidden
+
+    def _online_chunk(self, inputs, temporal_state, *, with_terms):
+        from .temporal_credit import OnlineTemporalState
+
+        if not isinstance(temporal_state, OnlineTemporalState):
+            raise TypeError("forward_online requires OnlineTemporalState")
+        if temporal_state.active_frames:
+            raise RuntimeError("previous online chunk still has pending replay")
+        if inputs.dim() != 3:
+            raise ValueError("online backbone chunks currently require [B,T,H] inputs")
+        if len(temporal_state.layers) != 1:
+            raise ValueError("online temporal state must contain one DABSN layer")
+        hidden, next_layer, frames = self.forward_online(inputs, temporal_state.layers[0])
+        pending = OnlineTemporalState(
+            layers=(next_layer,),
+            stream_policy=temporal_state.stream_policy,
+            stream_ids=temporal_state.stream_ids,
+            pending_reset_mask=torch.zeros_like(temporal_state.pending_reset_mask),
+            chunk_position=temporal_state.chunk_position + 1,
+            accumulation_position=temporal_state.accumulation_position,
+            temporal_chunk_size=temporal_state.temporal_chunk_size,
+            eligibility_batch_mode=temporal_state.eligibility_batch_mode,
+            eligibility_lane_group_size=temporal_state.eligibility_lane_group_size,
+            active_frames=tuple(frames),
+            schema_version=temporal_state.schema_version,
+        )
+        return (ComponentOutput(hidden) if with_terms else hidden), pending
 
 
 class DABSNBackbone(nn.Module):
@@ -713,32 +848,8 @@ class DABSNBackbone(nn.Module):
     def forward_online(self, inputs: Tensor, temporal_state, *, with_terms: bool = False):
         """Run one bounded chunk with explicit per-layer online state."""
 
-        from .temporal_credit import OnlineTemporalState
-
-        if not isinstance(temporal_state, OnlineTemporalState):
-            raise TypeError("forward_online requires OnlineTemporalState")
-        if temporal_state.active_frames:
-            raise RuntimeError("previous online chunk still has pending replay")
-        if inputs.dim() != 3:
-            raise ValueError("online backbone chunks currently require [B,T,H] inputs")
         self.validate_online()
-        if len(temporal_state.layers) != 1:
-            raise ValueError("online temporal state must contain one DABSN layer")
-        hidden, next_layer, frames = self.layer(inputs, _online_state=temporal_state.layers[0])
-        pending = OnlineTemporalState(
-            layers=(next_layer,),
-            stream_policy=temporal_state.stream_policy,
-            stream_ids=temporal_state.stream_ids,
-            pending_reset_mask=torch.zeros_like(temporal_state.pending_reset_mask),
-            chunk_position=temporal_state.chunk_position + 1,
-            accumulation_position=temporal_state.accumulation_position,
-            temporal_chunk_size=temporal_state.temporal_chunk_size,
-            eligibility_batch_mode=temporal_state.eligibility_batch_mode,
-            eligibility_lane_group_size=temporal_state.eligibility_lane_group_size,
-            active_frames=tuple(frames),
-            schema_version=temporal_state.schema_version,
-        )
-        return (ComponentOutput(hidden) if with_terms else hidden), pending
+        return self.layer(inputs, temporal_state=temporal_state, with_terms=with_terms)
 
     def validate_online(self) -> None:
         validate_training_architecture(
@@ -1007,6 +1118,20 @@ class DABSNSequenceLM(nn.Module):
 
     is_dabsn_sequence_lm = True
     backbone: DABSNBackbone
+
+    def save_pretrained(self, directory: str | os.PathLike) -> None:
+        """Export a local config and self-describing weights without replacing files."""
+        from .checkpoint import _save_pretrained
+
+        _save_pretrained(self, directory)
+
+    @classmethod
+    def from_pretrained(cls, path: str | os.PathLike, *, map_location=None,
+                        trusted_providers=()) -> DABSNSequenceLM:
+        """Load a local directory or an existing DABSN SafeTensors file."""
+        from .checkpoint import _load_pretrained
+
+        return _load_pretrained(path, map_location=map_location, trusted_providers=trusted_providers)
 
     def __init__(
         self,

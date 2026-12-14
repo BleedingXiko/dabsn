@@ -18,6 +18,194 @@ import torch.nn.functional as F
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
+@pytest.mark.parametrize("h", [63, 257, 2048, 8192])
+@pytest.mark.parametrize("choice", ["four", "eight"])
+def test_bank_row_vjp(monkeypatch, h, choice):
+    from dabsn.kernels import autotune, read_chunk_glue as glue, read_chunked as rc
+
+    monkeypatch.setattr(autotune, "choose", lambda *_: choice)
+    x = torch.randn(2, 7, h + 1, device="cuda")[..., :h]
+    w = torch.randn(2, 19, h, device="cuda")
+    x[:, 0] = 0
+    w[:, 13] = 0
+    rows = torch.arange(19, device="cuda").repeat(2, 1)[:, 12:]
+    dq, dk, dv = torch.randn(3, 2, 7, h, device="cuda")
+    expected = rc._normalize_backward(x, dq), rc._normalize_backward(w[:, 12:], dk) + dv
+    got = glue.bank_row_vjp(x, dq, w, rows, dk, dv, lambda: pytest.fail("fallback"))
+    torch.testing.assert_close(got, expected, atol=2e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize("h", [63, 257, 5120])
+def test_fused_scatter_tail(monkeypatch, h):
+    from dabsn.kernels import autotune, read_chunk_glue as glue
+    monkeypatch.setattr(autotune, "choose", lambda *_: "fused")
+    rows = torch.tensor([[0, 90, 91, 92, 92, 95, 96], [1, 5, 91, 94, 95, 96, 96]],
+                        device="cuda")[:, 1:]
+    key, nxt = torch.randn(2, 2, 6, h, device="cuda")
+    ref = key.new_zeros((2, 97, h))
+    ref.scatter_add_(1, rows[..., None].expand_as(key), key)
+    ref.scatter_add_(1, (rows + 1).clamp_max(96)[..., None].expand_as(key), nxt)
+    got = glue.scatter_tail(rows, key, nxt, 97, 5, lambda: pytest.fail("fallback"))
+    torch.testing.assert_close(got, ref[:, -5:], atol=2e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize("amp", [False, True])
+@pytest.mark.parametrize("budget", ["4096", "1048576"])
+def test_appended_write_cuda(monkeypatch, amp, budget):
+    from dabsn.kernels import read_chunked as rc
+
+    monkeypatch.setenv("DABSN_READ_CHUNK_SCORES", budget)
+    monkeypatch.setenv("DABSN_READ_CHUNK_MIN_ROWS", "4")
+    torch.manual_seed(41)
+    b, t, n, h = 3, 17, 513, 64
+    def leaf(*shape):
+        return torch.randn(*shape, device="cuda", requires_grad=True)
+
+    x, tail, history = leaf(b, t, h), leaf(b, t, h), leaf(b, n - t, h).detach()
+    cq, ck, kb, scal = leaf(b, t, 4), leaf(b, n, 4), leaf(b, n), leaf(5)
+    order = torch.arange(n, device="cuda").expand(b, -1).contiguous()
+    valid = order < torch.tensor([n, n - 3, n - t], device="cuda")[:, None]
+    up = torch.randn_like(x)
+
+    def evaluate(compact):
+        with torch.autocast("cuda", dtype=torch.bfloat16 if torch.cuda.is_bf16_supported()
+                            else torch.float16, enabled=amp):
+            y = rc.admitted_three_way_read_chunked_bank(
+                x, torch.cat((history, tail), 1), cq, ck, kb, scal[0], order, order - (n - t),
+                valid, short_gain=scal[1], pad_gain=scal[2], induct_gain=scal[3],
+                cocktail_gain=scal[4], grad_from_chunk=True,
+                appended_write=tail if compact else None)
+        return y, torch.autograd.grad(y, (x, tail, cq, ck, kb, scal), up)
+
+    torch.testing.assert_close(evaluate(True), evaluate(False), atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("budget", ["1048576", "10000", "4096"])
+def test_bank_backward_uses_forward_bounds(monkeypatch, partial, budget):
+    from dabsn.kernels import read_chunked as rc
+
+    monkeypatch.setenv("DABSN_READ_CHUNK_SCORES", budget)
+    monkeypatch.setenv("DABSN_READ_CHUNK_MIN_ROWS", "4")
+    torch.manual_seed(37)
+    b, t, n, h = 3, 17, 513, 64
+    def leaf(*shape):
+        return torch.randn(*shape, device="cuda", requires_grad=True)
+
+    x, w = leaf(b, t, h), leaf(b, n, h)
+    cq, ck, kb, scal = leaf(b, t, 4), leaf(b, n, 4), leaf(b, n), leaf(5)
+    order = torch.arange(n, device="cuda").expand(b, -1).contiguous()
+    pos = order - (n - t)
+    valid = order < torch.tensor([n - 2, n - 3, n - 4], device="cuda")[:, None]
+    upstream = torch.randn_like(x)
+    inputs = (x, w, cq, ck, kb, scal)
+
+    def evaluate(check_backward=False):
+        y = rc.admitted_three_way_read_chunked_bank(
+            x, w, cq, ck, kb, scal[0], order, pos, valid, short_gain=scal[1],
+            pad_gain=scal[2], induct_gain=scal[3], cocktail_gain=scal[4],
+            grad_from_chunk=partial)
+        if check_backward:
+            monkeypatch.setattr(torch, "searchsorted", unexpected_scan)
+        return y, torch.autograd.grad(y, inputs, upstream)
+
+    with monkeypatch.context() as control:
+        # The same visible width, with backward left to discover its own bounds.
+        control.setattr(rc, "_bank_tile_plan", lambda *_: (n - 2, None))
+        expected = evaluate()
+
+    def unexpected_scan(*args, **kwargs):
+        raise AssertionError("unexpected second visibility search")
+
+    torch.testing.assert_close(evaluate(True), expected, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("n", [128, 193, 256])
+@pytest.mark.parametrize("choice", ["single", "double"])
+def test_read_tile_against_double_precision(monkeypatch, n, choice):
+    from dabsn.kernels import autotune, read_chunk_glue as glue
+
+    torch.manual_seed(123)
+    b, r = 4, 4096
+    def rand(*shape):
+        return torch.randn(b, *shape, device="cuda")
+    raw, u, un = (rand(r, n) for _ in range(3))
+    pos = torch.arange(n, device="cuda", dtype=torch.int32).repeat(b, 1)
+    pos[:, -1] = 1 << 30
+    kb, cq, ck, scal = rand(n), rand(r, 4), rand(n, 4), rand(5)[0]
+    qs, ks = rand(r), rand(n)
+    scale, sg, pg, ig, cg = scal.double()
+    norm = raw.double() * qs.double().unsqueeze(2) * ks.double().unsqueeze(1)
+    score = norm * scale + kb.double().unsqueeze(1)
+    cc = cq.double() @ ck.double().transpose(1, 2)
+    t = torch.arange(r, device="cuda")[None, :, None]
+    def weights(x, allowed):
+        return x.masked_fill(~allowed, -torch.inf).softmax(-1).nan_to_num()
+    ws = weights(score, pos[:, None] <= t)
+    wp = weights(score + cg * cc, pos[:, None] <= t)
+    wi = weights(score, pos[:, None] < t)
+    es, ep, ei = ((w * v).sum(-1) for w, v in ((ws, u), (wp, u), (wi, un)))
+    gp = pg * wp * (u - ep.unsqueeze(2))
+    g = sg * ws * (u - es.unsqueeze(2)) + gp + ig * wi * (un - ei.unsqueeze(2))
+    rows = torch.cat((torch.stack((es, ep, ei, (g * norm).sum(-1), (gp * cc).sum(-1)), 1),
+                      (cg * (gp @ ck.double())).transpose(1, 2)), 1)
+    expected = (g * ks[:, None], g * qs[:, :, None], sg * ws + pg * wp, ig * wi,
+                rows, g.sum(1), (g * norm).sum(1), gp.transpose(1, 2) @ cq.double())
+    monkeypatch.setattr(glue, "_tiles", lambda *_: (16, 128, 1))
+    def select(key, device, candidates):
+        assert key[0] == ("read_wide_single" if n > 128 else "read_single_tile")
+        assert choice in candidates
+        return choice
+    monkeypatch.setattr(autotune, "choose", select)
+    args = (kb, cq, ck, pos, scal)
+    lse = glue.forward_glue(raw, *args, 0, r, True, qs=qs, ks=ks)[2]
+    actual = glue.backward_glue(raw, u, un, *args, lse, 0, r, True, qs=qs, ks=ks)
+    errors = [float((a.double()-z).abs().max()/z.abs().max().clamp_min(1.0))
+              for a, z in zip(actual, expected)]
+    print(choice, errors)
+    assert max(errors) < 1e-5
+
+
+@pytest.mark.parametrize("seq", [True, False])
+@pytest.mark.parametrize("norms", [True, False])
+def test_single_tile_glue_cuda(seq, norms, monkeypatch):
+    from dabsn.kernels import autotune, read_chunk_glue as glue
+    torch.manual_seed(73)
+    b, r, n = 2, 13, 67
+    def rand(*shape):
+        return torch.randn(b, *shape, device="cuda")
+    raw, u, un = (rand(r, n) for _ in range(3))
+    pos = torch.arange(n, device="cuda", dtype=torch.int32).repeat(b, 1)
+    pos[0].fill_(1 << 30)
+    args = (rand(n), rand(r, 4), rand(n, 4), pos, rand(5)[0])
+    scales = dict(qs=rand(r), ks=rand(n)) if norms else {}
+    def run(choice):
+        monkeypatch.setattr(autotune, "choose", lambda *_: choice)
+        f = glue.forward_glue(raw, *args, 0, r, seq, **scales)
+        return f, glue.backward_glue(raw, u, un, *args, f[-1], 0, r, seq, **scales)
+    torch.testing.assert_close(run("single"), run("double"), atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("h", [127, 512, 4096, 8192])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_normalized_bank_gather(h, dtype, monkeypatch):
+    from dabsn.kernels.read_chunked import _bank_operands
+
+    torch.manual_seed(73)
+    x = torch.randn(2, 5, h, device="cuda")
+    w = torch.randn(2, 21, h, device="cuda")
+    w[:, 3].zero_()
+    idx = torch.tensor([[3, 5, 5, 20], [7, 3, 0, 19]], device="cuda")
+    ck = torch.randn(2, 21, 4, device="cuda")
+    kb = torch.randn(2, 21, device="cuda")
+    monkeypatch.setenv("DABSN_READ_CHUNK_GATHER", "0")
+    ref = _bank_operands(x, w, ck, kb, idx, dtype)
+    monkeypatch.delenv("DABSN_READ_CHUNK_GATHER")
+    got = _bank_operands(x, w, ck, kb, idx, dtype)
+    for i, (a, b) in enumerate(zip(got, ref)):
+        torch.testing.assert_close(a, b, rtol=torch.finfo(dtype).eps if i == 1 else 0, atol=0)
+
+
 @pytest.fixture(autouse=True)
 def _ieee():
     previous = torch.get_float32_matmul_precision()
@@ -250,6 +438,30 @@ def test_fused_glue_matches_torch_glue(mode, autocast, scores, spans, monkeypatc
             torch.testing.assert_close(a.float(), b.float(), **tol, msg=f"grad {index}")
 
 
+@pytest.mark.parametrize("mode", ["seq", "field"])
+@pytest.mark.parametrize("autocast", [False, True])
+def test_long_tile_read_gradients(monkeypatch, mode, autocast):
+    from dabsn.kernels import autotune, read_chunk_glue as glue
+    b, t, h = 4, 1025, 64
+    tensors = (*_inputs(b, t, h, seed=7), mode)
+    up = torch.randn(b, t, h, generator=torch.Generator().manual_seed(8)).cuda()
+    monkeypatch.setenv("DABSN_READ_CHUNK_GLUE", "1")
+    monkeypatch.setenv("DABSN_READ_CHUNK_SCORES", "8388608")
+    monkeypatch.setattr(glue, "_tiles", lambda *_: (16, 128, 1))
+    seen = set()
+    def choose(key, *_):
+        if key[0] == "read_long_tile":
+            seen.add(key[1])
+            return "alt"
+        return None
+    ref = _run(_chunked, tensors, up, autocast)
+    monkeypatch.setattr(autotune, "choose", choose)
+    actual = _run(_chunked, tensors, up, autocast)
+    assert seen == {"forward", "backward"}
+    tol = dict(atol=2e-2, rtol=2e-2) if autocast else dict(atol=2e-6, rtol=2e-5)
+    torch.testing.assert_close(actual, ref, **tol)
+
+
 def test_fused_glue_negative_control(monkeypatch):
     """Breaking the fused glue's masks (field rows read causally)
     must be caught by the same comparison."""
@@ -327,11 +539,15 @@ def test_decode_read_matches_chunked_bank(B, Q, N, H, autocast, monkeypatch):
     assert float((bad - ref).abs().max()) > 5 * tol["atol"]
 
 
-def test_cuda_admitted_order_preserves_every_mask_and_position():
+@pytest.mark.parametrize("length", [1, 257, 4099, 16384, 32769])
+@pytest.mark.parametrize("choice", ["prefix", "single", "sort"])
+def test_cuda_admitted_order_preserves_every_mask_and_position(monkeypatch, length, choice):
+    from dabsn.kernels import autotune
     from dabsn.kernels.read_chunk_glue import admitted_order
 
     generator = torch.Generator(device="cuda").manual_seed(58)
-    member = torch.rand((5, 4099), device="cuda", generator=generator) < 0.11
+    monkeypatch.setattr(autotune, "choose", lambda *_: choice)
+    member = torch.rand((5, length), device="cuda", generator=generator) < 0.11
     member[0].fill_(False)
     member[1].fill_(True)
     member[2, 0] = True
@@ -342,19 +558,20 @@ def test_cuda_admitted_order_preserves_every_mask_and_position():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_cuda_fused_read_gather_uses_raw_norms_and_clamps_successor(dtype):
+@pytest.mark.parametrize("hidden", [129, 8192])
+def test_cuda_fused_read_gather_uses_raw_norms_and_clamps_successor(dtype, hidden):
     from dabsn.kernels.read_chunk_glue import gather_read_rows
     from dabsn.kernels.read_chunked import _inverse_norms
 
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("BF16 CUDA required")
-    w = torch.randn(2, 77, 129, device="cuda")
+    w = torch.randn(2, 77, hidden, device="cuda")
     w[:, 4].zero_()
     idx = torch.tensor([[42, 4, 76, 1], [0, 9, 4, 76]], device="cuda")
     cock = torch.randn(2, 77, 4, device="cuda")
     bias = torch.randn(2, 77, device="cuda")
     key, nxt, ks, kc, ck, kb = gather_read_rows(w, idx, cock, bias, dtype, norms=True)
-    rows = idx.unsqueeze(-1).expand(-1, -1, 129)
+    rows = idx.unsqueeze(-1).expand(-1, -1, hidden)
     raw = w.gather(1, rows)
     torch.testing.assert_close(key, raw.to(dtype), atol=0, rtol=0)
     torch.testing.assert_close(nxt, w.gather(1, (rows + 1).clamp_max(76)).to(dtype), atol=0, rtol=0)

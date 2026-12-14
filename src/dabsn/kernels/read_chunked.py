@@ -25,6 +25,7 @@ untouched -- this only reads the bank admission builds.
 from __future__ import annotations
 
 import os
+from typing import List, Optional
 
 import torch
 import torch.nn.functional as F
@@ -70,7 +71,8 @@ def _blocks(batch: int, rows: int, bank: int) -> tuple[int, int]:
 
 
 def _block_ranges(batch: int, rows: int, bank: int, pos: Tensor | None = None,
-                  seq: bool = False, grad_from_chunk: bool = False, trimmed: bool = False):
+                  seq: bool = False, grad_from_chunk: bool = False, trimmed: bool = False,
+                  bank_plan=None):
     """Blocks (b0, b1, t0, t1, n_hi): lanes b0:b1, query rows t0:t1, and the bank
     columns 0:n_hi that any of those rows can see.
 
@@ -80,6 +82,18 @@ def _block_ranges(batch: int, rows: int, bank: int, pos: Tensor | None = None,
     see has zero weight. While a CUDA graph is capturing, every block takes the
     full width. ``trimmed``: the caller already cut the bank to the last entry
     any row can see, so a single block's bound is the whole width (no sync)."""
+    if bank_plan is not None:
+        lanes, step = bank_plan[:2]
+        cursor = 2
+        for b0 in range(0, batch, lanes):
+            for t0 in range(0, rows, step):
+                hi, lo = bank_plan[cursor:cursor + 2]
+                cursor += 2
+                if not 0 <= lo <= hi <= bank:
+                    raise ValueError("invalid bank tile bounds")
+                yield (b0, min(batch, b0 + lanes), t0, min(rows, t0 + step),
+                       hi, lo if grad_from_chunk else 0)
+        return
     lanes, step = _blocks(batch, rows, bank)
     starts = [(b0, t0) for b0 in range(0, batch, lanes) for t0 in range(0, rows, step)]
     bounds = None
@@ -122,6 +136,20 @@ _EXPLICIT = ("DABSN_READ_CHUNKED_MIN_H", "DABSN_READ_CHUNKED16_MIN_H", "DABSN_RE
              "DABSN_READ_DECODE16_MAX_LANE_ROWS")
 _MIN_CHUNKED_PAIRS = 1 << 20
 
+# Limit speculative work, not the actual read. Estimate a fully admitted
+# score pass, charging a repeat per 256 output columns for wide flash tiles.
+# This is a scheduling proxy, not a kernel tile setting or a time guarantee.
+# Budget: one lane of 8192 x 8192 at width 2048. The 32768 x 32768,
+# H=3904 probe costs 61 times that even before backward and timing repeats.
+_MAX_READ_PROBE_WORK = 1 << 40
+
+
+def _read_probe_fits(batch: int, rows: int, entries: int, width: int,
+                     tile_width: int = 256) -> bool:
+    """Bound speculative work before the first launch, including nested Flash tuning."""
+    repeats = (width + tile_width - 1) // tile_width
+    return batch * rows * entries * width * repeats <= _MAX_READ_PROBE_WORK
+
 
 def _merge_write_enabled(w: Tensor) -> bool:
     setting = os.environ.get("DABSN_READ_MERGE_WRITE_GRAD", "auto")
@@ -131,7 +159,7 @@ def _merge_write_enabled(w: Tensor) -> bool:
 
 
 def _measured_route(query: Tensor, bank_keys: Tensor, abi: str,
-                    geometry: str | None = None) -> bool | None:
+                    geometry: str | None = None, partial: bool = False) -> bool | None:
     """Autotuned choice between the fused flash read and the chunked read for
     this shape bucket (``kernels.autotune``); None when not measurable/cached
     or when explicit route thresholds are set."""
@@ -162,16 +190,29 @@ def _measured_route(query: Tensor, bank_keys: Tensor, abi: str,
     if version and os.environ.get("DABSN_READ_CPP_PREPARE") == "1":
         version += "-native-query"
     mode = "field" if abi == "token" and geometry in ("field", "hybrid") else "seq"
-    key = (f"read{version}|{abi}|{mode}|grad{int(grad)}|{prec}|H{H}|B{autotune.bucket(B)}"
-           f"|T{autotune.bucket(T)}|N{autotune.bucket(N)}")
+    partial = partial and abi == "bank" and grad
+    key = (f"read_v5_{version}|{abi}|{mode}|grad{int(grad)}|partial{int(partial)}|{prec}|H{H}|B{B}"
+           f"|T{autotune.bucket(T)}|N{autotune.bucket(N)}"
+           f"|spans={os.environ.get('DABSN_READ_FUSED_SPANS', 'auto')}"
+           f"|gather={os.environ.get('DABSN_READ_CHUNK_GATHER', 'auto')}"
+           f"|fc={os.environ.get('DABSN_READ_FLASH_BACKEND', os.environ.get('DABSN_READ_FLASH_CUDA', '1'))}")
     device = query.device
     hit = autotune.cached(key, device)
     if hit is None and autotune.measurable(device):
-        hit = autotune.choose(key, device, _read_candidates(B, T, N, H, abi, grad, op, device, mode))
+        # Check before even allocating synthetic inputs. Returning None
+        # delegates to the existing precision/shape rules without caching
+        # an unmeasured winner or disabling tuning for other shapes.
+        if not _read_probe_fits(B, T, N, H):
+            return None
+        try:
+            candidates = _read_candidates(B, T, N, H, abi, grad, op, device, partial, mode)
+        except torch.cuda.OutOfMemoryError:
+            return None
+        hit = autotune.choose(key, device, candidates)
     return None if hit is None else hit == "chunked"
 
 
-def _read_candidates(B, T, N, H, abi, grad, op, device, mode):
+def _read_candidates(B, T, N, H, abi, grad, op, device, partial, mode):
     """Synthetic inputs at this shape (all entries admitted: the read's worst
     case) and a runner per backend (forward, plus backward when ``grad``)."""
     g = torch.Generator(device=device).manual_seed(0)
@@ -186,7 +227,9 @@ def _read_candidates(B, T, N, H, abi, grad, op, device, mode):
                  induct_gain=torch.tensor([0.3], device=device),
                  cocktail_gain=torch.tensor([0.9], device=device))
     scale = torch.tensor([4.0], device=device)
-    ctx = ((lambda: torch.autocast("cuda", dtype=op)) if op is not None
+    # The candidate leaves are disposable. Do not keep their casts in
+    # the enclosing training forward's autocast cache.
+    ctx = ((lambda: torch.autocast("cuda", dtype=op, cache_enabled=False)) if op is not None
            else (lambda: torch.autocast("cuda", enabled=False)))
 
     def runner(fn, leaves):
@@ -206,12 +249,13 @@ def _read_candidates(B, T, N, H, abi, grad, op, device, mode):
         kba = make(B, N)
         idx = torch.arange(N, device=device).expand(B, N).contiguous()
         pos = idx - (N - T)
+        rowlo = torch.full((B,), max(0, N - T), device=device, dtype=torch.int32) if partial else None
         valid = torch.ones(B, N, dtype=torch.bool, device=device)
         return {
             "flash": runner(lambda x_, w_: admitted_three_way_read_bank(
-                x_, w_, cq, ck, kba, scale, idx, pos, valid, **gains), [x, w]),
+                x_, w_, cq, ck, kba, scale, idx, pos, valid, grad_rows_from=rowlo, **gains), [x, w]),
             "chunked": runner(lambda x_, w_: admitted_three_way_read_chunked_bank(
-                x_, w_, cq, ck, kba, scale, idx, pos, valid, **gains), [x, w]),
+                x_, w_, cq, ck, kba, scale, idx, pos, valid, grad_from_chunk=partial, **gains), [x, w]),
         }
     from .read_flash import admitted_three_way_read_tokens
 
@@ -243,7 +287,7 @@ def _read_candidates(B, T, N, H, abi, grad, op, device, mode):
 
 
 def chunked_read_supported(query: Tensor, bank_keys: Tensor, abi: str = "token",
-                           *, geometry: str | None = None) -> bool:
+                           *, geometry: str | None = None, partial: bool = False) -> bool:
     """FP32 operands, CUDA, wide H (precision-dependent) and enough pairs."""
     if os.environ.get("DABSN_READ_CHUNKED", "1") != "1":
         return False
@@ -261,7 +305,12 @@ def chunked_read_supported(query: Tensor, bank_keys: Tensor, abi: str = "token",
             return False
     if op is not None and os.environ.get("DABSN_READ_CHUNKED16", "1") != "1":
         return False
-    measured = _measured_route(query, bank_keys, abi, geometry)
+    if not torch.compiler.is_compiling():
+        from .selection import manual
+        selected = manual("read")
+        if selected is not None:
+            return selected == "chunked"
+    measured = _measured_route(query, bank_keys, abi, geometry, partial)
     if measured is not None:
         return measured
     H = int(query.shape[-1])
@@ -428,7 +477,7 @@ def _workspace_tile(buffer, shape, like, dtype):
 
 
 def _chunked_forward(q, k, v, vn, cq, ck, kb, pos, scal, seq: bool, op, trimmed: bool = False,
-                     norms=None):
+                     norms=None, bank_plan=None):
     """``norms``: optional (query inverse norms [B, T], key inverse norms
     [B, N]) for raw (unnormalized) ``q``/``k`` rows -- the scores are then
     ``(q . k) / (|q| |k|)``, F.normalize folded into the score block."""
@@ -439,7 +488,7 @@ def _chunked_forward(q, k, v, vn, cq, ck, kb, pos, scal, seq: bool, op, trimmed:
     out = torch.empty_like(q)
     lse = torch.empty((B, 3, T), device=q.device, dtype=acc_dtype)
     fused = _glue(q, kb, cq, ck, scal)
-    reuse = fused and os.environ.get("DABSN_READ_CHUNK_WORKSPACE", "0") == "1"
+    reuse = fused and os.environ.get("DABSN_READ_CHUNK_WORKSPACE", "1") != "0"
     scores = weights_sp = weights_i = None
     if op is not None:
         q_op = q if q.dtype == op else q.to(op)
@@ -448,7 +497,8 @@ def _chunked_forward(q, k, v, vn, cq, ck, kb, pos, scal, seq: bool, op, trimmed:
         vn_op = vn if vn.dtype == op else vn.to(op)
     else:
         q_op, k_op, v_op, vn_op = q, k, v, vn
-    for b0, b1, t0, t1, n_hi, _ in _block_ranges(B, T, N, pos, seq, trimmed=trimmed):
+    for b0, b1, t0, t1, n_hi, _ in _block_ranges(
+            B, T, N, pos, seq, trimmed=trimmed, bank_plan=bank_plan):
         bs, cs = slice(b0, b1), slice(0, n_hi)
         raw = wsp_out = wi_out = None
         if reuse:
@@ -489,7 +539,7 @@ def _chunked_forward(q, k, v, vn, cq, ck, kb, pos, scal, seq: bool, op, trimmed:
 
 def _chunked_backward(q, k, v, vn, cq, ck, kb, pos, scal, lse, seq: bool, op, dout,
                       grad_from_chunk: bool = False, raw_rows=None, trimmed: bool = False,
-                      defer_key_scale: bool = False):
+                      defer_key_scale: bool = False, bank_plan=None):
     """Gradients w.r.t. (normalized q, normalized k, v, vn, cq, ck, kb, scal).
 
     ``grad_from_chunk``: key/value/next-value gradients only for columns from
@@ -508,27 +558,29 @@ def _chunked_backward(q, k, v, vn, cq, ck, kb, pos, scal, lse, seq: bool, op, do
     dout = dout.to(q.dtype).contiguous()
     dq = torch.empty((B, T, H), device=q.device, dtype=acc_dtype)
     dcq = torch.empty_like(cq)
-    blocks = list(_block_ranges(B, T, N, pos, seq, grad_from_chunk, trimmed))
+    blocks = list(_block_ranges(B, T, N, pos, seq, grad_from_chunk, trimmed, bank_plan))
     # One query tile per lane can write every gradient row directly. Split
     # tiles and cropped banks need zeroes for accumulation or unused rows.
-    overwrite = raw_rows is not None and op is not None and bool(blocks) and all(
-        t0 == 0 and t1 == T and n_hi == N and c_lo == 0 for _, _, t0, t1, n_hi, c_lo in blocks
+    # Keep the predecessor needed by induction. Bounds are already computed
+    # per tile above. Under capture they conservatively include the full bank.
+    c_min = min((b[-1] for b in blocks), default=0) if grad_from_chunk and raw_rows is None else 0
+    overwrite = bool(blocks) and all(
+        t0 == 0 and t1 == T and n_hi == N and c_lo == c_min for _, _, t0, t1, n_hi, c_lo in blocks
     )
     allocate = torch.empty if overwrite else torch.zeros
-    dk = allocate((B, N, H), device=q.device, dtype=acc_dtype)
-    dv = allocate((B, N, H), device=q.device, dtype=acc_dtype)
-    dvn = allocate((B, N, H), device=q.device, dtype=acc_dtype)
+    dk = allocate((B, N - c_min, H), device=q.device, dtype=acc_dtype)
+    dv = allocate((B, N - c_min, H), device=q.device, dtype=acc_dtype)
+    dvn = allocate((B, N - c_min, H), device=q.device, dtype=acc_dtype)
     dck = torch.zeros_like(ck)
     dkb = torch.zeros_like(kb)
     dscal = torch.zeros(5, device=q.device, dtype=acc_dtype)
-    c_min = N
     fused = _glue(q, kb, cq, ck, scal)
     query_vjp = None
     if raw_rows is not None:
         x, qs, qc, ks = raw_rows
         col = torch.zeros((B, N), device=q.device, dtype=acc_dtype)
         if (fused and op is not None and x.dtype == torch.float32
-                and os.environ.get("DABSN_READ_CPP_PREPARE") == "1"):
+                and _native_query_selected(x, op)):
             from .cuda_ext import load_cuda_ext
 
             query_vjp = getattr(load_cuda_ext(x.device), "read_query_vjp_cuda", None)
@@ -541,7 +593,7 @@ def _chunked_backward(q, k, v, vn, cq, ck, kb, pos, scal, lse, seq: bool, op, do
     else:
         q_op, k_op, v_op, vn_op, dout_op = q, k, v, vn, dout
     for b0, b1, t0, t1, n_hi, c_lo in blocks:
-        c_min = min(c_min, c_lo)
+        dest = slice(c_lo - c_min, n_hi - c_min)
         bs, cs = slice(b0, b1), slice(0, n_hi)
         qb, cqb, dob = q_op[bs, t0:t1], cq[bs, t0:t1], dout_op[bs, t0:t1]
         raw = _mm(qb, k_op[bs, cs].transpose(1, 2), op)
@@ -635,9 +687,9 @@ def _chunked_backward(q, k, v, vn, cq, ck, kb, pos, scal, lse, seq: bool, op, do
             dq[bs, t0:t1] = _mm(g_op, k_op[bs, cs], op) * scale
             if c_lo < n_hi:
                 gs = slice(c_lo, n_hi)
-                _mm(g_op[:, :, gs].transpose(1, 2), qb, op, out=dk[bs, gs], acc=True)
-                _mm(wsp[:, :, gs].transpose(1, 2), dob, op, out=dv[bs, gs], acc=True)
-                _mm(wi[:, :, gs].transpose(1, 2), dob, op, out=dvn[bs, gs], acc=True)
+                _mm(g_op[:, :, gs].transpose(1, 2), qb, op, out=dk[bs, dest], acc=not overwrite)
+                _mm(wsp[:, :, gs].transpose(1, 2), dob, op, out=dv[bs, dest], acc=not overwrite)
+                _mm(wi[:, :, gs].transpose(1, 2), dob, op, out=dvn[bs, dest], acc=not overwrite)
             del g_op
             dkb[bs, cs] += dkb_blk
             dcq[bs, t0:t1] = rows[:, 5:9].transpose(1, 2)
@@ -663,12 +715,11 @@ def _chunked_backward(q, k, v, vn, cq, ck, kb, pos, scal, lse, seq: bool, op, do
         g = sg * w_s * (u - e_s) + gp + ig * w_i * (un - e_i)
         dq[bs, t0:t1] = _mm(g, k[bs, cs], op) * scale
         if c_lo < n_hi:
-            gs = slice(c_lo, n_hi)
             local = slice(c_lo, n_hi)
-            _mm(g[:, :, local].transpose(1, 2), qb, op, out=dk[bs, gs], acc=True)
-            _mm((sg * w_s + pg * w_p)[:, :, local].transpose(1, 2), dob, op, out=dv[bs, gs],
-                acc=True)
-            _mm((ig * w_i)[:, :, local].transpose(1, 2), dob, op, out=dvn[bs, gs], acc=True)
+            _mm(g[:, :, local].transpose(1, 2), qb, op, out=dk[bs, dest], acc=not overwrite)
+            _mm((sg * w_s + pg * w_p)[:, :, local].transpose(1, 2), dob, op, out=dv[bs, dest],
+                acc=not overwrite)
+            _mm((ig * w_i)[:, :, local].transpose(1, 2), dob, op, out=dvn[bs, dest], acc=not overwrite)
         dkb[bs, cs] += g.sum(1)
         dcq[bs, t0:t1] = _bmm32(gp, ck[bs, cs]) * cg
         _bmm32(gp.transpose(1, 2), cqb, out=dck[bs, cs])
@@ -751,6 +802,44 @@ def _normalize_backward(rows: Tensor, grad: Tensor) -> Tensor:
     return torch.where(norm >= 1e-12, tangent, grad) / safe
 
 
+def _query_key(x, dt):
+    return ("read_query_cast", *x.shape, x.stride(), str(dt))
+
+
+def _native_query_selected(x, dt):
+    from . import autotune
+    mode = os.environ.get("DABSN_READ_CPP_PREPARE", "auto")
+    return mode == "1" or (mode == "auto" and autotune.cached(_query_key(x, dt), x.device) == "cuda")
+
+
+def _token_query(x, op):
+    dt = x.dtype if op is None else op
+
+    def eager():
+        qs, qc = _inverse_norms(x)
+        return x.to(dt).contiguous(), qs, qc
+
+    mode = os.environ.get("DABSN_READ_CPP_PREPARE", "auto")
+    if x.is_cuda and op is not None and x.dtype == torch.float32 and mode in ("auto", "1"):
+        from . import autotune
+        from .cuda_ext import load_cuda_ext
+
+        def native():
+            fn = getattr(load_cuda_ext(x.device), "prepare_read_query_rows_cuda", None)
+            if fn is None:
+                raise RuntimeError("CUDA query preparation unavailable")
+            return fn(x, op)
+
+        if mode == "1" or autotune.choose(_query_key(x, dt), x.device,
+                                         {"torch": eager, "cuda": native}) == "cuda":
+            fn = getattr(load_cuda_ext(x.device), "prepare_read_query_rows_cuda", None)
+            if fn is not None:
+                prepared = fn(x, op)
+                if prepared:
+                    return prepared
+    return eager()
+
+
 @torch.library.custom_op("dabsn::chunked_admitted_token_read", mutates_args=())
 def _chunked_token_op(x: Tensor, w: Tensor, cock: Tensor, kba: Tensor, idx: Tensor,
                       pos: Tensor, scal: Tensor, seq: bool, operand: int, unique_indices: bool,
@@ -760,24 +849,9 @@ def _chunked_token_op(x: Tensor, w: Tensor, cock: Tensor, kba: Tensor, idx: Tens
     op = _OPERANDS[operand]
     T = w.shape[1]
     dt = op if op is not None else w.dtype
-    prepared = ()
-    if op is not None and x.dtype == torch.float32 and os.environ.get("DABSN_READ_CPP_PREPARE") == "1":
-        from .cuda_ext import load_cuda_ext
+    q, qs, qc = _token_query(x, op)
 
-        extension = load_cuda_ext(x.device)
-        if extension is not None and hasattr(extension, "prepare_read_query_rows_cuda"):
-            prepared = extension.prepare_read_query_rows_cuda(x, op)
-    if prepared:
-        q, qs, qc = prepared
-    else:
-        qs, qc = _inverse_norms(x)
-        q = x.to(dt).contiguous()
-    gathered = None
-    if w.is_cuda and os.environ.get("DABSN_READ_CHUNK_GATHER", "0") == "1":
-        from .read_chunk_glue import gather_read_rows
-
-        gathered = gather_read_rows(w, idx, cock, kba, dt, norms=True)
-    if gathered is None:
+    def eager():
         ws, wc = _inverse_norms(w)
         rows = idx.unsqueeze(-1).expand(-1, -1, w.shape[-1])
         nrow = (idx + 1).clamp(max=T - 1)
@@ -786,8 +860,22 @@ def _chunked_token_op(x: Tensor, w: Tensor, cock: Tensor, kba: Tensor, idx: Tens
         ks, kc = torch.gather(ws, 1, idx), torch.gather(wc, 1, idx)
         ck = torch.gather(cock, 1, idx.unsqueeze(-1).expand(-1, -1, 4))
         kb = torch.gather(kba, 1, idx)
-    else:
-        k, vn, ks, kc, ck, kb = gathered
+        return k, vn, ks, kc, ck, kb
+
+    gathered = None
+    mode = os.environ.get("DABSN_READ_CHUNK_GATHER", "auto")
+    if w.is_cuda and mode in ("auto", "1") and w.shape[-1] <= 8192:
+        from . import autotune
+        from .read_chunk_glue import gather_read_rows
+
+        def fused():
+            return gather_read_rows(w, idx, cock, kba, dt, norms=True)
+
+        key = ("read_token_gather", *w.shape, autotune.bucket(idx.shape[1]), str(w.dtype), str(dt))
+        if mode == "1" or (all(a.is_contiguous() for a in (w, idx, cock, kba))
+                           and autotune.choose(key, w.device, {"torch": eager, "fused": fused}) == "fused"):
+            gathered = fused()
+    k, vn, ks, kc, ck, kb = gathered if gathered is not None else eager()
     out, lse = _chunked_forward(q, k, k, vn, cock, ck, kb, pos, scal, seq, op, trimmed=bank_compacted,
                                 norms=(qs, ks))
     # Custom-op outputs cannot alias inputs. Retain cast queries only when a
@@ -928,6 +1016,13 @@ def _bank_operands(x, w, ckb, kba, krow, op):
     dt = base if op is None else op
     q = F.normalize(x.to(base), dim=-1).to(dt)
     nrow = (krow + 1).clamp(max=S - 1)
+    if (w.is_cuda and base == torch.float32 and w.dtype == torch.float32
+            and op is not None and os.environ.get("DABSN_READ_CHUNK_GATHER", "auto") != "0"):
+        from .read_chunk_glue import gather_read_rows
+        gathered = gather_read_rows(w, krow, ckb, kba, dt, norms=False, normalize=True)
+        if gathered is not None:
+            v, vn, k, _, ck, kb = gathered
+            return q, k, v, vn, ck, kb, nrow
     if w.is_cuda and w.dtype == base and os.environ.get("DABSN_READ_CHUNK_GATHER", "0") == "1":
         from .read_chunk_glue import gather_read_rows
 
@@ -945,71 +1040,198 @@ def _bank_operands(x, w, ckb, kba, krow, op):
     return q, k, v.to(dt), vn.to(dt), ck, kb, nrow
 
 
+def _should_save_bank_operands(x: Tensor, krow: Tensor, op) -> bool:
+    """Save gathered (q, k, v, vn) from forward to backward when within budget,
+    avoiding a full second bank gather and row-normalization in backward."""
+    if os.environ.get("DABSN_READ_BANK_SAVE_OPERANDS", "0") != "1":
+        return False
+    if not torch.is_grad_enabled() or not x.is_cuda:
+        return False
+    elem = 2 if op in (torch.float16, torch.bfloat16) else (8 if x.dtype == torch.float64 else 4)
+    b, n = int(krow.shape[0]), int(krow.shape[1])
+    h = int(x.shape[2])
+    # 3 tensors of [B, N, H] (k, v, vn)
+    est_bytes = 3 * b * n * h * elem
+    limit = int(os.environ.get("DABSN_READ_BANK_SAVE_MAX_BYTES", str(512 * 1024 * 1024)))
+    return est_bytes <= limit
+
+
 @torch.library.custom_op("dabsn::chunked_admitted_bank_read", mutates_args=())
 def _chunked_bank_op(x: Tensor, w: Tensor, cq: Tensor, ckb: Tensor, kba: Tensor,
                      krow: Tensor, pos: Tensor, scal: Tensor, operand: int, partial: bool,
-                     trimmed: bool,
-                     ) -> tuple[Tensor, Tensor]:
+                     trimmed: bool, bank_plan: Optional[List[int]] = None,
+                     appended_write: Optional[Tensor] = None,
+                     save_operands: bool = False,
+                     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     op = _OPERANDS[operand]
     q, k, v, vn, ck, kb, _ = _bank_operands(x, w, ckb, kba, krow, op)
-    return _chunked_forward(q, k, v, vn, cq, ck, kb, pos, scal, True, op, trimmed=trimmed)
+    out, lse = _chunked_forward(q, k, v, vn, cq, ck, kb, pos, scal, True, op,
+                                trimmed=trimmed, bank_plan=bank_plan)
+    if save_operands:
+        return out, lse, q, k, v, vn
+    empty = q.new_empty((0,))
+    return out, lse, empty, empty, empty, empty
 
 
 @_chunked_bank_op.register_fake
-def _chunked_bank_fake(x, w, cq, ckb, kba, krow, pos, scal, operand, partial, trimmed):
+def _chunked_bank_fake(x, w, cq, ckb, kba, krow, pos, scal, operand, partial, trimmed,
+                       bank_plan=None, appended_write=None, save_operands=False):
     batch, length, hidden = x.shape
+    entries = krow.shape[1]
     dtype = _OPERANDS[operand] or scal.dtype
-    return x.new_empty((batch, length, hidden), dtype=dtype), x.new_empty(
-        (batch, 3, length), dtype=scal.dtype
+    empty = x.new_empty((0,), dtype=dtype)
+    if save_operands:
+        q = x.new_empty((batch, length, hidden), dtype=dtype)
+        k = x.new_empty((batch, entries, hidden), dtype=dtype)
+        v = x.new_empty((batch, entries, hidden), dtype=dtype)
+        vn = x.new_empty((batch, entries, hidden), dtype=dtype)
+    else:
+        q = k = v = vn = empty
+    return (
+        x.new_empty((batch, length, hidden), dtype=dtype),
+        x.new_empty((batch, 3, length), dtype=scal.dtype),
+        q, k, v, vn,
     )
 
 
 @torch.library.custom_op("dabsn::chunked_admitted_bank_read_backward", mutates_args=())
 def _chunked_bank_backward_op(
     x: Tensor, w: Tensor, cq: Tensor, ckb: Tensor, kba: Tensor, krow: Tensor, pos: Tensor,
-    scal: Tensor, lse: Tensor, dout: Tensor, operand: int, partial: bool,
+    scal: Tensor, lse: Tensor, saved_q: Tensor, saved_k: Tensor, saved_v: Tensor,
+    saved_vn: Tensor, dout: Tensor, operand: int, partial: bool,
+    bank_plan: Optional[List[int]] = None,
+    tail_rows: int = 0,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     op = _OPERANDS[operand]
     B, S, H = w.shape
-    q, k, v, vn, ck, kb, nrow = _bank_operands(x, w, ckb, kba, krow, op)
+    if saved_k.numel() > 0:
+        q, k, v, vn = saved_q, saved_k, saved_v, saved_vn
+        ck = torch.gather(ckb, 1, krow.unsqueeze(-1).expand(-1, -1, 4))
+        kb = torch.gather(kba, 1, krow)
+        nrow = (krow + 1).clamp(max=S - 1)
+    else:
+        q, k, v, vn, ck, kb, nrow = _bank_operands(x, w, ckb, kba, krow, op)
     dq, dk, dv, dvn, dcq, dck, dkb, dscal, c_lo = _chunked_backward(
         q, k, v, vn, cq, ck, kb, pos, scal, lse, True, op, dout,
-        grad_from_chunk=partial)
+        grad_from_chunk=partial, bank_plan=bank_plan)
+    # Drop full-bank operands before allocating the dense write gradient.
+    del q, k, vn, ck, kb
     # Use the clamped normalization derivative on gradient-carrying columns.
     base = torch.float64 if x.dtype == torch.float64 else torch.float32
-    dx = _normalize_backward(x.to(base), dq)
     cols = slice(c_lo, krow.shape[1])
     rows = krow[:, cols]
-    vr = torch.gather(w, 1, rows.unsqueeze(-1).expand(-1, -1, H)).to(base)
-    dk_raw = _normalize_backward(vr, dk[:, cols])
-    dw = torch.zeros((B, S, H), device=w.device, dtype=base)
-    dw.scatter_add_(1, rows.unsqueeze(-1).expand(-1, -1, H), dk_raw + dv[:, cols])
-    dw.scatter_add_(1, nrow[:, cols].unsqueeze(-1).expand(-1, -1, H), dvn[:, cols])
+
+    # The fallback owns its operands (bound now), so freeing them below cannot
+    # leave it reading deleted names.
+    def reference(v=v, dk=dk, dv=dv):
+        vr = (v[:, cols] if v.dtype == base else
+              torch.gather(w, 1, rows.unsqueeze(-1).expand(-1, -1, H)).to(base))
+        return _normalize_backward(x.to(base), dq), _normalize_backward(vr, dk) + dv
+
+    if x.is_cuda and base == torch.float32:
+        from .read_chunk_glue import bank_row_vjp
+        dx, key_grad = bank_row_vjp(x, dq, w, rows, dk, dv, reference)
+    else:
+        dx, key_grad = reference()
+    del v, dk, dv, reference
+    next_rows = nrow[:, cols]
+    def scatter():
+        current, successor = rows, next_rows
+        # Only the appended writes have a gradient edge. Discard history
+        # in a sentinel row, keeping the successor of the last carried key.
+        # Index the successor independently, including final-row clamping.
+        if tail_rows:
+            offset = S - tail_rows - 1
+            current = (rows - offset).clamp_min_(0)
+            successor = (next_rows - offset).clamp_min_(0)
+        out = torch.zeros((B, tail_rows + 1 if tail_rows else S, H), device=w.device, dtype=base)
+        out.scatter_add_(1, current.unsqueeze(-1).expand(-1, -1, H), key_grad)
+        out.scatter_add_(1, successor.unsqueeze(-1).expand(-1, -1, H), dvn)
+        return out[:, 1:] if tail_rows else out
+
+    if tail_rows and w.is_cuda:
+        from .read_chunk_glue import scatter_tail
+        dw = scatter_tail(rows, key_grad, dvn, S, tail_rows, scatter)
+    else:
+        dw = scatter()
     dckb = torch.zeros_like(ckb).scatter_add_(1, krow.unsqueeze(-1).expand(-1, -1, 4), dck)
     dkba = torch.zeros_like(kba).scatter_add_(1, krow, dkb.to(kba.dtype))
     return dx.to(x.dtype), dw.to(w.dtype), dcq, dckb, dkba, dscal.to(scal.dtype)
 
 
 @_chunked_bank_backward_op.register_fake
-def _chunked_bank_backward_fake(x, w, cq, ckb, kba, krow, pos, scal, lse, dout, operand, partial):
+def _chunked_bank_backward_fake(x, w, cq, ckb, kba, krow, pos, scal, lse, saved_q, saved_k,
+                                saved_v, saved_vn, dout, operand, partial,
+                                bank_plan=None, tail_rows=0):
+    if tail_rows:
+        w = w[:, -tail_rows:]
     return tuple(tensor.new_empty(tensor.shape) for tensor in (x, w, cq, ckb, kba, scal))
 
 
 def _chunked_bank_setup(ctx, inputs, output):
-    _, lse = output
-    ctx.operand, ctx.partial = inputs[-3:-1]
-    ctx.mark_non_differentiable(lse)
-    ctx.save_for_backward(*inputs[:-3], lse)
+    _, lse, saved_q, saved_k, saved_v, saved_vn = output
+    ctx.operand, ctx.partial, _, ctx.bank_plan, tail, _ = inputs[-6:]
+    ctx.tail_rows = 0 if tail is None else tail.shape[1]
+    ctx.mark_non_differentiable(lse, saved_q, saved_k, saved_v, saved_vn)
+    ctx.save_for_backward(*inputs[:-6], lse, saved_q, saved_k, saved_v, saved_vn)
 
 
-def _chunked_bank_grad(ctx, dout, _dlse):
+def _chunked_bank_grad(ctx, dout, *_):
     dx, dw, dcq, dckb, dkba, dscal = _chunked_bank_backward_op(
-        *ctx.saved_tensors, dout, ctx.operand, ctx.partial
+        *ctx.saved_tensors, dout, ctx.operand, ctx.partial, ctx.bank_plan, ctx.tail_rows
     )
-    return dx, dw, dcq, dckb, dkba, None, None, dscal, None, None, None
+    full, tail = (None, dw) if ctx.tail_rows else (dw, None)
+    return dx, full, dcq, dckb, dkba, None, None, dscal, None, None, None, None, tail, None
 
 
 _chunked_bank_op.register_autograd(_chunked_bank_grad, setup_context=_chunked_bank_setup)
+
+
+def _single_bank_bounds(pos: Tensor, rows: int, partial: bool) -> tuple[int, int]:
+    """Resolve visible width and backward start in one host transfer."""
+    columns = torch.arange(pos.shape[1], device=pos.device, dtype=torch.int64)
+    used = torch.where(pos < rows, columns + 1, 0).amax().clamp_min(1)
+    if not partial:
+        return int(used), 0
+    # Same as searchsorted(suffix_min, -1, right=True) - 1 per lane.
+    # Keep the last carried entry for its next-value gradient.
+    start = torch.where(pos < 0, columns, 0).amax(dim=1).amin()
+    width, first = torch.stack((used, start)).tolist()
+    return width, first
+
+
+def _bank_tile_plan(pos: Tensor, rows: int, partial: bool):
+    """Pack the tiling and (visible end, gradient start) pairs once for both passes."""
+    batch, width = pos.shape
+    lanes, step = _blocks(batch, rows, width)
+    if step == rows and lanes == batch:
+        used, start = _single_bank_bounds(pos, rows, partial)
+        return used, [batch, rows, used, start]
+    if step == rows:
+        # One reduction per lane lets us regroup after trimming without
+        # another device synchronization, even when lane lengths differ.
+        cols = torch.arange(width, device=pos.device, dtype=torch.int64)
+        ends = torch.where(pos < rows, cols + 1, 0).amax(1).clamp_min(1)
+        if partial:
+            starts = torch.where(pos < 0, cols, 0).amax(1)
+            ends, starts = torch.stack((ends, starts)).tolist()
+        else:
+            ends = ends.tolist()
+            starts = [0] * batch
+        used = max(ends)
+        lanes, step = _blocks(batch, rows, used)
+        plan = [lanes, step]
+        for b in range(0, batch, lanes):
+            hi = min(used, (max(ends[b:b + lanes]) + 7) & ~7)
+            plan.extend((hi, min(starts[b:b + lanes])))
+        return used, plan
+    # Query splitting depends on the trimmed width. Resolve the width
+    # first, then share the per-query causal cutoffs with backward.
+    used, _ = _single_bank_bounds(pos, rows, False)
+    plan = list(_blocks(batch, rows, used))
+    for *_, hi, lo in _block_ranges(batch, rows, used, pos[:, :used], True, partial, True):
+        plan.extend((hi, lo))
+    return used, plan
 
 
 def admitted_three_way_read_chunked_bank(
@@ -1028,6 +1250,7 @@ def admitted_three_way_read_chunked_bank(
     induct_gain: Tensor,
     cocktail_gain: Tensor,
     grad_from_chunk: bool = False,
+    appended_write: Tensor | None = None,
 ) -> Tensor:
     """Seq read of query rows against a raw bank (the fused bank op's ABI).
 
@@ -1056,19 +1279,27 @@ def admitted_three_way_read_chunked_bank(
         pos.is_cuda and not torch.compiler.is_compiling()
         and not torch.cuda.is_current_stream_capturing() and pos.shape[1] > 1
     )
+    bank_plan = None
     if trimmed:
-        suffix = pos.flip(1).cummin(1).values.flip(1).contiguous()
-        last = torch.full((pos.shape[0], 1), expression.shape[1] - 1,
-                          device=pos.device, dtype=pos.dtype)
-        used = max(1, int(torch.searchsorted(suffix, last, right=True).max()))
+        used, bank_plan = _bank_tile_plan(pos, expression.shape[1], grad_from_chunk)
         bank_idx, pos = bank_idx[:, :used], pos[:, :used]
     scal = torch.cat([t.reshape(1).to(f32) for t in (scale, short_gain, pad_gain,
                                                      induct_gain, cocktail_gain)])
-    out, _ = _chunked_bank_op(
+    # Only the growing online bank has this exact detached-prefix + write
+    # structure. Static banks and arbitrary query banks use the general VJP.
+    if (appended_write is not None and grad_from_chunk and trimmed
+            and appended_write.shape == expression.shape
+            and appended_write.dtype == bank_write.dtype
+            and 0 < appended_write.shape[1] < bank_write.shape[1]):
+        bank_write = bank_write.detach()
+    else:
+        appended_write = None
+    save_ops = _should_save_bank_operands(expression, bank_idx, op)
+    out, *_ = _chunked_bank_op(
         expression, bank_write, query_cocktail.to(f32).contiguous(),
         bank_cocktail.to(f32).contiguous(), bank_key_admission.to(f32).contiguous(),
         bank_idx.contiguous(), pos.contiguous(), scal, _OPERANDS.index(op), bool(grad_from_chunk),
-        trimmed,
+        trimmed, bank_plan, appended_write, save_ops,
     )
     return out.to(expression.dtype)
 

@@ -15,6 +15,54 @@ Output heads transform the final hidden width into task predictions.
 
 ## Block composition
 
+Use `DABSNCore` for recurrence alone, `DABSNHostMemory` for standalone Read
+on host latents, or `DABSNBlock` for Core and Read together. For example,
+to put Capacity behind the completed Block in a custom PyTorch model:
+
+```python
+from dabsn import CapacityConfig, DABSNBlock, DABSNCapacitySubsystem
+
+cfg = CapacityConfig(mode="sparse", size=128, active_units=4, capacity_ratio=0.5)
+block = DABSNBlock(64, 96, 80, "seq")
+capacity = DABSNCapacitySubsystem(96, 96, cfg)
+h = block(x)
+out = h + capacity(h)
+```
+
+Here Capacity uses the 96-wide hidden output, giving 48 features per unit.
+For parallel placement use `DABSNBlock(64, 96, 80, "seq", capacity=cfg)`
+alone. Capacity then reads the original input and uses the 80-wide state,
+giving 40 features per unit. For standalone recurrence, pass the state from
+`branch, state = capacity(h, return_state=True)` as `initial_features` on
+the next chunk.
+
+For integrated behind placement pass `placement="behind"` in the
+`CapacityConfig` supplied to the Block or ready-made LM. This applies the
+same residual addition before an optional MLP or MoE. Both ordinary and
+prepared memory record placement. Older configurations default to parallel.
+
+Behind placement trains with BPTT only. Online credit accepts parallel
+Capacity and rejects behind placement with an error.
+
+In a custom model, call `block(x, temporal_state=state)` from
+`forward_sequence_online` and return the transformed output and pending state.
+The online training runtime performs backward and finalizes the state for the
+next chunk. For an ordinary linear head, custom models can compute
+`chunked_linear_cross_entropy(h, head.weight, head.bias, targets)` from
+`dabsn.runtime` inside their own forward. This reads the weights directly.
+Use the head's normal forward when it has hooks or custom projection logic.
+
+Custom models can save a PyTorch state dict with their construction settings.
+For a ready-made LM use `model.save_pretrained(directory)` on a local filesystem
+supporting hard links, then `DABSNSequenceLM.from_pretrained(directory)`.
+This saves model configuration and weights only. Existing files are protected.
+For a custom sharded training checkpoint, define `dabsn_checkpoint_config()`
+returning a nonempty JSON object identifying the architecture, dimensions,
+placements and version. Restore builds on the user's live model and checks
+this object before applying tensors. No custom class is imported from the file.
+For an untied, plain single-Block v2 LM, use
+`migrate_dabsn_checkpoint(source, new_path)` before loading the v3 file.
+
 Each `DABSNBlock` contains:
 
 1. `DABSNCore`, a recurrent novelty-budget-plasticity system.
@@ -150,7 +198,45 @@ routes but never measure (every rank must take the same route), so for
 multi-GPU training run one single-process step of the same shapes first to fill
 the cache.
 
-No variable needs to be set; these are overrides:
+### Manual kernel selection
+
+Core timing trials use at most 512 synthetic steps for BPTT and online
+credit. Eligibility and the cache key still use the workload's sequence
+length. The best route on a shortened trial can differ from the best route
+on a full sequence.
+
+Automatic selection is the default. Inspect the available names and pin just
+the decisions you want for a complete forward and backward pass.
+
+```python
+from dabsn.kernels import kernel_choices, kernel_options
+
+print(kernel_options())  # decision names and possible values
+with kernel_choices(read="chunked", core="stepwise"):
+    loss = training_loss(model, batch)
+    loss.backward()
+
+with kernel_choices(read="flash", flash_fwd="triton", flash_bwd="triton"):
+    output = model(inputs)
+```
+
+Choices apply process-wide, including PyTorch backward workers. Avoid overlapping
+independent jobs in one process. The context restores previous choices on exit,
+including exceptions. A nested
+`read="auto"` clears an outer Read choice. Pins bypass measurement and cached
+winners for that decision. Automatically tuned dependencies keep separate cache
+keys under each policy. No cache editing is required.
+
+The catalog spans devices and shapes. A decision only applies when execution
+reaches it. For example, Flash tiles apply to Triton Flash, and grouped ReLU²
+tiles apply to the corresponding expert implementation. Shape-specific candidate
+checks can raise `KernelChoiceError`. Hardware support, explicit backend flags
+and execution guards still apply. Keep environment overrides unset when using
+the API. Set the same choices on every distributed rank and before graph capture.
+Rebuild captured graphs to change recorded choices. Compiled regions can bypass
+eager tuning decisions.
+
+### Environment overrides
 
 ```bash
 export DABSN_TRAIN_READ_BACKEND=fused    # fused | dense_chunked | dense | flash

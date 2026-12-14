@@ -4,7 +4,8 @@ The chunked read (``read_chunked.py``) does its score and value products as
 GEMMs over one block of (lanes x query rows x bank columns). Between them sit
 the masked three-way softmax (forward) and its gradient (backward). As separate
 PyTorch ops that glue re-reads and re-writes the block tens of times -- measured
-the dominant cost once the GEMMs were fast. These kernels do it in two passes:
+the dominant cost once the GEMMs were fast. When a bank fits one tile,
+phase 3 can reuse the live scores and weights in a single pass. Otherwise:
 
 forward  -- pass 1: per-row max/sum of the three masked softmaxes (short and
             permanent over ``allow``, induction over ``induct``); pass 2: the
@@ -20,6 +21,8 @@ weights and an LSE of +inf, exactly as the PyTorch glue.
 """
 
 from __future__ import annotations
+
+import os
 
 import torch
 from torch import Tensor
@@ -40,6 +43,31 @@ _WRITE_GRAD_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 if _HAS_TRITON:
+    @triton.jit
+    def _reduce_spans(STAT, OUT, R, SPANS, WIDTH: tl.constexpr, OFFSET: tl.constexpr,
+                      LSE: tl.constexpr, BLOCK: tl.constexpr, TILE: tl.constexpr):
+        # STAT[b, span, 6, r]. Reduce directly into the destination plane.
+        task = tl.program_id(0).to(tl.int64)
+        tiles = tl.cdiv(R, TILE)
+        r = (task % tiles) * TILE + tl.arange(0, TILE)
+        plane = (task // tiles) % WIDTH
+        b = task // (tiles * WIDTH)
+        i = tl.arange(0, BLOCK)[:, None]
+        valid = (i < SPANS) & (r[None, :] < R)
+        base = (b * SPANS + i) * 6 * R + r
+        if LSE:
+            base = base + 2 * plane * R
+            m = tl.load(STAT + base, valid, -float("inf"))
+            z = tl.load(STAT + base + R, valid, 0.)
+            top = tl.max(m, 0)
+            safe = tl.where(top == -float("inf"), 0., top)
+            total = tl.sum(z * tl.exp(m - safe), 0)
+            value = tl.where(total > 0., safe + tl.log(total), float("inf"))
+            tl.store(OUT + (b * WIDTH + plane) * R + r, value, r < R)
+        else:
+            terms = tl.load(STAT + base + plane * R, valid, 0.)
+            tl.store(OUT + (b * 9 + OFFSET + plane) * R + r, tl.sum(terms, 0), r < R)
+
 
     @triton.jit
     def _write_inverse_bank(INDICES, INVERSE, T, N, BLOCK: tl.constexpr):
@@ -80,6 +108,19 @@ if _HAS_TRITON:
         tl.store(OUT + flat[:, None] * H + h[None, :], grad, hm)
 
     @triton.jit
+    def _partition_lane(MEMBER, ORDER, COUNTS, LENGTH, BLOCK: tl.constexpr):
+        lane = tl.program_id(0).to(tl.int64)
+        row = tl.arange(0, BLOCK)
+        base = lane * LENGTH
+        member = tl.load(MEMBER + base + row, row < LENGTH, False)
+        flags = member.to(tl.int32)
+        prefix = tl.cumsum(flags, 0)
+        count = tl.sum(flags, 0)
+        destination = tl.where(member, prefix - 1, count + row - prefix)
+        tl.store(ORDER + base + destination, row.to(tl.int64), row < LENGTH)
+        tl.store(COUNTS + lane, count)
+
+    @triton.jit
     def _write_admitted_order(MEMBER, PREFIX, ORDER, LENGTH, BLOCK: tl.constexpr):
         lane = tl.program_id(0).to(tl.int64)
         row = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -91,19 +132,59 @@ if _HAS_TRITON:
         tl.store(ORDER + base + destination, row.to(tl.int64), row < LENGTH)
 
     @triton.jit
+    def _scatter_tail(ROWS, KEY, NEXT, OUT, STRIDE, N, H, S, T, BLOCK: tl.constexpr):
+        entry = tl.program_id(0).to(tl.int64)
+        b = entry // N
+        row = tl.load(ROWS + b * STRIDE + entry % N) - (S - T)
+        successor = tl.minimum(row + 1, T - 1)
+        h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        # The successor of the last historical row still carries credit.
+        if row >= 0:
+            k = tl.load(KEY + entry * H + h, h < H, 0.)
+            tl.atomic_add(OUT + (b * T + row) * H + h, k, h < H, sem="relaxed")
+        if successor >= 0:
+            v = tl.load(NEXT + entry * H + h, h < H, 0.)
+            tl.atomic_add(OUT + (b * T + successor) * H + h, v, h < H, sem="relaxed")
+
+    @triton.jit
+    def _row_vjp(X, D, ROWS, DV, OUT, N, H, SB, SR, SI,
+                 KEY: tl.constexpr, BLOCK: tl.constexpr):
+        entry = tl.program_id(0).to(tl.int64)
+        b, i = entry // N, entry % N
+        if KEY:
+            i = tl.load(ROWS + b * SI + i)
+        h = tl.arange(0, BLOCK)
+        x = tl.load(X + b * SB + i * SR + h, h < H, 0.).to(tl.float32)
+        grad = tl.load(D + entry * H + h, h < H, 0.)
+        norm = tl.sqrt(tl.sum(x * x, 0))
+        safe = tl.maximum(norm, 1e-12, propagate_nan=tl.PropagateNan.ALL)
+        unit = tl.div_rn(x, safe)
+        tangent = grad - unit * tl.sum(unit * grad, 0)
+        result = tl.div_rn(tl.where(norm >= 1e-12, tangent, grad), safe)
+        if KEY:
+            result += tl.load(DV + entry * H + h, h < H, 0.)
+        tl.store(OUT + entry * H + h, result, h < H)
+
+    @triton.jit
     def _gather_read_rows(W, IDX, COCK, BIAS, K, VN, KS, KC, CK, KB, S, N, H,
-                          NORMS: tl.constexpr, BLOCK: tl.constexpr):
+                          SW_B, SW_S,
+                          NORMS: tl.constexpr, BLOCK: tl.constexpr, NORMALIZE: tl.constexpr = False):
         entry = tl.program_id(0).to(tl.int64)
         batch = entry // N
         row = tl.load(IDX + entry)
         nxt = tl.minimum(row + 1, S - 1)
         h = tl.arange(0, BLOCK)
-        source = (batch * S + row) * H
+        source = batch * SW_B + row * SW_S
         values = tl.load(W + source + h, h < H, 0.0)
-        successor = tl.load(W + (batch * S + nxt) * H + h, h < H, 0.0)
+        successor = tl.load(W + batch * SW_B + nxt * SW_S + h, h < H, 0.0)
         tl.store(K + entry * H + h, values, h < H)
         tl.store(VN + entry * H + h, successor, h < H)
-        if NORMS:
+        if NORMALIZE:
+            f = values.to(tl.float32)
+            norm = tl.sqrt(tl.sum(f * f, 0))
+            denom = tl.maximum(norm, 1e-12, propagate_nan=tl.PropagateNan.ALL)
+            tl.store(KS + entry * H + h, tl.div_rn(f, denom), h < H)
+        elif NORMS:
             f = values.to(tl.float32)
             norm = tl.sqrt(tl.sum(f * f, 0))
             inv = tl.div_rn(1.0, tl.maximum(norm, 1e-12, propagate_nan=tl.PropagateNan.ALL))
@@ -144,6 +225,19 @@ if _HAS_TRITON:
         return m_new, l
 
     @triton.jit
+    def _weighted_mean(total, mass):
+        # Reconstructing exp(score - FP32 logsumexp) can leave a small
+        # mass error. Do not amplify it in the centered softmax gradient.
+        return total / tl.where(mass > 0., mass, 1.)
+
+    @triton.jit
+    def _tile_lse(x, mask):
+        top = tl.max(tl.where(mask, x, float("-inf")), 1)
+        safe = tl.where(top == float("-inf"), 0.0, top)
+        z = tl.sum(tl.where(mask, tl.exp(x - safe[:, None]), 0.0), 1)
+        return tl.where(z > 0, safe + tl.log(z), float("inf"))
+
+    @triton.jit
     def _fwd_glue(RAW, KB, CQ, CK, POS, SCAL, QS, KS, WSP, WI, LSE, STAT, R, N, T, t0, CSPAN,
                   s_raw_b, s_raw_r, s_kb_b, s_cq_b, s_cq_r, s_ck_b, s_pos_b, s_qs_b, s_ks_b,
                   SEQ: tl.constexpr, PHASE: tl.constexpr, RAW_ROWS: tl.constexpr,
@@ -172,7 +266,7 @@ if _HAS_TRITON:
             qs_r = tl.load(QS + b * s_qs_b + rows, rmask, 0.0)
         raw_base = RAW + b * s_raw_b + rows[:, None] * s_raw_r
         lb = LSE + b * 3 * R + rows
-        if PHASE != 2:
+        if PHASE < 2:
             m_s = tl.full((BR,), float("-inf"), tl.float32)
             m_p = tl.full((BR,), float("-inf"), tl.float32)
             m_i = tl.full((BR,), float("-inf"), tl.float32)
@@ -210,7 +304,7 @@ if _HAS_TRITON:
             tl.store(lb, lse_s, rmask)
             tl.store(lb + R, lse_p, rmask)
             tl.store(lb + 2 * R, lse_i, rmask)
-        else:
+        elif PHASE == 2:
             lse_s = tl.load(lb, rmask, float("inf"))
             lse_p = tl.load(lb + R, rmask, float("inf"))
             lse_i = tl.load(lb + 2 * R, rmask, float("inf"))
@@ -229,6 +323,13 @@ if _HAS_TRITON:
             s = raw * scale + kb[None, :]
             p = s + cg * cc
             allow, induct = _masks(pos, t, rmask, cm, T, SEQ)
+            if PHASE == 3:
+                lse_s = _tile_lse(s, allow)
+                lse_p = _tile_lse(p, allow)
+                lse_i = _tile_lse(s, induct)
+                tl.store(lb, lse_s, rmask)
+                tl.store(lb + R, lse_p, rmask)
+                tl.store(lb + 2 * R, lse_i, rmask)
             w_s = tl.where(allow, tl.exp(s - lse_s[:, None]), 0.0)
             w_p = tl.where(allow, tl.exp(p - lse_p[:, None]), 0.0)
             w_i = tl.where(induct, tl.exp(s - lse_i[:, None]), 0.0)
@@ -241,7 +342,7 @@ if _HAS_TRITON:
                   COL_PART, R, N, T, t0, CSPAN, RT,
                   s_raw_b, s_raw_r, s_kb_b, s_cq_b, s_cq_r, s_ck_b, s_pos_b, s_qs_b, s_ks_b,
                   SEQ: tl.constexpr, PHASE: tl.constexpr, RAW_ROWS: tl.constexpr,
-                  BR: tl.constexpr, BN: tl.constexpr):
+                  BR: tl.constexpr, BN: tl.constexpr, CENTER: tl.constexpr = False):
         """PHASE 0: everything for all of N; ROWS[b, 9, R] = e_s, e_p, e_i, d_scale,
         d_cg, dcq0..3 (x cg), plus per-row-tile column partials COL_PART[b, rt, 6, N]
         = (dkb, col, dck0..3). PHASE 1: per-span e partials to STAT[b, span, 3, R].
@@ -274,10 +375,17 @@ if _HAS_TRITON:
         rb = ROWS + b * 9 * R + rows
         if RAW_ROWS:
             qs_r = tl.load(QS + b * s_qs_b + rows, rmask, 0.0)
-        if PHASE != 2:
+        if PHASE == 3:
             e_s = tl.zeros((BR,), tl.float32)
             e_p = tl.zeros((BR,), tl.float32)
             e_i = tl.zeros((BR,), tl.float32)
+        elif PHASE != 2:
+            e_s = tl.zeros((BR,), tl.float32)
+            e_p = tl.zeros((BR,), tl.float32)
+            e_i = tl.zeros((BR,), tl.float32)
+            z_s = tl.zeros((BR,), tl.float32)
+            z_p = tl.zeros((BR,), tl.float32)
+            z_i = tl.zeros((BR,), tl.float32)
             for n0 in range(c_lo, c_hi, BN):
                 cols = n0 + tl.arange(0, BN)
                 cm = cols < c_hi
@@ -294,9 +402,20 @@ if _HAS_TRITON:
                 s = raw * scale + kb[None, :]
                 p = s + cg * cc
                 allow, induct = _masks(pos, t, rmask, cm, T, SEQ)
-                e_s += tl.sum(tl.where(allow, tl.exp(s - lse_s[:, None]), 0.0) * u, 1)
-                e_p += tl.sum(tl.where(allow, tl.exp(p - lse_p[:, None]), 0.0) * u, 1)
-                e_i += tl.sum(tl.where(induct, tl.exp(s - lse_i[:, None]), 0.0) * un, 1)
+                w_s = tl.where(allow, tl.exp(s - lse_s[:, None]), 0.0)
+                w_p = tl.where(allow, tl.exp(p - lse_p[:, None]), 0.0)
+                w_i = tl.where(induct, tl.exp(s - lse_i[:, None]), 0.0)
+                e_s += tl.sum(w_s * u, 1)
+                e_p += tl.sum(w_p * u, 1)
+                e_i += tl.sum(w_i * un, 1)
+                if CENTER:
+                    z_s += tl.sum(w_s, 1)
+                    z_p += tl.sum(w_p, 1)
+                    z_i += tl.sum(w_i, 1)
+            if CENTER:
+                e_s = _weighted_mean(e_s, z_s)
+                e_p = _weighted_mean(e_p, z_p)
+                e_i = _weighted_mean(e_i, z_i)
             if PHASE == 1:
                 sb = STAT + (b * tl.num_programs(2) + span) * 6 * R + rows
                 tl.store(sb, e_s, rmask)
@@ -333,6 +452,14 @@ if _HAS_TRITON:
             w_s = tl.where(allow, tl.exp(s - lse_s[:, None]), 0.0)
             w_p = tl.where(allow, tl.exp(p - lse_p[:, None]), 0.0)
             w_i = tl.where(induct, tl.exp(s - lse_i[:, None]), 0.0)
+            if PHASE == 3:
+                e_s = tl.sum(w_s * u, 1)
+                e_p = tl.sum(w_p * u, 1)
+                e_i = tl.sum(w_i * un, 1)
+                if CENTER:
+                    e_s = _weighted_mean(e_s, tl.sum(w_s, 1))
+                    e_p = _weighted_mean(e_p, tl.sum(w_p, 1))
+                    e_i = _weighted_mean(e_i, tl.sum(w_i, 1))
             gp = tl.where(om, pg * w_p * (u - e_p[:, None]), 0.0)
             g = tl.where(om, sg * w_s * (u - e_s[:, None]) + gp + ig * w_i * (un - e_i[:, None]), 0.0)
             if RAW_ROWS:
@@ -382,14 +509,34 @@ def admitted_order(member: Tensor) -> tuple[Tensor, Tensor]:
         return member.sum(dim=1), torch.argsort(
             member.to(torch.uint8), dim=1, descending=True, stable=True
         )
-    prefix = member.cumsum(1, dtype=torch.int32)
-    order = torch.empty_like(member, dtype=torch.int64)
-    block = 256
-    with torch.cuda.device(member.device):
+    from . import autotune
+
+    def prefix_scan():
+        prefix = member.cumsum(1, dtype=torch.int32)
+        order = torch.empty_like(member, dtype=torch.int64)
+        block = 256
         _write_admitted_order[(batch, triton.cdiv(length, block))](
-            member, prefix, order, length, BLOCK=block,
-        )
-    return prefix[:, -1].to(torch.int64), order
+            member, prefix, order, length, BLOCK=block)
+        return prefix[:, -1].to(torch.int64), order
+
+    def single():
+        order = torch.empty_like(member, dtype=torch.int64)
+        counts = member.new_empty((batch,), dtype=torch.int64)
+        _partition_lane[(batch,)](
+            member, order, counts, length, BLOCK=triton.next_power_of_2(max(32, length)),
+            num_warps=4 if length <= 2048 else 8)
+        return counts, order
+
+    def sort():
+        return member.sum(dim=1), torch.argsort(
+            member.to(torch.uint8), dim=1, descending=True, stable=True)
+
+    with torch.cuda.device(member.device):
+        choices = {"prefix": prefix_scan, "sort": sort}
+        if length <= 16384:
+            choices["single"] = single
+        key = ("read_membership", batch, autotune.bucket(length), length <= 2048)
+        return choices.get(autotune.choose(key, member.device, choices), prefix_scan)()
 
 
 @admitted_order.register_fake
@@ -399,26 +546,86 @@ def _admitted_order_fake(member):
     )
 
 
-def gather_read_rows(w, idx, cock, bias, dtype, *, norms):
-    """Gather key, successor and metadata in one pass, casting only selected rows."""
+def scatter_tail(rows, key, successor, length, tail, reference):
+    from . import autotune
+
+    b, n, h = key.shape
+    if not (_HAS_TRITON and min(b, n, h) > 0 and rows.stride(-1) == 1
+            and key.is_contiguous() and successor.is_contiguous()
+            and key.dtype == successor.dtype == torch.float32
+            and not torch.are_deterministic_algorithms_enabled()):
+        return reference()
+
+    def fused():
+        out = key.new_zeros((b, tail, h))
+        _scatter_tail[(b * n, triton.cdiv(h, 256))](
+            rows, key, successor, out, rows.stride(0), n, h, length, tail, BLOCK=256)
+        return out
+
+    with torch.cuda.device(key.device):
+        choices = {"compact": reference, "fused": fused}
+        shape = ("read_scatter_tail", b, autotune.bucket(n), h, tail, autotune.bucket(length))
+        return choices.get(autotune.choose(shape, key.device, choices), reference)()
+
+
+def bank_row_vjp(x, dq, w, rows, dk, dv, reference):
+    """Read original rows at full precision, including when GEMMs use rounded keys."""
+    from . import autotune
+
+    b, t, h = dq.shape
+    n = dk.shape[1]
+    if not (_HAS_TRITON and 0 < h <= 16384 and min(b, t, n) > 0
+            and rows.stride(1) == 1
+            and all(a.stride(-1) == 1 and a.dtype in _WRITE_GRAD_DTYPES for a in (x, w))
+            and all(a.is_contiguous() and a.dtype == torch.float32 for a in (dq, dk, dv))):
+        return reference()
+
+    def fused(warps):
+        def launch(src, grad, count, key):
+            out = torch.empty_like(grad)
+            _row_vjp[(b * count,)](
+                src, grad, rows, dv, out, count, h, src.stride(0), src.stride(1), rows.stride(0),
+                KEY=key, BLOCK=triton.next_power_of_2(max(32, h)), num_warps=warps,
+                enable_fp_fusion=False)
+            return out
+        return launch(x, dq, t, False), launch(w, dk, n, True)
+
+    with torch.cuda.device(x.device):
+        key = ("read_bank_row_vjp", b, t, h, autotune.bucket(n), str(x.dtype), str(w.dtype),
+               x.is_contiguous(), w.is_contiguous())
+        choices = {"torch": reference, "four": lambda: fused(4), "eight": lambda: fused(8)}
+        return choices.get(autotune.choose(key, x.device, choices), reference)()
+
+
+def gather_read_rows(w, idx, cock, bias, dtype, *, norms, normalize=False):
+    """Gather key, successor and metadata in one pass, casting only selected rows.
+
+    Accepts unit-strided inner rows on ``w`` (including zero-copy prefix slices
+    of a preallocated growing online bank where ``w.stride(0) > S * H``).
+    """
     if not (_HAS_TRITON and w.is_cuda and w.dtype in
             (torch.float16, torch.bfloat16, torch.float32)
-            and all(value.is_contiguous() for value in (w, idx, cock, bias))):
+            and w.stride(-1) == 1
+            and all(value.is_contiguous() for value in (idx, cock, bias))):
         return None
     batch, length, hidden = w.shape
     entries = idx.shape[1]
-    if not (batch * entries > 0 and 0 < hidden <= 4096):
+    if not (batch * entries > 0 and 0 < hidden <= (8192 if normalize or norms else 4096)):
         return None
     key = w.new_empty((batch, entries, hidden), dtype=dtype)
     successor = torch.empty_like(key)
     key_norm = w.new_empty((batch, entries), dtype=torch.float32) if norms else bias
+    if normalize:
+        key_norm = torch.empty_like(key)
     norm_grad = torch.empty_like(key_norm) if norms else bias
     key_cock = cock.new_empty((batch, entries, 4))
     key_bias = bias.new_empty((batch, entries))
     with torch.cuda.device(w.device):
         _gather_read_rows[(batch * entries,)](
             w, idx, cock, bias, key, successor, key_norm, norm_grad, key_cock, key_bias,
-            length, entries, hidden, NORMS=norms, BLOCK=triton.next_power_of_2(max(32, hidden)),
+            length, entries, hidden, w.stride(0), w.stride(1),
+            NORMS=norms, NORMALIZE=normalize,
+            BLOCK=triton.next_power_of_2(max(32, hidden)),
             num_warps=4, enable_fp_fusion=False,
         )
     return key, successor, key_norm, norm_grad, key_cock, key_bias
@@ -490,6 +697,34 @@ def _check(kb: Tensor, cq: Tensor, ck: Tensor, pos: Tensor) -> None:
         raise ValueError("chunk glue expects a dense 4-wide cocktail")
 
 
+def _span_reduce_into(stat: Tensor, out: Tensor, *, lse=False, offset=0):
+    """Reduce span statistics for all three reads. Called on the input device."""
+    batch, spans, _, rows = stat.shape
+    width = 3 if offset == 0 else 6
+    def native():
+        if lse:
+            out.copy_(_combine_lse(stat))
+        else:
+            torch.sum(stat[:, :, :width], dim=1, out=out[:, offset:offset + width])
+
+    def fused():
+        block = triton.next_power_of_2(spans)
+        tile = min(64, 8192 // block)
+        _reduce_spans[(batch * triton.cdiv(rows, tile) * width,)](
+            stat, out, rows, spans, WIDTH=width, OFFSET=offset, LSE=lse,
+            BLOCK=block, TILE=tile, num_warps=1 if block <= 4 else 4)
+
+    if spans <= 1024 and stat.is_cuda and _HAS_TRITON:
+        mode = os.environ.get("DABSN_READ_FUSED_SPANS", "auto")
+        if mode == "auto" and not torch.compiler.is_compiling():
+            from . import autotune
+            key = ("read_spans", batch, spans, rows, lse, offset)
+            mode = autotune.choose(key, stat.device, {"1": fused, "0": native})
+        if mode == "1":
+            return fused()
+    return native()
+
+
 def _combine_lse(stat: Tensor) -> Tensor:
     """stat [b, spans, 6, R] = (max, sum) x 3 per span -> LSE [b, 3, R]
     (+inf for rows with no eligible entry)."""
@@ -500,6 +735,39 @@ def _combine_lse(stat: Tensor) -> Tensor:
     safe = torch.where(torch.isneginf(top), torch.zeros_like(top), top)
     total = (l * torch.exp(m - safe.unsqueeze(1))).sum(1)
     return torch.where(total > 0, safe + torch.log(total), torch.full_like(total, float("inf")))
+
+
+def _run_unsplit(launch, direction, raw, dt, seq, raw_rows, br, bn):
+    # A tile-local normalization is valid only when every column participates.
+    if torch.compiler.is_compiling():
+        return launch(0)
+    from . import autotune
+    if raw.shape[-1] > bn:
+        if br == 16 and bn == 128 and raw.shape[-1] <= 256:
+            # Cover the entire bank in one reduction. Eight warps keep
+            # the per-thread tile size equal to the two-pass schedule.
+            key = ("read_wide_single", direction, tuple(raw.shape), str(raw.dtype),
+                   str(dt), bool(seq), raw_rows, br, bn)
+            def single():
+                return launch(3, 256, 8)
+            choice = autotune.choose(key, raw.device, {"double": lambda: launch(0),
+                                                       "single": single})
+            return single() if choice == "single" else launch(0)
+        # Compare one additional schedule on long banks. Keep the row
+        # grouping fixed so the column-gradient workspace can be shared.
+        if br != 16 or bn != 128 or raw.shape[-1] < 512:
+            return launch(0)
+        key = ("read_long_tile", direction, *raw.shape[:2], autotune.bucket(raw.shape[-1]),
+               str(raw.dtype), str(dt), bool(seq), raw_rows, br, bn)
+        def alternate():
+            return launch(0, 256, 4) if direction == "forward" else launch(0, 128, 8)
+        choice = autotune.choose(key, raw.device, {"base": lambda: launch(0), "alt": alternate})
+        return alternate() if choice == "alt" else launch(0)
+    key = ("read_single_tile", direction, tuple(raw.shape), str(raw.dtype), str(dt),
+           bool(seq), raw_rows, br, bn)
+    choice = autotune.choose(key, raw.device, {"single": lambda: launch(3),
+                                               "double": lambda: launch(0)})
+    return launch(3 if choice == "single" else 0)
 
 
 def forward_glue(raw: Tensor, kb: Tensor, cq: Tensor, ck: Tensor, pos: Tensor, scal: Tensor,
@@ -531,9 +799,11 @@ def forward_glue(raw: Tensor, kb: Tensor, cq: Tensor, ck: Tensor, pos: Tensor, s
                ck.stride(0), pos.stride(0), s_qs_b, s_ks_b)
     with torch.cuda.device(raw.device):
         if spans == 1:
-            _fwd_glue[(nb, rt, 1)](raw, kb, cq, ck, pos, scal, qs_t, ks_t, wsp, wi, lse, lse, R, N,
-                                   total_rows, t0, N, *strides, SEQ=bool(seq), PHASE=0,
-                                   RAW_ROWS=raw_rows, BR=br, BN=bn, num_warps=4)
+            def launch(phase, columns=bn, warps=4):
+                _fwd_glue[(nb, rt, 1)](raw, kb, cq, ck, pos, scal, qs_t, ks_t, wsp, wi, lse, lse,
+                                       R, N, total_rows, t0, N, *strides, SEQ=bool(seq), PHASE=phase,
+                                       RAW_ROWS=raw_rows, BR=br, BN=columns, num_warps=warps)
+            _run_unsplit(launch, "forward", raw, dt, seq, raw_rows, br, bn)
         else:
             span = _span(N, spans, bn)
             spans = triton.cdiv(N, span)
@@ -541,7 +811,7 @@ def forward_glue(raw: Tensor, kb: Tensor, cq: Tensor, ck: Tensor, pos: Tensor, s
             _fwd_glue[(nb, rt, spans)](raw, kb, cq, ck, pos, scal, qs_t, ks_t, wsp, wi, lse, stat,
                                        R, N, total_rows, t0, span, *strides, SEQ=bool(seq),
                                        PHASE=1, RAW_ROWS=raw_rows, BR=br, BN=bn, num_warps=4)
-            lse.copy_(_combine_lse(stat))
+            _span_reduce_into(stat, lse, lse=True)
             _fwd_glue[(nb, rt, spans)](raw, kb, cq, ck, pos, scal, qs_t, ks_t, wsp, wi, lse, stat,
                                        R, N, total_rows, t0, span, *strides, SEQ=bool(seq),
                                        PHASE=2, RAW_ROWS=raw_rows, BR=br, BN=bn, num_warps=4)
@@ -590,11 +860,14 @@ def backward_glue(raw: Tensor, u: Tensor, un: Tensor, kb: Tensor, cq: Tensor, ck
     gqs_arg = g_qs if raw_rows else g_out
     with torch.cuda.device(raw.device):
         if spans == 1:
-            _bwd_glue[(nb, rt, 1)](raw, u, un, kb, cq, ck, pos, scal, lse, qs_t, ks_t,
-                                   g_out, gqs_arg, wsp, wi, rows, rows, col_part,
-                                   R, N, total_rows, t0, N, rt, *strides,
-                                   SEQ=bool(seq), PHASE=0, RAW_ROWS=raw_rows,
-                                   BR=br, BN=bn, num_warps=4)
+            def launch(phase, columns=bn, warps=4):
+                _bwd_glue[(nb, rt, 1)](raw, u, un, kb, cq, ck, pos, scal, lse, qs_t, ks_t,
+                                       g_out, gqs_arg, wsp, wi, rows, rows, col_part,
+                                       R, N, total_rows, t0, N, rt, *strides,
+                                       SEQ=bool(seq), PHASE=phase, RAW_ROWS=raw_rows,
+                                       CENTER=br == 16 and bn == 128 and 128 < N <= 256,
+                                       BR=br, BN=columns, num_warps=warps)
+            _run_unsplit(launch, "backward", raw, dt, seq, raw_rows, br, bn)
         else:
             span = _span(N, spans, bn)
             spans = triton.cdiv(N, span)
@@ -604,14 +877,14 @@ def backward_glue(raw: Tensor, u: Tensor, un: Tensor, kb: Tensor, cq: Tensor, ck
                                        R, N, total_rows, t0, span, rt, *strides,
                                        SEQ=bool(seq), PHASE=1, RAW_ROWS=raw_rows,
                                        BR=br, BN=bn, num_warps=4)
-            rows[:, 0:3].copy_(stat[:, :, 0:3].sum(1))
+            _span_reduce_into(stat, rows)
             _bwd_glue[(nb, rt, spans)](raw, u, un, kb, cq, ck, pos, scal, lse, qs_t, ks_t,
                                        g_out, gqs_arg, wsp, wi, rows, stat, col_part,
                                        R, N, total_rows, t0, span, rt, *strides,
                                        SEQ=bool(seq), PHASE=2, RAW_ROWS=raw_rows,
                                        BR=br, BN=bn, num_warps=4)
-            rows[:, 3:9].copy_(stat.sum(1))
-    cols = col_part.sum(1)  # [nb, 6, N]
+            _span_reduce_into(stat, rows, offset=3)
+    cols = col_part[:, 0] if rt == 1 else col_part.sum(1)  # [nb, 6, N]
     dkb_blk = cols[:, 0]
     col_blk = cols[:, 1] if raw_rows else None
     dck_blk = cols[:, 2:6].transpose(1, 2)

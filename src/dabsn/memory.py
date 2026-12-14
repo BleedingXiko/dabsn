@@ -223,6 +223,8 @@ def _check_fingerprint(memory: DABSNMemory | PreparedDABSNMemory, model: DABSNSe
     elif memory.engram_suffix is not None:
         raise ValueError("memory contains an Engram suffix for a model without Engram")
     if not memory.fingerprint:
+        if model.backbone.layer.capacity_behind:
+            raise ValueError("behind Capacity requires a memory fingerprint with placement")
         return
     observed = dict(memory.fingerprint)
     observed_layer = observed.get("layer")
@@ -473,14 +475,7 @@ def _block_step(
         ),
     )
     fused = y + block.read_gain * retrieved
-    capacity = None
-    if block.capacity_module is not None:
-        contribution, capacity = block.capacity_module.forward_sequence(
-            inputs, initial_features=capacity_state, return_state=True
-        )
-        fused = fused + contribution
-    dabsn_output = block.state_to_hidden(fused)
-    hidden = block._finish_block(inputs, dabsn_output)
+    hidden, capacity = block._merge_world(inputs, fused, capacity_state, carry=True)
     hidden = block.forward_mlp(hidden)
     return hidden, bank, final_core, final_long, capacity
 
@@ -572,18 +567,12 @@ def _ingest_prepared_block(
         return_long_state=True,
     )
     fused = y + block.read_gain * retrieved
-    capacity = None
     if block.capacity_module is not None:
         if layer.capacity is None:
             raise ValueError("prepared memory is missing Capacity features")
-        contribution, capacity = block.capacity_module.forward_sequence(
-            inputs, initial_features=layer.capacity, return_state=True
-        )
-        fused = fused + contribution
     elif layer.capacity is not None:
         raise ValueError("prepared memory contains Capacity features for a disabled layer")
-    dabsn_output = block.state_to_hidden(fused)
-    hidden = block._finish_block(inputs, dabsn_output)
+    hidden, capacity = block._merge_world(inputs, fused, layer.capacity, carry=True)
     hidden = block.forward_mlp(hidden)
     return hidden, PreparedLayerMemory(bank=bank, core=final_core, long=final_long, capacity=capacity)
 

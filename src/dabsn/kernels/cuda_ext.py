@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import sys
@@ -12,6 +13,17 @@ import torch
 
 _BUILDS: dict[tuple[str, str | None], tuple[object | None, Exception | None]] = {}
 _SOURCE = Path(__file__).with_name("dabsn_cuda_ext.cu")
+
+
+def _source_digest() -> str:
+    h = hashlib.sha256()
+    root = _SOURCE.parent
+    for ext in ("*.cu", "*.cuh", "*.h"):
+        for path in sorted(root.glob(ext)):
+            h.update(path.name.encode("utf-8"))
+            h.update(b"\0")
+            h.update(path.read_bytes())
+    return h.hexdigest()[:12]
 
 
 def load_cuda_ext(device: torch.device | None = None, *, required: bool = False):
@@ -61,7 +73,7 @@ def load_cuda_ext(device: torch.device | None = None, *, required: bool = False)
         build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(
             tempfile.gettempdir(), f"dabsn_torch_extensions_{user}"
         )
-        arch_tag = f"sm{arch}"
+        arch_tag = f"sm{arch}_{_source_digest()}"
         build_dir = os.path.join(build_root, f"dabsn_cuda_ext_{arch_tag}")
         os.makedirs(build_dir, exist_ok=True)
         clear_stale_build_lock(build_dir)

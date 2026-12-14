@@ -250,6 +250,10 @@ def test_analytic_trace_scan_matches_dual_number_scan(B, H, T):
             core, torch.randn(B, T, H, device="cuda"),
             core.initial_state(B, device="cuda", dtype=torch.float32), elig)
     incoming = torch.randn(B, T, H, 3, device="cuda")
-    for got, want in zip(core_trace_scan_analytic(core, tape, incoming, elig),
+    planar = incoming.movedim(-1, 0).contiguous().movedim(0, -1)
+    actual = core_trace_scan_analytic(core, tape, planar, elig)
+    torch.testing.assert_close(actual, core_trace_scan_analytic(core, tape, incoming, elig),
+                               rtol=0, atol=0)
+    for got, want in zip(actual,
                          core_trace_scan(core, tape, incoming, elig)):
         assert (got - want).abs().max() / want.abs().max().clamp_min(1e-12) < 1e-3

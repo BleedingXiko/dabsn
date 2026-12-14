@@ -564,9 +564,10 @@ class _CPULongFusedFn(torch.autograd.Function):
 
 
 def _native_cpu_long(read, write: Tensor, plasticity: Tensor):
-    """CPU FP32 inference and training: the four LONG recurrences in one native pass."""
-    if (write.device.type != "cpu" or write.dtype != torch.float32
-            or plasticity.dtype != torch.float32 or torch.compiler.is_compiling()
+    """CPU FP32/BF16/FP16/FP64 inference and FP32/BF16/FP16 training: the four LONG recurrences in one native pass."""
+    supported = (torch.float32, torch.bfloat16, torch.float16, torch.float64)
+    if (write.device.type != "cpu" or write.dtype not in supported
+            or plasticity.dtype != write.dtype or torch.compiler.is_compiling()
             or _os.environ.get("DABSN_CPU_LONG_NATIVE", "1") != "1"
             or not bool(getattr(type(read), "_cpu_native_read_enabled", False))):
         return None
@@ -581,8 +582,7 @@ def _native_cpu_long(read, write: Tensor, plasticity: Tensor):
         return None
     params = (read.logit_retain, read.logit_expect_retain, read.logit_retention_decay,
               read.logit_retention_strength)
-    has_train = hasattr(ext, "dabsn_long_scan_train_cpu")
-    if torch.is_grad_enabled() and not has_train:
+    if torch.is_grad_enabled() and (not hasattr(ext, "dabsn_long_scan_train_cpu") or write.dtype == torch.float64):
         return None
     def run(l0: Tensor, e0: Tensor, r0: Tensor):
         if torch.is_grad_enabled() and any(
@@ -595,7 +595,7 @@ def _native_cpu_long(read, write: Tensor, plasticity: Tensor):
         stamp = tuple((p.data_ptr(), p._version) for p in params)
         cached = read.__dict__.get("_cpu_long_scalar_cache")
         if cached is None or cached[0] != stamp:
-            cached = (stamp, tuple(float(torch.sigmoid(p.detach())) for p in params))
+            cached = (stamp, tuple(float(torch.sigmoid(p.detach().double())) for p in params))
             read.__dict__["_cpu_long_scalar_cache"] = cached
         out, lf, ef, rf = ext.dabsn_long_scan_infer_cpu(
             write, plasticity.expand_as(write), l0, e0, r0, *cached[1])

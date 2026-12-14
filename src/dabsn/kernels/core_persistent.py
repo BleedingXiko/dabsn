@@ -33,6 +33,8 @@ recurrent state chain and every pointwise operation stay FP32.
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 from torch import Tensor
@@ -101,6 +103,42 @@ _RECURRENT: dict = {}
 _RECURRENT_SCOPE = 0
 
 
+_ONLINE_OPERANDS = ContextVar("dabsn_online_operands", default=None)
+
+
+@contextmanager
+def online_operand_scope(cache=None):
+    """Share packed weights only within an online backward step.
+
+    Autograd can execute replay on a worker thread. There it attaches the
+    dictionary from forward, but only the owning scope clears that dictionary.
+    """
+    owner = cache is None
+    if owner:
+        cache = {}
+    token = _ONLINE_OPERANDS.set(cache)
+    try:
+        yield cache
+    finally:
+        _ONLINE_OPERANDS.reset(token)
+        if owner:
+            cache.clear()
+
+
+@torch.no_grad()
+def online_operand(first, second, dtype):
+    """Detached operand for manual online gradients, ordered as supplied."""
+    cache = _ONLINE_OPERANDS.get()
+    if cache is None or torch.compiler.is_compiling() or (
+        first.is_cuda and torch.cuda.is_current_stream_capturing()
+    ):
+        return recurrent_operand(first, second, dtype)
+    # Cache per stream. An operand produced on a different stream may still
+    # be in flight, even when the parameter version is unchanged.
+    stream = torch.cuda.current_stream(first.device).cuda_stream if first.is_cuda else None
+    return _packed_operand(first, second, dtype, cache, stream)
+
+
 class recurrent_cache:
     """Context in which the core's ``cat(Ug, A)`` operand is built once per
     weight version. Opened only by inference capture (``GraphedDecoder``):
@@ -129,23 +167,35 @@ def recurrent_operand(ug: Tensor, a: Tensor, dtype: torch.dtype) -> Tensor:
     the recurrence itself). Inside ``recurrent_cache`` the result is reused
     while the very same weight tensors (identity, not address) keep their
     version; otherwise it is rebuilt every call."""
+    return _packed_operand(ug, a, dtype, _RECURRENT if _RECURRENT_SCOPE else None)
+
+
+def _packed_operand(ug, a, dtype, cache, stream=None):
     import weakref
 
     def build() -> Tensor:
+        if (ug.dtype == a.dtype == torch.float32 and dtype in (torch.bfloat16, torch.float16)
+                and not torch.is_grad_enabled() and ug.shape == a.shape and ug.device == a.device):
+            # Cast straight into the GEMM operand without a [2H,H] FP32 staging
+            # buffer. Keep the differentiable path for higher-order gradients.
+            packed = torch.empty((2 * ug.shape[0], ug.shape[1]), dtype=dtype, device=ug.device)
+            packed[:ug.shape[0]].copy_(ug)
+            packed[ug.shape[0]:].copy_(a)
+            return packed
         return torch.cat((ug, a), dim=0).to(dtype).contiguous()
 
-    if _RECURRENT_SCOPE == 0 or torch.compiler.is_compiling():
+    if cache is None or torch.compiler.is_compiling():
         return build()
     try:
         versions = (ug._version, a._version)
     except RuntimeError:  # inference tensors carry no version counter
         return build()
-    key = (id(ug), id(a), dtype)
-    hit = _RECURRENT.get(key)
+    key = (id(ug), id(a), dtype, stream)
+    hit = cache.get(key)
     if (hit is not None and hit[0]() is ug and hit[1]() is a and hit[2] == versions):
         return hit[3]
     value = build()
-    _RECURRENT[key] = (weakref.ref(ug), weakref.ref(a), versions, value)
+    cache[key] = (weakref.ref(ug), weakref.ref(a), versions, value)
     return value
 
 
@@ -155,8 +205,187 @@ def cached_recurrent_operands() -> list[Tensor]:
 
 
 _FORCED_ROUTE: str | None = None
+_NATIVE_ROWS = {f"stepwise_cpp_rows_{rows}": rows for rows in (4, 8, 16)}
+_NATIVE_ROWS_PRODUCTS = {f"{name}_products": rows for name, rows in _NATIVE_ROWS.items()}
+_ALL_NATIVE_ROWS = {**_NATIVE_ROWS, **_NATIVE_ROWS_PRODUCTS}
+
+
+def _batch_routes(batch):
+    if batch <= 8 or os.environ.get("DABSN_STEPWISE_GRAPH", "1") != "1":
+        return ()
+    return tuple(name for name, rows in _NATIVE_ROWS.items() if rows < batch)
+
+
+def _batch_product_routes(batch):
+    return tuple(f"{name}_products" for name in _batch_routes(batch))
+
+
 _STEPWISE_TUNED_TILES = {"stepwise_16": (16, 64, 8), "stepwise_channels_32": (32, 32, 8)}
-_STEPWISE_ROUTES = ("stepwise", "stepwise_cpp", *_STEPWISE_TUNED_TILES)
+_PRODUCT_TILES = {name + "_products": tile for name, tile in _STEPWISE_TUNED_TILES.items()}
+_STEPWISE_ROUTES = ("stepwise", "stepwise_cpp", "stepwise_gemv", "stepwise_products",
+                    "stepwise_cpp_products", "stepwise_cpp_gemv", "stepwise_cpp_pipeline",
+                    *_STEPWISE_TUNED_TILES, *_PRODUCT_TILES, *_ALL_NATIVE_ROWS)
+
+
+def _native_product_code(fn, route):
+    if fn is None:
+        return 0
+    if route == "stepwise_cpp_pipeline":
+        return 2
+    name = getattr(fn, "product_name", None)
+    return int(name[3:]) if name else 1
+
+
+def _gemv_candidate(batch, dtype, device, width=None):
+    if (not 1 <= batch <= 8 or _fused_stepwise_enabled()
+            or dtype not in (torch.float32, torch.bfloat16, torch.float16)
+            or (dtype != torch.float32 and (not width or width % 2))
+            or (dtype == torch.float32 and torch.get_float32_matmul_precision() != "highest")
+            or os.environ.get("DABSN_STEPWISE_CPP", "auto") != "auto"):
+        return None
+    from .cuda_ext import load_cuda_ext
+    return getattr(load_cuda_ext(device), "core_gemv", None)
+
+
+def _product_key(batch, width, dtype, reverse):
+    return ("core_product", batch, width, str(dtype), "reverse" if reverse else "forward",
+            os.environ.get("DABSN_STEPWISE_GRAPH", "1"))
+
+
+def _mma_operand(weight, out=None):
+    """Pack 16x16 tiles as [lane, four register pairs] once per scan.
+
+    Accept the transposed reverse operand directly. A graph's static buffer
+    may be filled without first materializing a contiguous transpose.
+    """
+    n, k = weight.shape
+    tiles = weight.view(n // 16, 2, 8, k // 16, 2, 4, 2).permute(0, 3, 2, 5, 4, 1, 6)
+    if out is None:
+        return tiles.contiguous().view(n, k)
+    out.view(tiles.shape).copy_(tiles)
+    return out
+
+
+def _supports_packed_mma(capability):
+    # PTX built for pre-SM80 omits the MMA body even on newer hardware.
+    # The default extension loader always targets the device directly.
+    major, minor = capability
+    if major < 8:
+        return False
+    targets = os.environ.get("TORCH_CUDA_ARCH_LIST")
+    if not targets:
+        return True
+    for target in targets.replace(";", " ").split():
+        arch = target.removesuffix("+PTX").split(".")
+        if len(arch) != 2 or not all(part.isdecimal() for part in arch):
+            continue
+        sm = tuple(map(int, arch))
+        if sm[0] == major and sm[1] <= minor:
+            return True
+        if target.endswith("+PTX") and (8, 0) <= sm <= capability:
+            return True
+    return False
+
+
+def _product_options(batch, width, dtype, device):
+    from functools import partial
+    from .cuda_ext import load_cuda_ext
+
+    simple = _gemv_candidate(batch, dtype, device, width)
+    if simple is None and not (8 < batch <= 65535 * 32 and not _fused_stepwise_enabled()
+                               and os.environ.get("DABSN_STEPWISE_CPP", "auto") == "auto"):
+        return {}
+    options = {"gemv": simple} if simple is not None else {}
+    if (width % 16 == 0 and dtype in (torch.float16, torch.bfloat16)
+            and _supports_packed_mma(torch.cuda.get_device_capability(device))):
+        mma = getattr(load_cuda_ext(device), "core_mma", None)
+        if mma is not None:
+            modes = [4, 8, 16]
+            if batch > 32:
+                modes.extend((104, 108))
+            if width % 32 == 0:
+                modes.extend((204, 208))
+                if batch > 32:
+                    modes.extend((214, 218))
+            for mode in modes:
+                def apply(x, w, out, count, op=mma):
+                    op(x, w, out, count)
+                fn = partial(apply, count=mode)
+                fn.product_name = f"mma{mode}"
+                options[fn.product_name] = fn
+    return options
+
+
+def _selected_product(route, batch, width, dtype, device, *, reverse=False):
+    if route in ("stepwise_gemv", "stepwise_cpp_gemv", "stepwise_cpp_pipeline"):
+        if reverse and dtype == torch.float32:
+            return None
+        return _gemv_candidate(batch, dtype, device, width)
+    if (route not in ("stepwise_products", "stepwise_cpp_products", *_PRODUCT_TILES,
+                      *_NATIVE_ROWS_PRODUCTS) or dtype == torch.float32):
+        return None
+    from . import autotune
+
+    key = _product_key(batch, width, dtype, reverse)
+    name = autotune.cached(key, device)
+    if name in (None, "blas"):
+        return None
+    options = _product_options(batch, width, dtype, device)
+    if name not in options:
+        autotune.manual(key, ("blas", *options))
+    return options.get(name)
+
+
+@torch.no_grad()
+def _measure_products(batch, width, dtype, device):
+    """Select forward and reverse independently, then time the complete scan.
+
+    The reverse step already has a contiguous [H,2H] weight buffer. Its
+    packing cost is included by measure_core_route in the full-step decision.
+    """
+    from . import autotune
+
+    options = _product_options(batch, width, dtype, device)
+    if not options:
+        return False
+
+    def measure(reverse):
+        key = _product_key(batch, width, dtype, reverse)
+        hit = autotune.cached(key, device)
+        if hit is not None or not autotune.measurable(device):
+            return hit
+        k, n = (2 * width, width) if reverse else (width, 2 * width)
+        generator = torch.Generator(device=device).manual_seed(0)
+        w = torch.randn((n, k), device=device, dtype=dtype, generator=generator)
+        x = torch.randn((batch, k), device=device, dtype=dtype, generator=generator)
+        out = torch.empty((batch, n), device=device, dtype=torch.float32)
+        wt = w.t()
+
+        packed = _mma_operand(w) if "mma4" in options else None
+
+        def runner(fn, operand):
+            def once():
+                fn(x, operand, out)
+            if os.environ.get("DABSN_STEPWISE_GRAPH", "1") != "1":
+                return once
+            once()
+            def repeat():
+                for _ in range(8):
+                    once()
+            graph = _capture(repeat)
+            return graph.replay if graph is not None else repeat
+
+        candidates = {"blas": runner(lambda a, _, y: _mm32_into(a, wt, y), w)}
+        for name, fn in options.items():
+            candidates[name] = runner(fn, packed if name.startswith("mma") else w)
+        return autotune.choose(key, device, candidates)
+
+    try:
+        with torch.cuda.device(device):
+            choices = (measure(False), measure(True))
+    except torch.cuda.OutOfMemoryError:
+        return False
+    return any(name in options for name in choices)
 
 
 def _core_route_key(Wx: Tensor) -> str:
@@ -167,34 +396,39 @@ def _core_route_key(Wx: Tensor) -> str:
     step = "fused" if _fused_stepwise_enabled() else os.environ.get("DABSN_STEPWISE_CPP", "auto")
     ws = os.environ.get("DABSN_CORE_WS", "auto")
     wmma = os.environ.get("DABSN_CORE_WS_TENSOR_CORES", "1")
-    return f"core|v6|{prec}|H{H}|B{autotune.bucket(B)}|T{autotune.bucket(T)}|{step}|ws={ws}/{wmma}"
+    return (f"core|v8|{prec}|H{H}|B{B}|T{autotune.bucket(T)}|{step}|ws={ws}/{wmma}"
+            f"|ext={os.environ.get('DABSN_CUDA_CPP_EXT', '1')}"
+            f"|graph={os.environ.get('DABSN_STEPWISE_GRAPH', '1')}")
+
+
+def _core_probe_shape(shape):
+    """Bound synthetic work only. Eligibility and cache keys use the real T."""
+    batch, steps, width = shape
+    return batch, min(steps, 512), width
 
 
 def online_forward_route(Wx: Tensor, recurrent: Tensor, params) -> str | None:
     """The online core forward's layout (FP32 operands and tapes, with the
     online extras): measured once per shape bucket between the persistent and
-    stepwise layouts, forward only, on synthetic inputs of this shape, and
+    stepwise layouts, forward only, on up to 512 synthetic steps, and
     cached (``kernels.autotune``). None (the default rule) where nothing may be
     measured (capture, compile, torch.distributed) and nothing is cached.
     Both layouts compute the same FP32 values up to summation order."""
     from . import autotune
 
-    if _FORCED_ROUTE in ("persistent", "stepwise", "weight_stationary"):
+    if _FORCED_ROUTE in ("persistent", *_STEPWISE_ROUTES, "weight_stationary"):
         return _FORCED_ROUTE
-    if not Wx.is_cuda or not autotune.enabled():
+    if not Wx.is_cuda or (not autotune.enabled() and autotune.manual("online_core") is None):
         return None
     B, T, H = (int(v) for v in Wx.shape)
-    key = ("core_online_v2", _core_route_key(Wx), str(recurrent.dtype),
+    cpp = os.environ.get("DABSN_CORE_ONLINE_CPP", "1") == "1"
+    key = ("core_online_v2", _core_route_key(Wx), str(recurrent.dtype), cpp,
            torch.get_float32_matmul_precision())
+    if autotune.manual(key) == "persistent" and not _persistent_grid_allowed(Wx):
+        raise autotune.KernelChoiceError("online_core=persistent exceeds the cooperative grid limits")
     hit = autotune.cached(key, Wx.device)
     if hit is not None or not autotune.measurable(Wx.device):
         return hit
-    g = torch.Generator(device=Wx.device).manual_seed(0)
-    wx = torch.randn(Wx.shape, device=Wx.device, dtype=Wx.dtype, generator=g)
-    wgx = torch.randn(Wx.shape, device=Wx.device, dtype=Wx.dtype, generator=g)
-    state = (torch.zeros(B, H, device=Wx.device), torch.ones(B, H, device=Wx.device),
-             torch.zeros(B, H, device=Wx.device))
-
     def run(route):
         def go():
             with torch.no_grad():
@@ -204,10 +438,44 @@ def online_forward_route(Wx: Tensor, recurrent: Tensor, params) -> str | None:
         return go
 
     candidates = {"stepwise": run("stepwise")}
+    if recurrent.dtype != torch.float32 and _measure_products(B, H, recurrent.dtype, Wx.device):
+        candidates["stepwise_products"] = run("stepwise_products")
+        if cpp and os.environ.get("DABSN_STEPWISE_GRAPH", "1") == "1":
+            candidates["stepwise_cpp_products"] = run("stepwise_cpp_products")
+            candidates.update({route: run(route) for route in _batch_product_routes(B)})
+    if (B >= 16 and H >= 32 and not _fused_stepwise_enabled()
+            and os.environ.get("DABSN_STEPWISE_CPP", "auto") == "auto"):
+        candidates.update({route: run(route) for route in _STEPWISE_TUNED_TILES})
+    if cpp and _gemv_candidate(B, recurrent.dtype, Wx.device, H) is not None:
+        candidates["stepwise_gemv"] = run("stepwise_gemv")
+        if os.environ.get("DABSN_STEPWISE_GRAPH", "1") == "1":
+            candidates["stepwise_cpp_gemv"] = run("stepwise_cpp_gemv")
+            if recurrent.dtype == torch.float32 and H % 4 == 0 and H >= 256:
+                candidates["stepwise_cpp_pipeline"] = run("stepwise_cpp_pipeline")
     if _persistent_grid_allowed(Wx):
         candidates["persistent"] = run("persistent")
-    if _ws_supported(B, H, recurrent.dtype, Wx.device):
+    if (cpp and (H >= 2048 or _batch_routes(B)) and not _fused_stepwise_enabled()
+            and os.environ.get("DABSN_STEPWISE_CPP", "auto") == "auto"):
+        from .cuda_ext import load_cuda_ext
+
+        ext = load_cuda_ext(Wx.device)
+        if ext is not None and all(hasattr(ext, f"launch_core_stepwise_fwd{suffix}_cuda")
+                                   for suffix in ("", "_tab")):
+            candidates["stepwise_cpp"] = run("stepwise_cpp")
+            candidates.update({route: run(route) for route in _batch_routes(B)})
+    if Wx.dtype == torch.float32 and _ws_supported(B, H, recurrent.dtype, Wx.device):
         candidates["weight_stationary"] = run("weight_stationary")
+    if len(candidates) == 1:
+        return "stepwise"
+    g = torch.Generator(device=Wx.device).manual_seed(0)
+    try:
+        shape = _core_probe_shape(Wx.shape)
+        wx = torch.randn(shape, device=Wx.device, dtype=Wx.dtype, generator=g)
+        wgx = torch.randn(shape, device=Wx.device, dtype=Wx.dtype, generator=g)
+        state = (torch.zeros(B, H, device=Wx.device), torch.ones(B, H, device=Wx.device),
+                 torch.zeros(B, H, device=Wx.device))
+    except torch.cuda.OutOfMemoryError:
+        return None
     return autotune.choose(key, Wx.device, candidates)
 
 
@@ -229,22 +497,36 @@ def measure_core_route(core, inputs: Tensor) -> None:
         return
     op_dtype = (torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda")
                 else inputs.dtype)
-    probe = torch.empty((inputs.shape[0], inputs.shape[1], core.hidden_dim),
-                        device=inputs.device, dtype=op_dtype)
+    # Eligibility and the cache key only inspect metadata.
+    probe = torch.empty((), device=inputs.device, dtype=op_dtype).expand(
+        inputs.shape[0], inputs.shape[1], core.hidden_dim)
     if not persistent_core_supported(probe):
         return
     key = _core_route_key(probe)
+    if autotune.manual(key) == "persistent" and not _persistent_grid_allowed(probe):
+        raise autotune.KernelChoiceError("core=persistent exceeds the cooperative grid limits")
     if autotune.cached(key, inputs.device) is not None or not autotune.measurable(inputs.device):
         return
-    twin = copy.deepcopy(core)
-    x = torch.randn(inputs.shape, device=inputs.device, dtype=inputs.dtype)
+    try:
+        twin = copy.deepcopy(core)
+        generator = torch.Generator(device=inputs.device).manual_seed(0)
+        x = torch.randn(_core_probe_shape(inputs.shape), device=inputs.device,
+                        dtype=inputs.dtype, generator=generator)
+    except torch.cuda.OutOfMemoryError:
+        return
 
     def runner(route):
         def run():
             global _FORCED_ROUTE
             _FORCED_ROUTE = route
             try:
-                with torch.enable_grad():
+                # Each trial creates a fresh leaf. Caching casts of those
+                # leaves retains one full input per trial in the outer AMP
+                # context, even after the trial's backward has completed.
+                with torch.enable_grad(), torch.autocast(
+                    "cuda", enabled=torch.is_autocast_enabled("cuda"),
+                    dtype=torch.get_autocast_dtype("cuda"), cache_enabled=False,
+                ):
                     twin.zero_grad(set_to_none=True)
                     xi = x.detach().requires_grad_()
                     tapes = twin(xi, return_writes=True, return_cocktail=True)
@@ -254,6 +536,19 @@ def measure_core_route(core, inputs: Tensor) -> None:
         return run
 
     candidates = {"batched": runner("batched")}
+    if op_dtype != torch.float32 and _measure_products(
+            inputs.shape[0], core.hidden_dim, op_dtype, inputs.device):
+        candidates["stepwise_products"] = runner("stepwise_products")
+        if os.environ.get("DABSN_STEPWISE_GRAPH", "1") == "1":
+            candidates["stepwise_cpp_products"] = runner("stepwise_cpp_products")
+            candidates.update({route: runner(route) for route in _batch_product_routes(inputs.shape[0])})
+    elif op_dtype == torch.float32 and _gemv_candidate(
+            inputs.shape[0], op_dtype, inputs.device, core.hidden_dim) is not None:
+        candidates["stepwise_gemv"] = runner("stepwise_gemv")
+        if os.environ.get("DABSN_STEPWISE_GRAPH", "1") == "1":
+            candidates["stepwise_cpp_gemv"] = runner("stepwise_cpp_gemv")
+            if core.hidden_dim % 4 == 0 and core.hidden_dim >= 256:
+                candidates["stepwise_cpp_pipeline"] = runner("stepwise_cpp_pipeline")
     within_limits = _persistent_grid_allowed(probe)
     if within_limits:
         candidates["persistent"] = runner("persistent")
@@ -262,7 +557,11 @@ def measure_core_route(core, inputs: Tensor) -> None:
     if (op_dtype == torch.bfloat16 and core.hidden_dim >= 1024 and 16 <= inputs.shape[0] <= 128
             and not _fused_stepwise_enabled() and os.environ.get("DABSN_STEPWISE_CPP") != "1"):
         candidates.update({route: runner(route) for route in _STEPWISE_TUNED_TILES})
-    if (core.hidden_dim >= 2048 and not _fused_stepwise_enabled()
+        # A product can win only one direction. Keep the measured forward
+        # and reverse choices while varying the pointwise tile independently.
+        if "stepwise_products" in candidates:
+            candidates.update({route: runner(route) for route in _PRODUCT_TILES})
+    if ((core.hidden_dim >= 2048 or _batch_routes(inputs.shape[0])) and not _fused_stepwise_enabled()
             and os.environ.get("DABSN_STEPWISE_CPP", "auto") == "auto"):
         from .cuda_ext import load_cuda_ext
 
@@ -271,6 +570,7 @@ def measure_core_route(core, inputs: Tensor) -> None:
                                    for direction in ("fwd", "bwd")
                                    for suffix in ("_cuda", "_tab_cuda")):
             candidates["stepwise_cpp"] = runner("stepwise_cpp")
+            candidates.update({route: runner(route) for route in _batch_routes(inputs.shape[0])})
     if _ws_supported(int(inputs.shape[0]), int(core.hidden_dim), op_dtype, inputs.device):
         candidates["weight_stationary"] = runner("weight_stationary")
     autotune.choose(key, inputs.device, candidates)
@@ -452,7 +752,8 @@ if _HAS_TRITON:
                    beta, kappa, recover, ks, ky, kb, kn, kbias, rs, ry, rb, rn, rbias,
                    decay, kc, rc, alpha, lam, sig_lam, suppress, sig_lk):
         """Reverse step up to the recurrent product (``_backward_step`` order)."""
-        nov = _tanh(tl.abs(ay - b_prev))
+        diff = ay - b_prev
+        nov = _tanh(tl.abs(diff))
         tanh_b = _tanh(b_prev)
         neff = nov * (1.0 - suppress * c_t)
         k_sig = ks * gate + ky * y + kb * tanh_b + kn * neff + kbias + kc * c_t
@@ -492,10 +793,8 @@ if _HAS_TRITON:
         g_stress = g_c_new * (1.0 - decay)
         g_nov = gnov_eff * (1.0 - suppress * c_new) + g_stress * (1.0 - e_prev)
         g_e_prev_cort = -g_stress * nov
-        diff = ay - b_prev
-        nc = _tanh(tl.abs(diff))
         sgn = tl.where(diff > 0.0, 1.0, tl.where(diff < 0.0, -1.0, 0.0))
-        d_nov = (gnov0 + g_nov) * (1.0 - nc * nc) * sgn
+        d_nov = (gnov0 + g_nov) * (1.0 - nov * nov) * sgn
         d_expr = d_expr_main + d_nov
         return (
             dgate_pre,
@@ -760,25 +1059,25 @@ if _HAS_TRITON:
         gb = tl.load(GB + sidx, mask=mask, other=0.0)
         ge = tl.load(GE + sidx, mask=mask, other=0.0)
         gc = tl.load(GC + sidx, mask=mask, other=0.0)
-        a0 = tl.zeros((BM, BN), dtype=tl.float32)
-        a1 = tl.zeros((BM, BN), dtype=tl.float32)
-        a2 = tl.zeros((BM, BN), dtype=tl.float32)
-        a3 = tl.zeros((BM, BN), dtype=tl.float32)
-        a4 = tl.zeros((BM, BN), dtype=tl.float32)
-        a5 = tl.zeros((BM, BN), dtype=tl.float32)
-        a6 = tl.zeros((BM, BN), dtype=tl.float32)
-        a7 = tl.zeros((BM, BN), dtype=tl.float32)
-        a8 = tl.zeros((BM, BN), dtype=tl.float32)
-        a9 = tl.zeros((BM, BN), dtype=tl.float32)
-        a10 = tl.zeros((BM, BN), dtype=tl.float32)
-        a11 = tl.zeros((BM, BN), dtype=tl.float32)
-        a12 = tl.zeros((BM, BN), dtype=tl.float32)
-        a13 = tl.zeros((BM, BN), dtype=tl.float32)
-        a14 = tl.zeros((BM, BN), dtype=tl.float32)
-        a15 = tl.zeros((BM, BN), dtype=tl.float32)
-        s0 = tl.zeros((BM, BN), dtype=tl.float32)
-        s1 = tl.zeros((BM, BN), dtype=tl.float32)
-        s2 = tl.zeros((BM, BN), dtype=tl.float32)
+        a0 = tl.zeros((BN,), dtype=tl.float32)
+        a1 = tl.zeros((BN,), dtype=tl.float32)
+        a2 = tl.zeros((BN,), dtype=tl.float32)
+        a3 = tl.zeros((BN,), dtype=tl.float32)
+        a4 = tl.zeros((BN,), dtype=tl.float32)
+        a5 = tl.zeros((BN,), dtype=tl.float32)
+        a6 = tl.zeros((BN,), dtype=tl.float32)
+        a7 = tl.zeros((BN,), dtype=tl.float32)
+        a8 = tl.zeros((BN,), dtype=tl.float32)
+        a9 = tl.zeros((BN,), dtype=tl.float32)
+        a10 = tl.zeros((BN,), dtype=tl.float32)
+        a11 = tl.zeros((BN,), dtype=tl.float32)
+        a12 = tl.zeros((BN,), dtype=tl.float32)
+        a13 = tl.zeros((BN,), dtype=tl.float32)
+        a14 = tl.zeros((BN,), dtype=tl.float32)
+        a15 = tl.zeros((BN,), dtype=tl.float32)
+        s0 = 0.0
+        s1 = 0.0
+        s2 = 0.0
         (y, b_prev, c_prev, e_prev, gate, p, ay, c_t, gy0, gbo, gnov0, gp0, gay0, gwrite, ge_out,
          gco) = _bwd_load(U, ETape, CTape, GTape, Plas, Expr, B0, C0, GU, GNov, GP, GAy, GWr, GEo,
                           GCo, m, n, T - 1, B, T, H, HAS_GU, HAS_GNOV, HAS_GP, HAS_GAY, HAS_GWR,
@@ -799,25 +1098,25 @@ if _HAS_TRITON:
             gidx = (m[:, None] * T + t) * gua_st + n[None, :]
             tl.store(GWgx + gidx, dgate_pre.to(GT), mask=mask, eviction_policy="evict_first")
             tl.store(Day + gidx, d_expr.to(GT), mask=mask, eviction_policy="evict_first")
-            a0 += p0 * fm
-            a1 += p1 * fm
-            a2 += p2 * fm
-            a3 += p3 * fm
-            a4 += p4 * fm
-            a5 += p5 * fm
-            a6 += p6 * fm
-            a7 += p7 * fm
-            a8 += p8 * fm
-            a9 += p9 * fm
-            a10 += p10 * fm
-            a11 += p11 * fm
-            a12 += p12 * fm
-            a13 += p13 * fm
-            a14 += p14 * fm
-            a15 += p15 * fm
-            s0 += q0 * fm
-            s1 += q1 * fm
-            s2 += q2 * fm
+            a0 += tl.sum(p0 * fm, 0)
+            a1 += tl.sum(p1 * fm, 0)
+            a2 += tl.sum(p2 * fm, 0)
+            a3 += tl.sum(p3 * fm, 0)
+            a4 += tl.sum(p4 * fm, 0)
+            a5 += tl.sum(p5 * fm, 0)
+            a6 += tl.sum(p6 * fm, 0)
+            a7 += tl.sum(p7 * fm, 0)
+            a8 += tl.sum(p8 * fm, 0)
+            a9 += tl.sum(p9 * fm, 0)
+            a10 += tl.sum(p10 * fm, 0)
+            a11 += tl.sum(p11 * fm, 0)
+            a12 += tl.sum(p12 * fm, 0)
+            a13 += tl.sum(p13 * fm, 0)
+            a14 += tl.sum(p14 * fm, 0)
+            a15 += tl.sum(p15 * fm, 0)
+            s0 += tl.sum(tl.sum(q0 * fm, 1), 0)
+            s1 += tl.sum(tl.sum(q1 * fm, 1), 0)
+            s2 += tl.sum(tl.sum(q2 * fm, 1), 0)
             y_t = y
             (y, b_prev, c_prev, e_prev, gate, p, ay, c_t, gy0, gbo, gnov0, gp0, gay0, gwrite,
              ge_out, gco) = _bwd_load(U, ETape, CTape, GTape, Plas, Expr, B0, C0, GU, GNov, GP,
@@ -833,25 +1132,25 @@ if _HAS_TRITON:
         tl.store(GC + sidx, gc, mask=mask)
         nmask = n < H
         base = PPart + mt * 16 * H + n
-        tl.store(base + 0 * H, tl.sum(a0, 0), mask=nmask)
-        tl.store(base + 1 * H, tl.sum(a1, 0), mask=nmask)
-        tl.store(base + 2 * H, tl.sum(a2, 0), mask=nmask)
-        tl.store(base + 3 * H, tl.sum(a3, 0), mask=nmask)
-        tl.store(base + 4 * H, tl.sum(a4, 0), mask=nmask)
-        tl.store(base + 5 * H, tl.sum(a5, 0), mask=nmask)
-        tl.store(base + 6 * H, tl.sum(a6, 0), mask=nmask)
-        tl.store(base + 7 * H, tl.sum(a7, 0), mask=nmask)
-        tl.store(base + 8 * H, tl.sum(a8, 0), mask=nmask)
-        tl.store(base + 9 * H, tl.sum(a9, 0), mask=nmask)
-        tl.store(base + 10 * H, tl.sum(a10, 0), mask=nmask)
-        tl.store(base + 11 * H, tl.sum(a11, 0), mask=nmask)
-        tl.store(base + 12 * H, tl.sum(a12, 0), mask=nmask)
-        tl.store(base + 13 * H, tl.sum(a13, 0), mask=nmask)
-        tl.store(base + 14 * H, tl.sum(a14, 0), mask=nmask)
-        tl.store(base + 15 * H, tl.sum(a15, 0), mask=nmask)
-        tl.store(SPart + pid * 3 + 0, tl.sum(tl.sum(s0, 1), 0))
-        tl.store(SPart + pid * 3 + 1, tl.sum(tl.sum(s1, 1), 0))
-        tl.store(SPart + pid * 3 + 2, tl.sum(tl.sum(s2, 1), 0))
+        tl.store(base + 0 * H, a0, mask=nmask)
+        tl.store(base + 1 * H, a1, mask=nmask)
+        tl.store(base + 2 * H, a2, mask=nmask)
+        tl.store(base + 3 * H, a3, mask=nmask)
+        tl.store(base + 4 * H, a4, mask=nmask)
+        tl.store(base + 5 * H, a5, mask=nmask)
+        tl.store(base + 6 * H, a6, mask=nmask)
+        tl.store(base + 7 * H, a7, mask=nmask)
+        tl.store(base + 8 * H, a8, mask=nmask)
+        tl.store(base + 9 * H, a9, mask=nmask)
+        tl.store(base + 10 * H, a10, mask=nmask)
+        tl.store(base + 11 * H, a11, mask=nmask)
+        tl.store(base + 12 * H, a12, mask=nmask)
+        tl.store(base + 13 * H, a13, mask=nmask)
+        tl.store(base + 14 * H, a14, mask=nmask)
+        tl.store(base + 15 * H, a15, mask=nmask)
+        tl.store(SPart + pid * 3 + 0, s0)
+        tl.store(SPart + pid * 3 + 1, s1)
+        tl.store(SPart + pid * 3 + 2, s2)
 
     # ---------------------------------------------------------- reverse, general
     @triton.jit
@@ -985,6 +1284,26 @@ if _HAS_TRITON:
 if _HAS_TRITON:
 
     # ------------------------------------------------------ stepwise layout
+    @triton.jit
+    def _finish_reverse(U, GYP, ADJ, GBP, GB, GWX, SIZE, H, SU, SW,
+                        BLOCK: tl.constexpr):
+        i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = i < SIZE
+        b, h = i // H, i % H
+        y = tl.load(U + b * SU + h, mask, 0.).to(tl.float32)
+        dy = tl.load(GYP + i, mask, 0.) + tl.load(ADJ + i, mask, 0.)
+        pre = dy * (1. - y * y)
+        tl.store(GB + i, tl.load(GBP + i, mask, 0.) + pre, mask)
+        tl.store(GWX + b * SW + h, pre, mask)
+
+    def _finish_reverse_into(U, gyp, adj, gbp, gb, gWx):
+        # The last adjoint belongs to the first input, whose tape is strided.
+        size = gb.numel()
+        with torch.cuda.device(U.device):
+            _finish_reverse[(triton.cdiv(size, 256),)](
+                U, gyp, adj, gbp, gb, gWx, size, gb.shape[-1], U.stride(0),
+                gWx.stride(0), BLOCK=256, num_warps=4, enable_fp_fusion=False)
+
     # Large batches: the recurrent product of each step is ONE cuBLAS GEMM
     # (FP32 result) and the whole pointwise step ONE kernel over (batch tile,
     # unit tile) -- the same ``_fwd_math``/``_bwd_local`` as the persistent
@@ -1233,11 +1552,12 @@ def _native_stepwise_selected(shape_like: Tensor, *, tuned: bool = True) -> bool
     return tuned and _tuned_stepwise_route(shape_like) == "stepwise_cpp"
 
 
-def _stepwise_tile(shape_like: Tensor, default, *, tuned: bool = True):
+def _stepwise_tile(shape_like: Tensor, default, *, tuned: bool = True, route=None):
     if _fused_stepwise_enabled():
         return _STEP_FUSED_TILE
-    route = _tuned_stepwise_route(shape_like) if tuned else None
-    return _STEPWISE_TUNED_TILES.get(route, default)
+    if route is None and tuned:
+        route = _tuned_stepwise_route(shape_like)
+    return _STEPWISE_TUNED_TILES.get(route, _PRODUCT_TILES.get(route, default))
 
 
 def _stepwise_selected(shape_like: Tensor) -> bool:
@@ -1378,19 +1698,24 @@ def _replay_step_chunks(entry, begin, steps, run):
 
 
 def _stepwise_forward_graphed(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0, c0, U, tapes, extras,
-                              online_extras):
+                              online_extras, native, gemv=None, route=None):
     B, T, H = Wx.shape
     dev = Wx.device
     rdt = recurrent.dtype
     from .cuda_ext import load_cuda_ext
 
     fused = _fused_stepwise_enabled()
-    ext = load_cuda_ext(dev) if not fused and _native_stepwise_selected(Wx, tuned=not online_extras) else None
+    ext = load_cuda_ext(dev) if not fused and native else None
     use_cpp = ext is not None and hasattr(ext, "launch_core_stepwise_fwd_tab_cuda")
+    product = _native_product_code(gemv, route)
     allow_tf32 = torch.get_float32_matmul_precision() != "highest"
-    tile = _stepwise_tile(Wx, _STEP_FWD, tuned=not online_extras and not use_cpp)
+    tile = _stepwise_tile(Wx, _STEP_FWD, tuned=not online_extras and not use_cpp,
+                          route=route if online_extras else None)
+    rows = _ALL_NATIVE_ROWS.get(route, _STEP_BM) if use_cpp else _STEP_BM
     key = ("fwd", dev.index, B, T, H, wx_st, wgx_st, Wx.dtype, U.dtype, rdt, bool(online_extras),
-           "cpp" if use_cpp else ("fused" if fused else "gemm", tile),
+           rows,
+           ("cpp", product) if use_cpp else ("fused" if fused else getattr(gemv, "product_name", "gemv")
+                                   if gemv else "gemm", tile),
            allow_tf32 if rdt == torch.float32 else True)
     entry = _STEP_GRAPHS.get(key)
     fresh = entry is None
@@ -1408,7 +1733,10 @@ def _stepwise_forward_graphed(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0,
         }
     rec, st, ybuf, g, tab = entry["rec"], entry["st"], entry["ybuf"], entry["g"], entry["tab"]
     _serialize_begin(dev)
-    rec.copy_(recurrent)
+    if hasattr(gemv, "product_name"):
+        _mma_operand(recurrent, rec)
+    else:
+        rec.copy_(recurrent)
     if not use_cpp and not fused:
         rt = rec.t()
     entry["params"].copy_(packed)
@@ -1421,7 +1749,7 @@ def _stepwise_forward_graphed(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0,
             if not ext.launch_core_stepwise_fwd_tab_cuda(
                 tab, entry["step"], g, entry["params"], st, ybuf, rec,
                 int(B), int(T), int(H), int(count), int(wx_st), int(wgx_st),
-                Wx.dtype, U.dtype, bool(online_extras), bool(allow_tf32),
+                Wx.dtype, U.dtype, bool(online_extras), bool(allow_tf32), product, rows,
             ):
                 raise RuntimeError("C++ stepwise forward chunk launch failed")
     else:
@@ -1432,7 +1760,9 @@ def _stepwise_forward_graphed(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0,
 
         def loop(count):
             for t in range(count):
-                if not fused:
+                if gemv is not None:
+                    gemv(ybuf[t % 2], rec, g)
+                elif not fused:
                     _mm32_into(ybuf[t % 2], rt, g)
                 _step_fwd_tab[grid](tab, entry["step"], g, entry["params"], *st, ybuf[(t + 1) % 2],
                                     B, T, H, t, wx_st, wgx_st,
@@ -1448,19 +1778,26 @@ def _stepwise_forward_graphed(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0,
     return final
 
 
-def _stepwise_forward(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0, c0, U, tapes, extras, online_extras):
+def _stepwise_forward(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0, c0, U, tapes, extras,
+                      online_extras, route=None):
     if Wgx.data_ptr() % 16 != 0:
         Wgx = Wgx.contiguous()
         wgx_st = int(Wgx.shape[-1])
     if Wx.data_ptr() % 16 != 0:
         Wx = Wx.contiguous()
         wx_st = int(Wx.shape[-1])
+    native = route == "stepwise_cpp" or _native_stepwise_selected(Wx, tuned=not online_extras)
+    chosen = route if route is not None or online_extras else _tuned_stepwise_route(Wx)
+    gemv = None if native else _selected_product(
+        chosen, Wx.shape[0], Wx.shape[-1], recurrent.dtype, Wx.device)
     if _step_graph_usable(Wx, Wgx, U, *tapes, *extras):
         return _stepwise_forward_graphed(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0, c0, U, tapes,
-                                         extras, online_extras)
+                                         extras, online_extras,
+                                         native or chosen in _ALL_NATIVE_ROWS or chosen in ("stepwise_cpp_products", "stepwise_cpp_gemv",
+                                                              "stepwise_cpp_pipeline"), gemv, chosen)
     B, T, H = Wx.shape
     fused = _fused_stepwise_enabled()
-    if not fused and Wx.is_cuda and _native_stepwise_selected(Wx, tuned=not online_extras):
+    if not fused and Wx.is_cuda and native:
         from .cuda_ext import load_cuda_ext
 
         ext = load_cuda_ext(Wx.device)
@@ -1476,14 +1813,21 @@ def _stepwise_forward(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0, c0, U, 
     # Keep the recurrent weight in the same layout as the native GEMM. A
     # materialized FP32 transpose can round a preactivation to a gate boundary.
     rt = None if fused else recurrent.t()
+    if hasattr(gemv, "product_name"):
+        recurrent = _mma_operand(recurrent)
     ybuf = [torch.empty((B, H), device=Wx.device, dtype=recurrent.dtype) for _ in range(2)]
     ybuf[0].copy_(torch.tanh(Wx[:, 0].float() + st[0]))
-    bm, bn, warps = _stepwise_tile(Wx, _STEP_FWD, tuned=not online_extras)
+    bm, bn, warps = _stepwise_tile(Wx, _STEP_FWD, tuned=not online_extras,
+                                   route=route if online_extras else None)
     precision = _input_precision(recurrent.dtype)
     grid = (triton.cdiv(B, bm), triton.cdiv(H, bn))
     with torch.cuda.device(Wx.device):
         for t in range(T):
-            g = None if fused else _mm32(ybuf[t % 2], rt)
+            if gemv is not None:
+                g = torch.empty((B, 2 * H), dtype=torch.float32, device=Wx.device)
+                gemv(ybuf[t % 2], recurrent, g)
+            else:
+                g = None if fused else _mm32(ybuf[t % 2], rt)
             _step_fwd[grid](g, Wx, Wgx, packed, *st, ybuf[(t + 1) % 2], U, *tapes, *extras,
                             B, T, H, t, wx_st, wgx_st, EXTRA=bool(online_extras), BM=bm, BN=bn,
                             YCurrent=ybuf[t % 2] if fused else None, W=recurrent if fused else None,
@@ -1511,7 +1855,12 @@ def _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression
     rdt = recurrent.dtype
     from .cuda_ext import load_cuda_ext
 
-    ext = load_cuda_ext(dev) if not fused and _native_stepwise_selected(plasticity) else None
+    route = _tuned_stepwise_route(plasticity)
+    native = _native_stepwise_selected(plasticity) or route in _ALL_NATIVE_ROWS or route in (
+        "stepwise_cpp_products", "stepwise_cpp_gemv", "stepwise_cpp_pipeline")
+    ext = load_cuda_ext(dev) if not fused and native else None
+    gemv = _selected_product(route, B, H, rdt, dev, reverse=True)
+    product = _native_product_code(gemv, route)
     grad_codes = [(_dtype_code(dt) if fl else -1) for dt, fl in zip(gdt, flags)]
     use_cpp = (
         ext is not None
@@ -1520,17 +1869,21 @@ def _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression
     )
     tile = _stepwise_tile(plasticity, _STEP_BWD, tuned=not use_cpp)
     bm, bn, warps = tile
+    if use_cpp:
+        bm = _ALL_NATIVE_ROWS.get(route, _STEP_BM)
     nb, nu = triton.cdiv(B, bm), triton.cdiv(H, bn)
     allow_tf32 = torch.get_float32_matmul_precision() != "highest"
     key = ("bwd", dev.index, B, T, H, gua_st, U.dtype, gWx.dtype, rdt, gdt, tuple(flags),
-           "cpp" if use_cpp else ("fused" if fused else "gemm", tile),
+           bm,
+           ("cpp", product) if use_cpp else ("fused" if fused else getattr(gemv, "product_name", "gemv")
+                                   if gemv else "gemm", tile),
            allow_tf32 if rdt == torch.float32 else True)
     entry = _STEP_GRAPHS.get(key)
     fresh = entry is None
     if fresh:
         f32 = dict(device=dev, dtype=torch.float32)
         rec_shape = recurrent.t().shape if fused else (
-            recurrent.shape if use_cpp or rdt == torch.float32 else recurrent.t().shape
+            recurrent.shape if (use_cpp and not product) or rdt == torch.float32 else recurrent.t().shape
         )
         entry = {
             "rec": _shared_operand(dev, rec_shape, rdt),
@@ -1551,9 +1904,11 @@ def _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression
     gyp, gbp, adj, dout = entry["gyp"], entry["gbp"], entry["adj"], entry["dout"]
     ppart, spart = entry["ppart"], entry["spart"]
     _serialize_begin(dev)
-    if fused:
+    if hasattr(gemv, "product_name"):
+        _mma_operand(recurrent.t(), rec)
+    elif fused:
         rec.copy_(recurrent.t())
-    elif use_cpp:
+    elif use_cpp and not product:
         rec.copy_(recurrent)
     else:
         rec.copy_(recurrent if rdt == torch.float32 else recurrent.t())
@@ -1570,7 +1925,7 @@ def _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression
             if not ext.launch_core_stepwise_bwd_tab_cuda(
                 tab, entry["step"], entry["params"], g3, gyp, gbp, adj, dout, ppart, spart, rec,
                 int(B), int(T), int(H), 1, int(nu), int(gua_st),
-                U.dtype, gWx.dtype, grad_codes, False, bool(allow_tf32),
+                U.dtype, gWx.dtype, grad_codes, False, bool(allow_tf32), product, bm,
             ):
                 raise RuntimeError("C++ stepwise backward initial step failed")
 
@@ -1578,7 +1933,7 @@ def _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression
             if not ext.launch_core_stepwise_bwd_tab_cuda(
                 tab, entry["step"], entry["params"], g3, gyp, gbp, adj, dout, ppart, spart, rec,
                 int(B), int(T), int(H), int(count), int(nu), int(gua_st),
-                U.dtype, gWx.dtype, grad_codes, True, bool(allow_tf32),
+                U.dtype, gWx.dtype, grad_codes, True, bool(allow_tf32), product, bm,
             ):
                 raise RuntimeError("C++ stepwise backward chunk launch failed")
     else:
@@ -1599,7 +1954,9 @@ def _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression
                 B, T, H, i, nu, gua_st, FINISH=finish, DIn=inbound, Wt=rec if fused else None,
                 BK=32 if fused else 0, IP=precision, **meta,
             )
-            if not fused:
+            if gemv is not None:
+                gemv(dout, rec, adj)
+            elif not fused:
                 _mm32_into(dout, rec_mm, adj)
 
         def step0():
@@ -1616,12 +1973,9 @@ def _stepwise_backward_graphed(U, e_tape, c_tape, s_tape, plasticity, expression
         _replay_step_chunks(entry, 1, T, loop)
         if fused:
             _mm32_into(buffers[(T - 1) % 2], rec.t(), adj)
-        y0 = U[:, 0, :H].float()
-        gpre = (gyp + adj) * (1.0 - y0 * y0)
-        gb.copy_(gbp + gpre)
+        _finish_reverse_into(U, gyp, adj, gbp, gb, gWx)
         ge.copy_(g3[1])
         gc.copy_(g3[2])
-        gWx[:, 0].copy_(gpre.to(gWx.dtype))
         result = ppart.sum(0), spart.sum(0)
         _serialize_end(dev)
         if fresh:
@@ -1661,7 +2015,14 @@ def _stepwise_backward(U, e_tape, c_tape, s_tape, plasticity, expression, initia
     adj = None
     dout = torch.empty((B, 2 * H), device=dev, dtype=recurrent.dtype)
     buffers = (dout, torch.empty_like(dout) if fused else dout)
-    wt = recurrent.t().contiguous() if fused or recurrent.dtype != torch.float32 else None
+    gemv = _selected_product(_tuned_stepwise_route(plasticity), B, H, recurrent.dtype,
+                             dev, reverse=True)
+    if hasattr(gemv, "product_name"):
+        wt = _mma_operand(recurrent.t())
+    else:
+        wt = recurrent.t().contiguous() if fused or recurrent.dtype != torch.float32 else None
+    if gemv is not None:
+        adj = torch.empty_like(gyp)
     rec_mm = recurrent if wt is None else wt.t()
     precision = _input_precision(recurrent.dtype)
     ppart = torch.zeros((nb, 16, H), device=dev, dtype=torch.float32)
@@ -1676,24 +2037,48 @@ def _stepwise_backward(U, e_tape, c_tape, s_tape, plasticity, expression, initia
                                 DIn=buffers[(i - 1) % 2] if fused and i > 0 else None,
                                 Wt=wt if fused else None, BK=32 if fused else 0, IP=precision,
                                 num_warps=warps)
-            if not fused:
+            if gemv is not None:
+                gemv(dout, wt, adj)
+            elif not fused:
                 adj = _mm32(dout, rec_mm)
         if fused:
             adj = _mm32(buffers[(T - 1) % 2], rec_mm)
-    y0 = U[:, 0, :H].float()
-    gpre = (gyp + adj) * (1.0 - y0 * y0)
-    gb.copy_(gbp + gpre)
-    gWx[:, 0].copy_(gpre.to(gWx.dtype))
+    _finish_reverse_into(U, gyp, adj, gbp, gb, gWx)
     return ppart.sum(0), spart.sum(0)
 
 
 def pack_core_params(params) -> Tensor:
-    """[19, H] FP32 in the batched-runtime parameter order (scalars broadcast)."""
-    H = max(int(value.numel()) for value in params)
-    return torch.stack(
-        [value.detach().float().reshape(-1).expand(H) if value.numel() == 1
-         else value.detach().float().reshape(H) for value in params]
-    ).contiguous()
+    """[19, H] FP32 in the batched-runtime parameter order (scalars broadcast).
+
+    Reused across chunks within an ``online_operand_scope`` while every
+    parameter's identity and version counter remain unchanged."""
+    import weakref
+
+    def build() -> Tensor:
+        H = max(int(value.numel()) for value in params)
+        return torch.stack(
+            [value.detach().float().reshape(-1).expand(H) if value.numel() == 1
+             else value.detach().float().reshape(H) for value in params]
+        ).contiguous()
+
+    cache = _ONLINE_OPERANDS.get()
+    if cache is None or torch.compiler.is_compiling():
+        return build()
+    first = params[0]
+    if first.is_cuda and torch.cuda.is_current_stream_capturing():
+        return build()
+    try:
+        versions = tuple(value._version for value in params)
+    except RuntimeError:
+        return build()
+    stream = torch.cuda.current_stream(first.device).cuda_stream if first.is_cuda else None
+    key = ("pack_params", tuple(id(value) for value in params), stream)
+    hit = cache.get(key)
+    if hit is not None and hit[1] == versions and all(ref() is v for ref, v in zip(hit[0], params)):
+        return hit[2]
+    value = build()
+    cache[key] = (tuple(weakref.ref(v) for v in params), versions, value)
+    return value
 
 
 @on_tensor_device
@@ -1749,11 +2134,11 @@ def persistent_forward_tapes(
                     return (U, *tapes, *final, *extras)
                 return (U, *tapes, *final)
     stepwise = _stepwise_selected(Wx) if route is None else (
-        route == "stepwise" or (use_ws and not _persistent_grid_allowed(Wx))
+        route in _STEPWISE_ROUTES or (use_ws and not _persistent_grid_allowed(Wx))
     )
     if stepwise:
         final = _stepwise_forward(Wx, Wgx, wx_st, wgx_st, recurrent, packed, b0, e0, c0, U, tapes, extras,
-                                  online_extras)
+                                  online_extras, route)
         if online_extras:
             return (U, *tapes, *final, *extras)
         return (U, *tapes, *final)

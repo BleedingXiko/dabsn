@@ -66,7 +66,9 @@ def test_backward_grads_match_and_are_chunk_invariant(chunk_budget):
 
 
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
-def test_bf16_chunked_loss_uses_forward_logits_and_fp32_gradient_products(weight_dtype):
+def test_bf16_chunked_loss_matches_autocast_reference_and_optional_fp32_products(
+    monkeypatch, weight_dtype
+):
     import torch.nn.functional as F
 
     torch.manual_seed(12)
@@ -74,17 +76,32 @@ def test_bf16_chunked_loss_uses_forward_logits_and_fp32_gradient_products(weight
     weight = torch.randn(31, 11, dtype=weight_dtype, requires_grad=True)
     bias = torch.randn(31, dtype=weight_dtype, requires_grad=True)
     targets = torch.randint(weight.shape[0], (hidden.shape[0],))
+
+    # Default under BF16 autocast: matches PyTorch's F.cross_entropy(F.linear(...).float(), y)
+    # with BF16 gradient GEMMs and FP32 softmax + weight-gradient accumulation.
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        expected_logits = F.linear(hidden, weight, bias).float()
-        loss = chunked_linear_cross_entropy(
+        ref_loss = F.cross_entropy(F.linear(hidden, weight, bias).float(), targets)
+        got_loss = chunked_linear_cross_entropy(
             hidden, weight, bias, targets, chunk_budget=weight.shape[0] * 3,
         )
-    torch.testing.assert_close(loss, F.cross_entropy(expected_logits, targets))
+    torch.testing.assert_close(got_loss, ref_loss)
+    ref_grads = torch.autograd.grad(ref_loss, (hidden, weight, bias))
+    got_grads = torch.autograd.grad(got_loss, (hidden, weight, bias))
+    for got, want in zip(got_grads, ref_grads):
+        torch.testing.assert_close(got, want, atol=5e-3, rtol=2e-2)
+
+    # Explicit opt-in FP32 gradient products still preserve exact FP32 matmul contract.
+    monkeypatch.setenv("DABSN_LOSS_FP32_GRAD_PRODUCTS", "1")
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        expected_logits = F.linear(hidden, weight, bias).float()
+        loss_fp32 = chunked_linear_cross_entropy(
+            hidden, weight, bias, targets, chunk_budget=weight.shape[0] * 3,
+        )
     prob = torch.softmax(expected_logits.detach(), dim=-1)
     prob[torch.arange(targets.numel()), targets] -= 1
     prob.div_(targets.numel())
     expected = (prob @ weight.detach().float(), prob.t() @ hidden.detach().float(), prob.sum(0))
-    for got, want in zip(torch.autograd.grad(loss, (hidden, weight, bias)), expected):
+    for got, want in zip(torch.autograd.grad(loss_fp32, (hidden, weight, bias)), expected):
         torch.testing.assert_close(got, want.to(got.dtype), atol=1e-7, rtol=1e-6)
 
 

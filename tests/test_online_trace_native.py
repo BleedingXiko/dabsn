@@ -108,6 +108,24 @@ def test_native_budget_weights_handle_zero_and_negative_jacobians():
         torch.testing.assert_close(left, right)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("steps,state", [(4, 2), (17, 129), (256, 512), (513, 65)])
+def test_prefetched_budget_weights_match_packed(monkeypatch, steps, state):
+    from dabsn.kernels import autotune
+    from dabsn.kernels.online_trace import budget_trace_weights
+
+    torch.manual_seed(15)
+    jac = torch.rand(3, steps, state, device="cuda").mul_(2).sub_(1)
+    jac[:, ::11] = 0
+    for signal in (torch.randn_like(jac), torch.randn(*jac.shape, 3, device="cuda")[..., 0]):
+        results = []
+        for route in ("packed", "warp4", "block8"):
+            monkeypatch.setattr(autotune, "choose", lambda *args: route)
+            results.append(budget_trace_weights(jac, signal))
+        for actual in results[1:]:
+            torch.testing.assert_close(actual, results[0], atol=0, rtol=0)
+
+
 def _kernel_bodies():
     from pathlib import Path
     from triton_cpu_emulator import load_kernel_bodies

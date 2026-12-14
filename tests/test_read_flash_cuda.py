@@ -110,15 +110,27 @@ def test_fused_read_bf16_within_operand_error_and_deterministic():
     cot = torch.randn(3, 200, 64, device="cuda", dtype=torch.float64)
     expected = _run(_reference, [t.detach().double().requires_grad_() for t in floats], idx,
                     valid, cot, "seq")
-    first = _run(admitted_three_way_read_flash, floats, idx, valid, cot, "seq")
-    second = _run(admitted_three_way_read_flash, floats, idx, valid, cot, "seq")
+    # Default path: the native CUDA backward accumulates with atomics (like
+    # PyTorch's FlashAttention backward), so it is checked for accuracy only.
+    fast = _run(admitted_three_way_read_flash, floats, idx, valid, cot, "seq")
+    # Bitwise repeatability is promised under deterministic algorithms, where the
+    # CUDA backward steps aside for the deterministic kernel.
+    previous = torch.are_deterministic_algorithms_enabled()
+    previous_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        first = _run(admitted_three_way_read_flash, floats, idx, valid, cot, "seq")
+        second = _run(admitted_three_way_read_flash, floats, idx, valid, cot, "seq")
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=previous_warn)
     scalar_scale = max(e.abs().item() for e in expected if e.numel() == 1)
-    for a, b, e in zip(first, second, expected):
+    for a, b, f, e in zip(first, second, fast, expected):
         assert torch.equal(a, b)
-        if e.numel() == 1:
-            assert (a - e).abs().item() < 2 ** -5 * scalar_scale
-        else:
-            assert ((a - e).abs().max() / (e.abs().max() + 1e-30)).item() < 2 ** -6
+        for got in (a, f):
+            if e.numel() == 1:
+                assert (got - e).abs().item() < 2 ** -5 * scalar_scale
+            else:
+                assert ((got - e).abs().max() / (e.abs().max() + 1e-30)).item() < 2 ** -6
 
 
 def test_fused_read_is_graph_capturable():

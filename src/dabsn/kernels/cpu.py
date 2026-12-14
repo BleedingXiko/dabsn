@@ -48,44 +48,93 @@ def clear_stale_build_lock(build_dir: str, max_age_s: float | None = None) -> No
         pass
 
 
+_ARM64_MCPU_SUPPORTED: bool | None = None
+
+
+def _arm64_mcpu_native_supported() -> bool:
+    global _ARM64_MCPU_SUPPORTED
+    if _ARM64_MCPU_SUPPORTED is not None:
+        return _ARM64_MCPU_SUPPORTED
+    compiler = os.environ.get("CXX") or ("clang++" if sys.platform == "darwin" else "c++")
+    try:
+        res = subprocess.run(
+            [compiler, "-mcpu=native", "-x", "c++", "-c", os.devnull, "-o", os.devnull],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        _ARM64_MCPU_SUPPORTED = res.returncode == 0
+    except Exception:
+        _ARM64_MCPU_SUPPORTED = False
+    return _ARM64_MCPU_SUPPORTED
+
+
 def _cpu_signature() -> str | None:
-    """A short hash of this x86-64 CPU's feature flags, or None (other
-    architectures). Builds are keyed by it, so ``-march=native`` code is never
+    """A short hash of this CPU's feature flags, or None (unsupported
+    architectures). Builds are keyed by it, so native-arch code is never
     loaded on a CPU that lacks those instructions."""
     import hashlib
     import platform
 
-    if platform.machine().lower() not in ("x86_64", "amd64"):
-        return None
+    arch = platform.machine().lower()
     flags = ""
-    try:
-        with open("/proc/cpuinfo") as handle:
-            for line in handle:
-                if line.startswith("flags"):
-                    flags = line
-                    break
-    except OSError:
+    if arch in ("x86_64", "amd64"):
         try:
-            flags = subprocess.check_output(["sysctl", "-n", "machdep.cpu.features",
-                                             "machdep.cpu.leaf7_features"], text=True)
-        except Exception:
+            with open("/proc/cpuinfo") as handle:
+                for line in handle:
+                    if line.startswith("flags"):
+                        flags = line
+                        break
+        except OSError:
+            try:
+                flags = subprocess.check_output(
+                    ["sysctl", "-n", "machdep.cpu.features", "machdep.cpu.leaf7_features"],
+                    text=True,
+                )
+            except Exception:
+                return None
+    elif arch in ("arm64", "aarch64"):
+        if not _arm64_mcpu_native_supported():
             return None
+        if sys.platform == "darwin":
+            try:
+                flags = subprocess.check_output(
+                    ["sysctl", "-n", "machdep.cpu.brand_string", "hw.cpufamily", "hw.cpusubtype"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                return None
+        else:
+            try:
+                with open("/proc/cpuinfo") as handle:
+                    for line in handle:
+                        if line.startswith(("Features", "CPU part", "CPU implementer")):
+                            flags += line
+            except OSError:
+                return None
+    else:
+        return None
     if not flags:
         return None
-    return hashlib.sha1(flags.encode()).hexdigest()[:10]
+    return hashlib.sha1(f"{arch}:{flags}".encode()).hexdigest()[:10]
 
 
 def native_cflags() -> tuple[list[str], str]:
-    """(extra flags, build-dir suffix): ``-march=native`` on x86-64 with the
-    build keyed by the CPU's feature set (8-wide AVX2/AVX-512 for the fixed
-    8-lane reductions; FMA contraction stays off, so results are unchanged).
+    """(extra flags, build-dir suffix): ``-march=native`` on x86-64 or
+    ``-mcpu=native`` on arm64/aarch64 with the build keyed by the CPU's
+    feature set (FMA contraction stays off via ``-ffp-contract=off``).
     ``DABSN_CPU_MARCH_NATIVE=0`` keeps the portable build."""
+    import platform
+
     if os.environ.get("DABSN_CPU_MARCH_NATIVE", "1") != "1":
         return [], ""
     signature = _cpu_signature()
     if signature is None:
         return [], ""
-    return ["-march=native"], f"_{signature}"
+    arch = platform.machine().lower()
+    flag = "-mcpu=native" if arch in ("arm64", "aarch64") else "-march=native"
+    return [flag], f"_{signature}"
 
 
 def _prepare_cpp_build_env() -> str:
@@ -682,7 +731,10 @@ class _DABSNCoreScanFn(torch.autograd.Function):
         ))
 
 
-@torch.library.custom_op("dabsn::_cpu_core_training_forward", mutates_args=())
+# PyTorch 2.6 cannot infer Tensor[] from the built-in list[Tensor] annotation.
+@torch.library.custom_op(
+    "dabsn::_cpu_core_training_forward", mutates_args=(), schema="(Tensor[] inputs) -> Tensor[]"
+)
 def _cpu_core_training_forward(inputs: list[Tensor]) -> list[Tensor]:
     return _cpu_core_forward(inputs)
 
@@ -699,7 +751,10 @@ def _cpu_core_training_forward_fake(inputs: list[Tensor]) -> list[Tensor]:
     ]
 
 
-@torch.library.custom_op("dabsn::_cpu_core_training_backward", mutates_args=())
+@torch.library.custom_op(
+    "dabsn::_cpu_core_training_backward", mutates_args=(),
+    schema="(Tensor[] inputs, Tensor[] tape, Tensor[] grads) -> Tensor[]",
+)
 def _cpu_core_training_backward(
     inputs: list[Tensor], tape: list[Tensor], grads: list[Tensor],
 ) -> list[Tensor]:
@@ -1365,18 +1420,25 @@ def enable_native_cpu_read(*, required: bool = False) -> bool:
         _READ_OP_CPU_REGISTERED = True
     setattr(DABSNRead, "_cpu_native_read_enabled", True)
     setattr(DABSNRead, "_cpu_native_required", bool(required))
+    from .long import enable_fused_long_read
+
+    enable_fused_long_read(required_cuda=False)
     return True
 
 
 def prepared_decode_cpu_supported(query: Tensor, bank) -> bool:
     dtypes = (torch.float32, torch.float16, torch.bfloat16)
+    max_rows_env = os.environ.get("DABSN_READ_DECODE_MAX_ROWS")
+    rows_ok = query.shape[1] > 0 and (
+        max_rows_env is None or query.shape[1] <= int(max_rows_env)
+    )
     return (
         _READ_OP_CPU_REGISTERED
         and query.device.type == "cpu"
         and query.dtype in dtypes
         and not torch.compiler.is_compiling()
         and os.environ.get("DABSN_CPU_DECODE_READ", "1") == "1"
-        and 0 < query.shape[1] <= int(os.environ.get("DABSN_READ_DECODE_MAX_ROWS", "64"))
+        and rows_ok
         and bool(bank.pages)
         and bank.entries.numel() == query.shape[0]
         and bank.pages[0].write.dtype in dtypes

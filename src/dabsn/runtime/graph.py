@@ -175,26 +175,14 @@ def _pin_capture_safe_reads(module: nn.Module, sample_args: Sequence[Tensor]):
     return restore
 
 
-def _find_backbone(module: nn.Module):
-    """Locate a DABSN backbone if the graphed module exposes one."""
-
-    backbone = getattr(module, "backbone", None)
-    if backbone is None:
-        body = getattr(module, "body", None)
-        backbone = getattr(body, "backbone", None)
-    if backbone is not None and hasattr(backbone, "layer"):
-        return backbone
-    return None
-
-
 def _block_grad_signature(module: nn.Module) -> list[dict[str, float]] | None:
     """Per-block core/read gradient norms, or ``None`` for a non-DABSN module."""
 
-    backbone = _find_backbone(module)
-    if backbone is None:
+    from ..model import DABSNBlock
+    block = next((m for m in module.modules() if isinstance(m, DABSNBlock)), None)
+    if block is None:
         return None
     rows: list[dict[str, float]] = []
-    block = backbone.layer
     core_grad = block.core.W.weight.grad
     gain_grad = block.read_gain.grad
     rows.append(

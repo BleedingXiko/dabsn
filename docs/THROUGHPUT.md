@@ -1,118 +1,236 @@
 # Throughput
 
-## Online credit vs. Transformer
+Training throughput of DABSN models against published EleutherAI Pythia
+Transformers (`pythia-160m`, `pythia-410m`, `pythia-1b`) on one NVIDIA H100
+NVL (94 GB HBM3). Every number below is a complete language-model optimizer
+step: embedding, model body, readout, chunked cross-entropy loss, backward
+pass, gradient clipping, and optimizer update.
 
-A complete language-model optimizer step on one NVIDIA A40. At width 512,
-batch 32, and context 2,048, DABSN trained at **133.1k tokens/s**, or **1.72×**
-the eight-block Transformer, with **4.1 GiB** versus **7.9 GiB** peak allocated.
+DABSN is used as one layer. Stacking DABSN layers raises the language-modeling
+loss, roughly linearly with depth, so every DABSN model here has depth 1: the
+comparison runs DABSN as it is designed to be used, not in a shape chosen for
+throughput.
 
-DABSN uses one block, Engram, and online temporal credit in 256-token chunks.
-The Transformer uses eight pre-normalized blocks with causal SDPA, learned
-position embeddings, and GELU feed-forward layers. Both use BF16 autocast,
-untied embeddings, the same synthetic batches from a 50,257-token vocabulary,
-and chunked linear cross-entropy. Timing includes forward, backward, gradient
-clipping, and the optimizer update. Checks before and after timing verified
-that every write was admitted in every lane, at each online chunk.
+## Methodology
 
-| DABSN width | Batch × context | DABSN online (k tokens/s) | Transformer (k tokens/s) | DABSN / Transformer |
-| ---: | ---: | ---: | ---: | ---: |
-| 512 | 32 × 2,048 | 133.1 | 77.4 | 1.72× |
-| 512 | 16 × 4,096 | 101.8 | 74.7 | 1.36× |
-| 512 | 8 × 8,192 | 47.8 | 70.2 | 0.68× |
-| 2,048 | 16 × 2,048 | 26.4 | 24.8 | 1.06× |
-| 2,048 | 8 × 4,096 | 20.5 | 24.1 | 0.85× |
+| Setting | Value |
+| --- | --- |
+| Hardware | 1× NVIDIA H100 NVL (94 GB HBM3) |
+| Software | PyTorch 2.8.0+cu128, CUDA 12.8 |
+| Data | WikiText-103 tokenized stream (identical token stream across every arm) |
+| Vocabulary | 50,304 tokens (Pythia vocabulary) for every model |
+| Embedding / readout width | Matched to Pythia's hidden width (`768`, `1024`, `2048`) on every DABSN arm so vocabulary table cost is identical (`77.3M`, `103.1M`, `206.1M`) |
+| Precision | BF16 autocast for every model; DABSN online temporal credit uses FP32 recurrent operands (`online_operands=fp32`, `online_chunk=2048`) |
+| Loss | Chunked cross-entropy for every model (no full-logit materialization) |
+| Optimizer | Fused AdamW (`lr=1e-4`, grad clip `1.0`) for dense parameters; `SparseAdam` for sparse Capacity rows and Engram's sparse table via `build_training_optimizer` |
+| Baselines | HuggingFace `GPTNeoXForCausalLM` eager with FlashAttention/SDPA (`pythia_hf_auto`) and `torch.compile` (`pythia_compiled`). All DABSN arms run eager (no `torch.compile`). |
+| Micro-batch sizing | Top-down search up to 262,144 tokens per micro-batch to find the highest-throughput fitting micro-batch on 94 GB HBM3 |
+| Verification | Every recorded row asserts `update_verified=True` (weights change after step 1 and all gradients are finite) |
 
-| DABSN width | Batch × context | DABSN params | Transformer params | DABSN peak GiB | Transformer peak GiB |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 32 × 2,048 | 55.60M | 53.58M | 4.1 | 7.9 |
-| 512 | 16 × 4,096 | 55.60M | 54.37M | 3.0 | 7.9 |
-| 512 | 8 × 8,192 | 55.60M | 55.94M | 2.6 | 8.0 |
-| 2,048 | 16 × 2,048 | 252.62M | 245.68M | 12.9 | 14.1 |
-| 2,048 | 8 × 4,096 | 252.62M | 248.03M | 8.9 | 14.1 |
+## Model Matching Contract
 
-Earlier default-admission runs at context 2,048 measured 133.7k tokens/s at
-width 512 and batch 32, and 26.4k tokens/s at width 2,048 and batch 16. The
-table above reports the separate sweep with verified full admission.
+Every DABSN model is one layer (`depth=1`, see above) with `embedding_dim`
+equal to the Pythia baseline's hidden width so vocabulary tables are never a
+confound.
+Both **active body parameters per token** (`act_M`) and **total body
+parameters** (`tot_M`) are reported in every table.
 
-## BPTT vs. Transformer
+- **Pure dense Core+Read (`dabsn_bptt_eq_vocab`, `dabsn_online_eq_vocab`)**:
+  No MLP, MoE, Capacity, or Engram. `state_dim` is scaled (`3904`, `7488`,
+  `12096`) so dense Core+Read body parameters match 100% of Pythia's body
+  parameters. This is a fair parameter-matched comparison of the recurrence
+  and read alone, not the configuration you would deploy as a language model;
+  the deployable models are the role-matched arms below.
+- **Role-matched scaling arms**: `Core+Read` is sized to match Pythia's total
+  Attention parameter budget (~1/3 of body: `state_dim=2176`, `4160`, `6720`),
+  and the remaining ~2/3 of the body is allocated to the feed-forward or memory
+  module:
+  - `dabsn_mlp`: 100% dense MLP (`act_M == tot_M == Pythia body`).
+  - `dabsn_capacity` / `dabsn_online_capacity`: sparse Capacity (`active_units=8, size=32`), **active body matched** to Pythia (~3× total body).
+  - `dabsn_moe`: sparse MoE, **active body matched** to Pythia (~3× total body).
+  - `dabsn_engram` / `dabsn_online_engram`: sparse Engram, **total body matched** to Pythia (~0.34–0.36× active body per token).
 
-Measurements use one NVIDIA A40 per run, PyTorch 2.8, CUDA 12.8, and BF16
-autocast. Each step processes synthetic token IDs with a 50,257-token vocabulary
-and includes embeddings, the full model, a shared chunked linear
-cross-entropy implementation, backward, gradient clipping, and an optimizer
-update. Each DABSN model has one Core and one Read. Admission checks before and
-after timing verified that every write entered the Read bank in each batch lane.
-The eight-block GPT-style Transformers use learned position embeddings,
-pre-normalization, causal SDPA, and GELU feed-forward layers. Their hidden widths
-are 384 and 1,088 for the two parameter ranges. Both models use untied readouts.
+### Parameter Breakdown
 
-| DABSN width | Batch × context | DABSN (k tokens/s) | Transformer (k tokens/s) |
-| ---: | ---: | ---: | ---: |
-| 512 | 32 × 2,048 | 76.0 | 77.5 |
-| 512 | 16 × 4,096 | 71.7 | 75.1 |
-| 512 | 8 × 8,192 | 65.6 | 70.3 |
-| 2,048 | 16 × 2,048 | 20.3 | 25.5 |
-| 2,048 | 8 × 4,096 | 18.3 | 24.8 |
+| Scale | Arm | Depth | `emb_dim` | `state_dim` | Vocab (M) | Active Body (M) | Total Body (M) | Total Params (M) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `160m` | `pythia_hf_auto` / `pythia_compiled` | 12 | 768 | 768 | 77.27 | 85.06 | 85.06 | 162.32 |
+| `160m` | `dabsn_bptt_eq_vocab` / `dabsn_online_eq_vocab` | 1 | 768 | 3,904 | 77.32 | 85.27 | 85.27 | 162.59 |
+| `160m` | `dabsn_mlp` | 1 | 768 | 2,176 | 77.32 | 85.06 | 85.06 | 162.37 |
+| `160m` | `dabsn_capacity` / `dabsn_online_capacity` | 1 | 768 | 2,176 | 77.32 | 85.77 | 256.91 | 334.23 |
+| `160m` | `dabsn_moe` | 1 | 768 | 2,176 | 77.32 | 84.96 | 253.65 | 330.97 |
+| `160m` | `dabsn_engram` / `dabsn_online_engram` | 1 | 768 | 2,176 | 77.32 | 30.89 | 85.06 | 162.37 |
+| `410m` | `pythia_hf_auto` / `pythia_compiled` | 24 | 1,024 | 1,024 | 103.02 | 302.31 | 302.31 | 405.33 |
+| `410m` | `dabsn_bptt_eq_vocab` / `dabsn_online_eq_vocab` | 1 | 1,024 | 7,488 | 103.07 | 303.48 | 303.48 | 406.56 |
+| `410m` | `dabsn_mlp` | 1 | 1,024 | 4,160 | 103.07 | 302.28 | 302.28 | 405.35 |
+| `410m` | `dabsn_capacity` / `dabsn_online_capacity` | 1 | 1,024 | 4,160 | 103.07 | 302.87 | 913.34 | 1,016.41 |
+| `410m` | `dabsn_moe` | 1 | 1,024 | 4,160 | 103.07 | 302.29 | 910.99 | 1,014.06 |
+| `410m` | `dabsn_engram` / `dabsn_online_engram` | 1 | 1,024 | 4,160 | 103.07 | 102.53 | 302.31 | 405.38 |
+| `1b` | `pythia_hf_auto` / `pythia_compiled` | 16 | 2,048 | 2,048 | 206.05 | 805.74 | 805.74 | 1,011.78 |
+| `1b` | `dabsn_bptt_eq_vocab` / `dabsn_online_eq_vocab` | 1 | 2,048 | 12,096 | 206.10 | 806.09 | 806.09 | 1,012.19 |
+| `1b` | `dabsn_mlp` | 1 | 2,048 | 6,720 | 206.10 | 805.64 | 805.64 | 1,011.74 |
+| `1b` | `dabsn_capacity` / `dabsn_online_capacity` | 1 | 2,048 | 6,720 | 206.10 | 804.46 | 2,416.26 | 2,622.35 |
+| `1b` | `dabsn_moe` | 1 | 2,048 | 6,720 | 206.10 | 805.66 | 2,420.99 | 2,627.09 |
+| `1b` | `dabsn_engram` / `dabsn_online_engram` | 1 | 2,048 | 6,720 | 206.10 | 275.59 | 805.74 | 1,011.83 |
 
-| DABSN width | Batch × context | DABSN params | Transformer params | DABSN peak GiB | Transformer peak GiB |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 32 × 2,048 | 53.36M | 53.58M | 5.0 | 7.9 |
-| 512 | 16 × 4,096 | 53.36M | 54.37M | 5.0 | 7.9 |
-| 512 | 8 × 8,192 | 53.36M | 55.94M | 5.0 | 8.0 |
-| 2,048 | 16 × 2,048 | 235.30M | 225.34M | 7.6 | 13.2 |
-| 2,048 | 8 × 4,096 | 235.30M | 227.57M | 9.6 | 13.3 |
+## Matched Timed Results (262,144 tok/step)
 
-## Component timings
+Every row in this section ran at an **identical 262,144 tokens per optimizer
+step** (`mb × accum × T = 262,144`) using synchronized multi-step median
+timing (maximum IQR across all rows: `4.2%` of median). `dabsn_mlp` is omitted
+at `160m` because those rows ran on an earlier build before the `tl.int64`
+indexing fix in `fused_relu2` (which artificially capped micro-batch size).
 
-Forward plus backward in milliseconds on an A40 in BF16 autocast. Core and
-cuDNN LSTM use the same input and state widths. The standalone Read times the
-query and backward with a pre-admitted bank containing every write. Full-model
-timing above includes admission itself.
+### `160m` · `T = 2,048` (262,144 tok/step)
 
-| Width | Batch | Context | Core | cuDNN LSTM | Read |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 256 | 32 | 4,096 | 74.9 | 102.7 | 83.8 |
-| 512 | 32 | 2,048 | 61.5 | 68.9 | 38.1 |
-| 512 | 16 | 8,192 | 171.9 | 176.2 | 210.6 |
-| 1,024 | 16 | 4,096 | 164.0 | 244.3 | 87.0 |
-| 2,048 | 16 | 2,048 | 247.9 | 340.7 | 50.9 |
-| 2,048 | 8 | 4,096 | 409.2 | 632.8 | 75.0 |
-| 4,096 | 8 | 2,048 | 689.3 | 1119.0 | 57.1 |
-| 8,192 | 8 | 2,048 | 2348.1 | 4234.3 | 112.2 |
+| Arm | `mb` | `acc` | tok/s | Peak GiB | `act_M` | `tot_M` | vs HF | vs Compiled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pythia_hf_auto` | 64 | 2 | 167,690 | 47.2 | 85.1 | 85.1 | 1.00× | 0.82× |
+| `pythia_compiled` | 64 | 2 | 205,272 | 47.2 | 85.1 | 85.1 | 1.22× | 1.00× |
+| `dabsn_bptt_eq_vocab` | 128 | 1 | 178,059 | 62.5 | 85.3 | 85.3 | **1.06×** | 0.87× |
+| `dabsn_online_eq_vocab` | 32 | 4 | 69,243 | 53.1 | 85.3 | 85.3 | 0.41× | 0.34× |
+| `dabsn_capacity` | 32 | 4 | 120,885 | 53.0 | 85.8 | 256.9 | 0.72× | 0.59× |
+| `dabsn_online_capacity` | 8 | 16 | 63,082 | 41.3 | 85.8 | 256.9 | 0.38× | 0.31× |
+| `dabsn_moe` | 16 | 8 | 158,294 | 15.3 | 85.0 | 253.7 | 0.94× | 0.77× |
+| `dabsn_engram` | 128 | 1 | 258,093 | 38.9 | 30.9 | 85.1 | **1.54×** | **1.26×** |
+| `dabsn_online_engram` | 64 | 2 | 145,090 | 56.5 | 30.9 | 85.1 | 0.87× | 0.71× |
 
-At width 16,384, batch 8, and context 2,048, standalone Read took 309.2 ms with
-12.8 GiB peak allocated.
+### `160m` · `T = 8,192` (262,144 tok/step)
 
-Sparse Capacity and top-1 ReLU² MoE have nearly equal total parameters in these
-component runs. The dense residual MLP matches the active inner width of the
-MoE (128 and 256 respectively). Engram uses four lookup heads with 32 values per
-row and a 128-wide gate.
+| Arm | `mb` | `acc` | tok/s | Peak GiB | `act_M` | `tot_M` | vs HF | vs Compiled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pythia_hf_auto` | 32 | 1 | 125,710 | 90.6 | 85.1 | 85.1 | 1.00× | 0.87× |
+| `pythia_compiled` | 32 | 1 | 145,024 | 91.2 | 85.1 | 85.1 | 1.15× | 1.00× |
+| `dabsn_bptt_eq_vocab` | 32 | 1 | 98,212 | 61.8 | 85.3 | 85.3 | 0.78× | 0.68× |
+| `dabsn_online_eq_vocab` | 32 | 1 | 62,639 | 62.6 | 85.3 | 85.3 | 0.50× | 0.43× |
+| `dabsn_capacity` | 8 | 4 | 93,081 | 51.1 | 85.8 | 256.9 | 0.74× | 0.64× |
+| `dabsn_online_capacity` | 16 | 2 | 66,273 | 60.2 | 85.8 | 256.9 | 0.53× | 0.46× |
+| `dabsn_moe` | 4 | 8 | 79,707 | 15.3 | 85.0 | 253.7 | 0.63× | 0.55× |
+| `dabsn_engram` | 32 | 1 | 171,311 | 37.5 | 30.9 | 85.1 | **1.36×** | **1.18×** |
+| `dabsn_online_engram` | 32 | 1 | 117,365 | 35.5 | 30.9 | 85.1 | 0.93× | 0.81× |
 
-| Width | Batch | Context | Capacity (ms) | MoE (ms) | MLP (ms) | Engram (ms) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 32 | 2,048 | 10.8 | 12.9 | 13.5 | 12.9 |
-| 2,048 | 16 | 2,048 | 17.9 | 25.6 | 26.6 | 19.1 |
+## Provisional Micro-Batch Probe Results
 
-At width 512, batch 16, and context 4,096, an Engram with 8,388,572 table
-rows took 12.9 ms for forward plus backward. Its coalesced gradient contained
-258,112 distinct rows, 3.1% of the table.
+The tables below come from the top-down micro-batch sizing probe (`fairprobe`)
+rather than the fixed-`262,144` multi-step timed pass. Each row reports its
+exact `tok/step` (`mb × acc × T`):
 
-On an AMD EPYC 7713 allocation with 8 vCPUs, PyTorch 2.8, and FP32, a full
-sequence-geometry layer reached 11,698 tokens/s for inference at width 256,
-batch 1, and context 1,024.
+- Arms with the **same `tok/step`** (for example, `1b T=2,048` where
+  `pythia_hf_auto`, `pythia_compiled`, `dabsn_bptt_eq_vocab`, and post-patch
+  `dabsn_mlp` all ran at `65,536` tok/step) are directly comparable on
+  optimizer-step frequency.
+- Arms that fit larger micro-batches (`131,072` or `262,144` tok/step) amortize
+  optimizer-step overhead over more tokens than `65,536` tok/step arms; treat
+  cross-`tok/step` ratios below as provisional until re-timed at fixed
+  `262,144` tok/step.
+- Pre-patch `dabsn_mlp` rows (`160m` all `T`, `410m T=2,048/8,192`) are
+  omitted. Every `OOM` entry ran out of memory at `mb=1` on 94 GB HBM3.
 
-## Full language-model training with Capacity or Engram
+### `160m` · `T = 32,768` (Pythia `fair` timed, DABSN `probe`)
 
-These BPTT runs used the same full-admission check and measured the complete
-optimizer step. Capacity used 2,048 rows with 128 selected per token at width
-512, and 4,096 rows with 256 selected per token at width 2,048.
+| Arm | `mb` | `tok/step` | tok/s | Peak GiB | `act_M` | `tot_M` | vs HF | vs Compiled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pythia_hf_auto` *(fair)* | 8 | 262,144 | 63,374 | 90.6 | 85.1 | 85.1 | 1.00× | 0.93× |
+| `pythia_compiled` *(fair)* | 8 | 262,144 | 68,035 | 91.2 | 85.1 | 85.1 | 1.07× | 1.00× |
+| `dabsn_bptt_eq_vocab` | 8 | 262,144 | 48,437 | 58.5 | 85.3 | 85.3 | 0.76× | 0.71× |
+| `dabsn_online_eq_vocab` | 8 | 262,144 | 35,004 | 37.7 | 85.3 | 85.3 | 0.55× | 0.51× |
+| `dabsn_capacity` | 2 | 65,536 | 40,102 | 49.2 | 85.8 | 256.9 | 0.63× | 0.59× |
+| `dabsn_online_capacity` | 8 | 262,144 | 57,810 | 47.5 | 85.8 | 256.9 | 0.91× | 0.85× |
+| `dabsn_moe` | 1 | 65,536 | 26,790 | 15.3 | 85.0 | 253.7 | 0.42× | 0.39× |
+| `dabsn_engram` | 8 | 262,144 | 89,238 | 34.7 | 30.9 | 85.1 | **1.41×** | **1.31×** |
+| `dabsn_online_engram` | 8 | 262,144 | 81,520 | 22.4 | 30.9 | 85.1 | **1.29×** | **1.20×** |
 
-| Width | Batch × context | Capacity (k tokens/s) | Engram (k tokens/s) |
-| ---: | ---: | ---: | ---: |
-| 512 | 32 × 2,048 | 74.3 | 74.2 |
-| 2,048 | 16 × 2,048 | 20.1 | 20.2 |
+### `410m` · `T = 2,048` (`probe`)
 
-| Width | Capacity params | Engram params | Capacity peak GiB | Engram peak GiB |
-| ---: | ---: | ---: | ---: | ---: |
-| 512 | 55.46M | 55.60M | 3.5 | 3.4 |
-| 2,048 | 252.08M | 252.62M | 8.1 | 7.8 |
+| Arm | `mb` | `tok/step` | tok/s | Peak GiB | `act_M` | `tot_M` | vs HF | vs Compiled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pythia_hf_auto` | 32 | 65,536 | 69,266 | 63.7 | 302.3 | 302.3 | 1.00× | 0.83× |
+| `pythia_compiled` | 32 | 65,536 | 83,320 | 63.7 | 302.3 | 302.3 | 1.20× | 1.00× |
+| `dabsn_bptt_eq_vocab` | 64 | 131,072 | 71,712 | 63.6 | 303.5 | 303.5 | 1.04× | 0.86× |
+| `dabsn_online_eq_vocab` | 16 | 65,536 | 18,586 | 61.9 | 303.5 | 303.5 | 0.27× | 0.22× |
+| `dabsn_capacity` | 16 | 65,536 | 41,330 | 65.7 | 302.9 | 913.3 | 0.60× | 0.50× |
+| `dabsn_online_capacity` | — | — | OOM | — | 302.9 | 913.3 | — | — |
+| `dabsn_moe` | 8 | 65,536 | 43,929 | 29.3 | 302.3 | 911.0 | 0.63× | 0.53× |
+| `dabsn_engram` | 128 | 262,144 | 151,038 | 66.0 | 102.5 | 302.3 | 2.18× | 1.81× |
+| `dabsn_online_engram` | 32 | 65,536 | 59,840 | 60.3 | 102.5 | 302.3 | 0.86× | 0.72× |
+
+### `410m` · `T = 8,192` (`probe`)
+
+| Arm | `mb` | `tok/step` | tok/s | Peak GiB | `act_M` | `tot_M` | vs HF | vs Compiled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pythia_hf_auto` | 8 | 65,536 | 51,289 | 63.7 | 302.3 | 302.3 | 1.00× | 0.85× |
+| `pythia_compiled` | 8 | 65,536 | 60,577 | 63.7 | 302.3 | 302.3 | 1.18× | 1.00× |
+| `dabsn_bptt_eq_vocab` | 16 | 131,072 | 40,794 | 62.8 | 303.5 | 303.5 | 0.80× | 0.67× |
+| `dabsn_online_eq_vocab` | 16 | 131,072 | 17,672 | 71.0 | 303.5 | 303.5 | 0.34× | 0.29× |
+| `dabsn_capacity` | 4 | 65,536 | 24,632 | 65.7 | 302.9 | 913.3 | 0.48× | 0.41× |
+| `dabsn_online_capacity` | — | — | OOM | — | 302.9 | 913.3 | — | — |
+| `dabsn_moe` | 2 | 65,536 | 19,066 | 29.3 | 302.3 | 911.0 | 0.37× | 0.31× |
+| `dabsn_engram` | 16 | 131,072 | 77,416 | 35.5 | 102.5 | 302.3 | 1.51× | 1.28× |
+| `dabsn_online_engram` | 32 | 262,144 | 54,391 | 71.4 | 102.5 | 302.3 | 1.06× | 0.90× |
+
+### `410m` · `T = 32,768` (`probe`)
+
+| Arm | `mb` | `tok/step` | tok/s | Peak GiB | `act_M` | `tot_M` | vs HF | vs Compiled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pythia_hf_auto` | 2 | 65,536 | 24,859 | 63.7 | 302.3 | 302.3 | 1.00× | 0.92× |
+| `pythia_compiled` | 2 | 65,536 | 27,026 | 63.7 | 302.3 | 302.3 | 1.09× | 1.00× |
+| `dabsn_bptt_eq_vocab` | 4 | 131,072 | 14,423 | 60.7 | 303.5 | 303.5 | 0.58× | 0.53× |
+| `dabsn_online_eq_vocab` | 8 | 262,144 | 12,365 | 77.0 | 303.5 | 303.5 | 0.50× | 0.46× |
+| `dabsn_mlp` | 2 | 65,536 | 17,544 | 42.6 | 302.3 | 302.3 | 0.71× | 0.65× |
+| `dabsn_capacity` | 1 | 65,536 | 9,270 | 66.1 | 302.9 | 913.3 | 0.37× | 0.34× |
+| `dabsn_online_capacity` | — | — | OOM | — | 302.9 | 913.3 | — | — |
+| `dabsn_moe` | — | — | OOM | — | 302.3 | 911.0 | — | — |
+| `dabsn_engram` | 4 | 131,072 | 30,104 | 35.5 | 102.5 | 302.3 | 1.21× | 1.11× |
+| `dabsn_online_engram` | 8 | 262,144 | 30,440 | 44.0 | 102.5 | 302.3 | 1.22× | 1.13× |
+
+### `1b` · `T = 2,048` (`probe`)
+
+| Arm | `mb` | `tok/step` | tok/s | Peak GiB | `act_M` | `tot_M` | vs HF | vs Compiled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pythia_hf_auto` | 32 | 65,536 | 34,966 | 91.5 | 805.7 | 805.7 | 1.00× | 0.88× |
+| `pythia_compiled` | 16 | 65,536 | 39,754 | 56.5 | 805.7 | 805.7 | 1.14× | 1.00× |
+| `dabsn_bptt_eq_vocab` | 32 | 65,536 | 26,262 | 62.1 | 806.1 | 806.1 | 0.75× | 0.66× |
+| `dabsn_online_eq_vocab` | 8 | 65,536 | 5,424 | 69.8 | 806.1 | 806.1 | 0.16× | 0.14× |
+| `dabsn_mlp` | 32 | 65,536 | 37,934 | 69.9 | 805.6 | 805.6 | **1.08×** | **0.95×** |
+| `dabsn_capacity` | 4 | 65,536 | 11,448 | 70.5 | 804.5 | 2,416.3 | 0.33× | 0.29× |
+| `dabsn_online_capacity` | — | — | OOM | — | 804.5 | 2,416.3 | — | — |
+| `dabsn_moe` | 4 | 65,536 | 14,907 | 53.8 | 805.7 | 2,421.0 | 0.43× | 0.37× |
+| `dabsn_engram` | 64 | 131,072 | 68,990 | 61.5 | 275.6 | 805.7 | 1.97× | 1.74× |
+| `dabsn_online_engram` | 16 | 65,536 | 20,084 | 64.4 | 275.6 | 805.7 | 0.57× | 0.51× |
+
+### `1b` · `T = 8,192` (`probe`)
+
+| Arm | `mb` | `tok/step` | tok/s | Peak GiB | `act_M` | `tot_M` | vs HF | vs Compiled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pythia_hf_auto` | 8 | 65,536 | 27,746 | 91.5 | 805.7 | 805.7 | 1.00× | 0.88× |
+| `pythia_compiled` | 4 | 65,536 | 31,586 | 56.5 | 805.7 | 805.7 | 1.14× | 1.00× |
+| `dabsn_bptt_eq_vocab` | 8 | 65,536 | 11,935 | 61.1 | 806.1 | 806.1 | 0.43× | 0.38× |
+| `dabsn_online_eq_vocab` | 8 | 65,536 | 5,278 | 80.4 | 806.1 | 806.1 | 0.19× | 0.17× |
+| `dabsn_mlp` | 8 | 65,536 | 22,769 | 67.9 | 805.6 | 805.6 | 0.82× | 0.72× |
+| `dabsn_capacity` | 1 | 65,536 | 4,717 | 69.8 | 804.5 | 2,416.3 | 0.17× | 0.15× |
+| `dabsn_online_capacity` | — | — | OOM | — | 804.5 | 2,416.3 | — | — |
+| `dabsn_moe` | 1 | 65,536 | 5,249 | 53.8 | 805.7 | 2,421.0 | 0.19× | 0.17× |
+| `dabsn_engram` | 16 | 131,072 | 40,086 | 61.5 | 275.6 | 805.7 | 1.44× | 1.27× |
+| `dabsn_online_engram` | 16 | 131,072 | 19,129 | 73.0 | 275.6 | 805.7 | 0.69× | 0.61× |
+
+### `1b` · `T = 32,768` (`probe`)
+
+| Arm | `mb` | `tok/step` | tok/s | Peak GiB | `act_M` | `tot_M` | vs HF | vs Compiled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pythia_hf_auto` | 2 | 65,536 | 14,909 | 91.5 | 805.7 | 805.7 | 1.00× | 0.93× |
+| `pythia_compiled` | 1 | 65,536 | 16,042 | 56.5 | 805.7 | 805.7 | 1.08× | 1.00× |
+| `dabsn_bptt_eq_vocab` | 2 | 65,536 | 3,735 | 59.0 | 806.1 | 806.1 | 0.25× | 0.23× |
+| `dabsn_online_eq_vocab` | 4 | 131,072 | 3,969 | 77.3 | 806.1 | 806.1 | 0.27× | 0.25× |
+| `dabsn_mlp` | 2 | 65,536 | 9,058 | 66.4 | 805.6 | 805.6 | 0.61× | 0.56× |
+| `dabsn_capacity` | — | — | OOM | — | 804.5 | 2,416.3 | — | — |
+| `dabsn_online_capacity` | — | — | OOM | — | 804.5 | 2,416.3 | — | — |
+| `dabsn_moe` | — | — | OOM | — | 805.7 | 2,421.0 | — | — |
+| `dabsn_engram` | 4 | 131,072 | 16,090 | 61.5 | 275.6 | 805.7 | 1.08× | 1.00× |
+| `dabsn_online_engram` | 8 | 262,144 | 13,482 | 78.1 | 275.6 | 805.7 | 0.90× | 0.84× |
+
+## Key Takeaways
+
+- **Matched `fair` (`160m`, 262,144 tok/step):** Pure dense Core+Read (`dabsn_bptt_eq_vocab`, zero MLP) beats eager HuggingFace Pythia-160M at `T = 2,048` (**1.06×**, 178.1k tok/s). Total-body-matched `dabsn_engram` beats both eager and `torch.compile` Pythia-160M at `T = 2,048` (**1.54×** HF / **1.26×** compiled) and `T = 8,192` (**1.36×** HF / **1.18×** compiled) using less than half the VRAM at `T = 8,192` (`37.5` vs `91.2 GiB`).
+- **Matched `tok/step` at `1b` (`T = 2,048`, 65,536 tok/step probe):** With equal vocabulary, equal active body parameters (`805.6M`), equal `tok/step`, and no `torch.compile`, `dabsn_mlp` reaches **37,934 tok/s** — **1.08×** eager HuggingFace Pythia-1B (`34,966 tok/s`, 21.6 GiB less VRAM) and **0.95×** `torch.compile` Pythia-1B (`39,754 tok/s`).
+- **Online credit at `T = 32,768` (`160m`, 262,144 tok/step):** With FP32 recurrent operands and no `torch.compile`, `dabsn_online_engram` reaches **81,520 tok/s** at `22.4 GiB` VRAM vs. `pythia_compiled` at **68,035 tok/s** and `91.2 GiB` (**1.20×** throughput at **4.1×** lower peak memory).
+- **Sparse Capacity & MoE:** Matching active body parameters to Pythia requires ~3× total body parameters (`254M–2,421M`), which limits micro-batch size on a single 94 GB GPU at `410m` and `1b`. `dabsn_online_capacity` runs out of memory at every `410m` and `1b` length, `dabsn_moe` at `410m T = 32,768`, and `dabsn_capacity` and `dabsn_moe` at `1b T = 32,768`.

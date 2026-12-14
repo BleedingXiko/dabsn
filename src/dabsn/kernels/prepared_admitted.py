@@ -91,3 +91,43 @@ def _cuda_prepared_single_page(*args):
         compiled = torch.compile(_prepared_single_page_read, backend=strict_inductor_backend, fullgraph=True, dynamic=True)
         _cuda_prepared_single_page._compiled = compiled
     return compiled(*args)
+
+
+@prepared_admitted_single_page.register_kernel("cpu")
+def _cpu_prepared_single_page(
+    query: Tensor, cocktail: Tensor, query_starts: Tensor,
+    write: Tensor, successor_write: Tensor, position: Tensor,
+    scalar_features: Tensor, inverse_write_norm: Tensor, admission: Tensor,
+    key_bias: Tensor, valid: Tensor, scale: Tensor, cocktail_gain: Tensor,
+    short_gain: Tensor, pad_gain: Tensor, induct_gain: Tensor,
+) -> Tensor:
+    import os
+    from . import cpu as cpu_kernels
+
+    dtypes = (torch.float32, torch.float16, torch.bfloat16)
+    if (
+        cpu_kernels._READ_OP_CPU_REGISTERED
+        and query.dtype in dtypes
+        and write.dtype in dtypes
+        and inverse_write_norm.dtype == torch.float32
+        and query.shape[1] > 0
+        and not torch.compiler.is_compiling()
+        and os.environ.get("DABSN_CPU_DECODE_READ", "1") == "1"
+    ):
+        ext = cpu_kernels._load_ext(required=False)
+        if ext is not None:
+            pages = [(
+                write, successor_write, position, scalar_features,
+                inverse_write_norm, admission, key_bias, valid,
+            )]
+            return ext.prepared_bank_read_decode_cpu(
+                query.float(), cocktail.float(), query_starts, pages, int(write.shape[1]),
+                float(scale), float(cocktail_gain), float(short_gain), float(pad_gain), float(induct_gain),
+            ).to(query.dtype)
+    from dabsn.prepared_memory import _prepared_single_page_read
+
+    return _prepared_single_page_read(
+        query, cocktail, query_starts, write, successor_write, position,
+        scalar_features, inverse_write_norm, admission, key_bias, valid, scale,
+        cocktail_gain, short_gain, pad_gain, induct_gain,
+    )

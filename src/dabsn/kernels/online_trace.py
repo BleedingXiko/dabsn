@@ -169,6 +169,37 @@ if triton is not None:
         tl.store(Multiplier + b * S + s, product, s < S)
 
 
+    @triton.jit
+    def _weights_prefetch(Jbb, Incoming, Boundary, Multiplier, Future, Suffix,
+                          SB, ST, SS, S: tl.constexpr, T, BLOCK: tl.constexpr,
+                          UNROLL: tl.constexpr):
+        # Issue the independent loads together. Only the FP32 arithmetic
+        # must follow time order. The incoming signal is often [..., 0]
+        # of a three-channel tape and need not be copied to packed storage.
+        b = tl.program_id(0)
+        s = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        carry = tl.full((BLOCK,), 0, tl.float32)
+        product = tl.full((BLOCK,), 1, tl.float32)
+        for start in range(0, T, UNROLL):
+            js = ()
+            signals = ()
+            for i in tl.static_range(UNROLL):
+                t = T - 1 - start - i
+                mask = (s < S) & (t >= 0)
+                js += (tl.load(Jbb + (b * T + t) * S + s, mask, other=1.),)
+                signals += (tl.load(Incoming + b * SB + t * ST + s * SS, mask, other=0.),)
+            for i in tl.static_range(UNROLL):
+                t = T - 1 - start - i
+                offset = (b * T + t) * S + s
+                mask = (s < S) & (t >= 0)
+                tl.store(Future + offset, carry, mask)
+                tl.store(Suffix + offset, product, mask)
+                carry = signals[i] + js[i] * carry
+                product *= js[i]
+        tl.store(Boundary + b * S + s, carry, s < S)
+        tl.store(Multiplier + b * S + s, product, s < S)
+
+
 def _require_cuda_fp32(value, name):
     if triton is None or value.device.type != 'cuda':
         raise RuntimeError(f'{name} requires CUDA and Triton')
@@ -220,9 +251,26 @@ def budget_trace_weights(jbb, incoming_budget):
     multiplier = torch.empty_like(boundary)
     future = torch.empty_like(jbb, memory_format=torch.contiguous_format)
     suffix = torch.empty_like(future)
-    _weights[(batch, triton.cdiv(state, 128))](
-        jbb.contiguous(), incoming_budget.float().contiguous(), boundary,
-        multiplier, future, suffix, state, steps, 128,
-        num_warps=4, enable_fp_fusion=False,
-    )
+    jac = jbb.contiguous()
+    signal = incoming_budget.float()
+
+    def packed():
+        _weights[(batch, triton.cdiv(state, 128))](
+            jac, signal.contiguous(), boundary, multiplier, future, suffix,
+            state, steps, 128, num_warps=4, enable_fp_fusion=False)
+
+    def prefetch(block, unroll):
+        _weights_prefetch[(batch, triton.cdiv(state, block))](
+            jac, signal, boundary, multiplier, future, suffix, *signal.stride(),
+            state, steps, block, unroll, num_warps=block // 32, enable_fp_fusion=False)
+
+    if steps >= 4 and not torch.compiler.is_compiling():
+        from . import autotune
+        choices = {"packed": packed, "warp4": lambda: prefetch(32, 4),
+                   "block8": lambda: prefetch(128, 8)}
+        key = ("core_budget_weights", batch, state, autotune.bucket(steps), signal.stride())
+        winner = autotune.choose(key, jbb.device, choices)
+        choices.get(winner, packed)()
+    else:
+        packed()
     return boundary, multiplier, future, suffix

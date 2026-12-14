@@ -362,12 +362,125 @@ def load_dabsn(
     return model
 
 
+def _save_pretrained(model: DABSNSequenceLM, directory: str | os.PathLike) -> None:
+    from tempfile import TemporaryDirectory
+
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    config = root / "config.json"
+    weights = root / "model.safetensors"
+    for target in (config, weights):
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(target)
+    with TemporaryDirectory(dir=root) as staging:
+        staged = Path(staging) / weights.name
+        save_dabsn(model, staged)
+        metadata = _canonical_json(inspect_dabsn(staged)["config"])
+        staged_config = Path(staging) / config.name
+        staged_config.write_text(metadata, encoding="utf-8")
+        # Publish only complete files. Hard links fail if a concurrent export won.
+        os.link(staged_config, config)
+        try:
+            os.link(staged, weights)
+        except OSError:
+            if config.exists() and config.samefile(staged_config):
+                config.unlink()
+            raise
+
+
+def _load_pretrained(path: str | os.PathLike, *, map_location, trusted_providers) -> DABSNSequenceLM:
+    source = Path(path)
+    weights = source / "model.safetensors" if source.is_dir() else source
+    config = inspect_dabsn(weights)["config"]
+    if config.get("model_kind") != "sequence_lm":
+        raise ValueError("expected a DABSNSequenceLM checkpoint")
+    if source.is_dir():
+        with (source / "config.json").open("rb") as stream:
+            raw = stream.read(MAX_METADATA_BYTES + 1).decode("utf-8")
+        if _canonical_json(_bounded_json_load(raw, "config")) != _canonical_json(config):
+            raise ValueError("config.json disagrees with model.safetensors")
+    model = load_dabsn(weights, map_location=map_location, trusted_providers=trusted_providers)
+    if not isinstance(model, DABSNSequenceLM):
+        raise TypeError("expected a DABSNSequenceLM checkpoint")
+    return model
+
+
 def artifact_digest(path: str | Path) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _legacy_single_block_config(metadata, names):
+    """Recognize the plain v2 single-Block LM, without loading arbitrary providers."""
+    cfg = _bounded_json_load(metadata.get("config", "{}"), "config")
+    manifest = _bounded_json_load(metadata.get("manifest", "{}"), "manifest")
+    shared = _bounded_json_load(metadata.get("shared", "{}"), "shared")
+    if not isinstance(cfg, dict) or not isinstance(manifest, dict) or shared != {}:
+        raise ValueError("unsupported v2 checkpoint metadata or shared tensors")
+    allowed = {"model_kind", "depth", "layers", "vocab", "hidden_dim", "state_dim",
+               "residual", "temporal_credit", "tie_embeddings", "grad_checkpoint",
+               "mlp_depth_index", "mlp_middle_depth", "mlp_ratio"}
+    if (set(cfg) != allowed or cfg["model_kind"] != "sequence_lm" or cfg["depth"] != 1
+            or cfg["mlp_middle_depth"] != 0 or cfg["mlp_ratio"] is not None
+            or cfg["tie_embeddings"] is not False or cfg["mlp_depth_index"] != 0
+            or not isinstance(cfg["layers"], list) or len(cfg["layers"]) != 1):
+        raise ValueError("migration requires a plain single-Block v2 language model")
+    layer = cfg["layers"][0]
+    if (not isinstance(layer, dict) or set(layer) != {"hidden_dim", "state_dim", "read_geometry"}
+            or layer["hidden_dim"] != cfg["hidden_dim"] or layer["state_dim"] != cfg["state_dim"]
+            or layer["read_geometry"] not in ("seq", "field", "hybrid")):
+        raise ValueError("inconsistent v2 layer")
+    graph = manifest.get("graph")
+    if (manifest.get("format") != CHECKPOINT_FORMAT or manifest.get("schema_version") != 2
+            or manifest.get("construction") != "legacy-wrapper"
+            or manifest.get("dabsn_memory_owners") != ["dabsn.0"]
+            or manifest.get("tied_tensors") != {}
+            or manifest.get("parameter_namespace_map") != {name: name for name in names}
+            or not isinstance(graph, list) or len(graph) != 1 or not isinstance(graph[0], dict)):
+        raise ValueError("unsupported v2 manifest")
+    node = graph[0]
+    expected = {"input_dim": cfg["hidden_dim"], "hidden_dim": cfg["hidden_dim"],
+                "state_dim": cfg["state_dim"] or cfg["hidden_dim"],
+                "read_geometry": layer["read_geometry"], "residual": cfg["residual"]}
+    if (node.get("provider_key") != "dabsn:block" or node.get("provider_distribution") != "dabsn"
+            or node.get("component_id") != "dabsn.0" or node.get("component_abi_version") != 2
+            or node.get("config_schema_version") != 1 or node.get("config") != expected):
+        raise ValueError("unsupported v2 component contract")
+    return {**{k: cfg[k] for k in ("vocab", "hidden_dim", "state_dim", "residual",
+                                  "grad_checkpoint", "temporal_credit", "tie_embeddings")},
+            "read_geometry": layer["read_geometry"]}
+
+
+def _migrate_single_block(source, destination, metadata, names):
+    from tempfile import TemporaryDirectory
+    from safetensors.torch import load_file
+
+    config = _legacy_single_block_config(metadata, names)
+    extra = _bounded_json_load(metadata.get("extra", "{}"), "extra")
+    if not isinstance(extra, dict):
+        raise ValueError("invalid v2 extra metadata")
+    tensors = load_file(str(source), device="cpu")
+    mapped = {}
+    for key, value in tensors.items():
+        if key.startswith("backbone.blocks.0."):
+            key = "backbone.layer." + key.removeprefix("backbone.blocks.0.")
+        elif key not in {"embed.weight", "readout.weight", "readout.bias"}:
+            raise ValueError("unexpected v2 tensor namespace")
+        mapped[key] = value
+    # Strictly check the target schema without allocating weights from metadata.
+    with torch.device("meta"):
+        target = DABSNSequenceLM(**config)
+    target.load_state_dict(mapped, strict=True, assign=True)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as tmp:
+        staged = Path(tmp) / "converted.safetensors"
+        save_dabsn(target, staged, extra=extra)
+        inspect_dabsn(staged)
+        os.link(staged, destination)
+    return artifact_digest(destination)
 
 
 def migrate_dabsn_checkpoint(
@@ -381,6 +494,12 @@ def migrate_dabsn_checkpoint(
     destination_path = Path(destination)
     if source_path.resolve() == destination_path.resolve():
         raise ValueError("checkpoint migration never rewrites an artifact in place")
+    from safetensors import safe_open
+    with safe_open(str(source_path), framework="pt", device="cpu") as handle:
+        header = handle.metadata() or {}
+        names = handle.keys()
+    if header.get("format") == CHECKPOINT_FORMAT and header.get("version") == "2":
+        return _migrate_single_block(source_path, destination_path, header, names)
     metadata = inspect_dabsn(source_path)
     model = load_dabsn(
         source_path,

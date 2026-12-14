@@ -493,6 +493,7 @@ class OnlineCoreFrame:
     resulting_eligibility: CoreEligibilityState | None = None
     active: bool = False
     replayed: bool = False
+    probing: bool = False
 
     def begin(self, eligibility: CoreEligibilityState) -> None:
         if self.replayed:
@@ -519,6 +520,7 @@ class OnlineLongReadFrame:
     resulting_eligibility: LongReadEligibilityState | None = None
     active: bool = False
     replayed: bool = False
+    probing: bool = False
 
     def begin(self, eligibility: LongReadEligibilityState) -> None:
         if self.replayed:
@@ -1308,7 +1310,60 @@ def _finish_gradients(core, gradients: dict) -> dict:
     return out
 
 
-def _contract_budget_trace(initial, coefficient, inputs, weights, *, low_operands=False):
+def _contract_budget_pair(first, second, coefficient, inputs, weights, *, low_operands=False,
+                          direct=None, inplace=False):
+    """Choose between larger GEMMs and leaving the two public traces in place.
+
+    Neither autotune candidate mutates its inputs. Only temporary outputs are
+    timed, so tuning neither advances eligibility nor accumulates parameter
+    credit. When ``inplace=True`` (strictly verified private ownership), the
+    selected execution path updates ``first`` and ``second`` in place to avoid
+    allocating duplicate ``[B, S, I]`` eligibility buffers.
+    """
+    import os
+
+    state = first.shape[1]
+
+    def separate(fused=False, do_inplace=False):
+        a, b = coefficient.split(state, dim=-1)
+        da, db = direct if direct is not None else (None, None)
+        fa, ga = _contract_budget_trace(first, a, inputs, weights, low_operands=low_operands,
+                                        fused=fused, direct=da, inplace=do_inplace)
+        fb, gb = _contract_budget_trace(second, b, inputs, weights, low_operands=low_operands,
+                                        fused=fused, direct=db, inplace=do_inplace)
+        return fa, fb, ga, gb
+
+    def packed():
+        repeated = tuple(t.repeat(*([1] * (t.ndim - 1)), 2) for t in weights)
+        final, grad = _contract_budget_trace(
+            torch.cat((first, second), dim=1), coefficient, inputs, repeated,
+            low_operands=low_operands, direct=None if direct is None else torch.cat(direct, dim=-1),
+        )
+        return (final[:, :state].contiguous(), final[:, state:].contiguous(),
+                grad[:state], grad[state:])
+
+    mode = os.environ.get("DABSN_CORE_TRACE_LAYOUT", "auto")
+    if first.is_cuda and not torch.compiler.is_compiling():
+        from .kernels import autotune
+
+        eligible = (0 < first.shape[0] <= 128 and 0 < first.shape[1] * first.shape[2] < 2**31
+                    and first.is_contiguous() and second.is_contiguous()
+                    and first.dtype == second.dtype == torch.float32)
+        if mode == "auto":
+            key = ("core_trace_v2", *first.shape, coefficient.shape[1], inputs.stride(),
+                   eligible, low_operands, direct is not None, torch.get_float32_matmul_precision())
+            # Probes MUST run with do_inplace=False so autotuning never mutates inputs.
+            candidates = {"separate": lambda: separate(False, False), "packed": packed}
+            if eligible:
+                candidates["fused"] = lambda: separate(True, False)
+            mode = autotune.choose(key, first.device, candidates)
+        if mode == "fused" and eligible:
+            return separate(True, inplace)
+    return separate(False, inplace) if mode == "separate" else packed()
+
+
+def _contract_budget_trace(initial, coefficient, inputs, weights, *, low_operands=False, fused=False,
+                           direct=None, inplace=False):
     """Touch a full matrix trace once per chunk, not once per time step.
 
     The summed rank-one updates are BLAS matrix products. No division by a
@@ -1322,17 +1377,30 @@ def _contract_budget_trace(initial, coefficient, inputs, weights, *, low_operand
     # accumulated into it in place: out-of-place ``baddbmm`` copies its input
     # into the result before the same beta=1 GEMM, so this skips one full
     # read and write of the [B, S, I] trace with identical arithmetic.
-    final = initial * final_multiplier.unsqueeze(-1)
-    gradient = torch.bmm(
-        boundary_response.transpose(0, 1).unsqueeze(1),
-        initial.transpose(0, 1),
-    ).squeeze(1)
+    if fused:
+        from .kernels.core_online_replay import trace_boundary
+        final, gradient = trace_boundary(initial, boundary_response, final_multiplier, inplace=inplace)
+    elif inplace:
+        gradient = torch.bmm(
+            boundary_response.transpose(0, 1).unsqueeze(1),
+            initial.transpose(0, 1),
+        ).squeeze(1)
+        initial.mul_(final_multiplier.unsqueeze(-1))
+        final = initial
+    else:
+        final = initial * final_multiplier.unsqueeze(-1)
+        gradient = torch.bmm(
+            boundary_response.transpose(0, 1).unsqueeze(1),
+            initial.transpose(0, 1),
+        ).squeeze(1)
     if low_operands:
+        if direct is not None:
+            raise ValueError("combined direct credit requires full-precision operands")
         bf = torch.bfloat16
         a_final = (coefficient * suffix).transpose(1, 2).to(bf)
         b_final = inputs.to(bf)
         a_grad = (coefficient * future_response).reshape(batch * steps, state).T.to(bf)
-        b_grad = inputs.reshape(batch * steps, inputs.shape[-1]).to(bf)
+        b_grad = b_final.reshape(batch * steps, inputs.shape[-1])
         if final.is_cuda:
             from .kernels.bmm16 import bmm16
 
@@ -1355,8 +1423,12 @@ def _contract_budget_trace(initial, coefficient, inputs, weights, *, low_operand
             gradient.addmm_(a_grad.float(), b_grad.float())
         return final.contiguous(), gradient
     final.baddbmm_((coefficient * suffix).transpose(1, 2), inputs)
+    # Both gradient contributions have the same right operand. Only the
+    # gradient uses current-step credit. The carried state is unchanged.
+    factors = (coefficient * future_response if direct is None
+               else torch.addcmul(direct, coefficient, future_response))
     gradient.addmm_(
-        (coefficient * future_response).reshape(batch * steps, state).T,
+        factors.reshape(batch * steps, state).T,
         inputs.reshape(batch * steps, inputs.shape[-1]),
     )
     return final.contiguous(), gradient
@@ -1545,6 +1617,9 @@ class _OnlineCoreAutogradBoundary(torch.autograd.Function):
         ctx.parameter_count = len(parameters)
         ctx.native_cpu = native_cpu
         ctx.native_cuda = native_cuda
+        if native_cuda:
+            from .kernels.core_persistent import _ONLINE_OPERANDS
+            ctx.operand_cache = _ONLINE_OPERANDS.get()
         return (
             result.trajectory,
             result.novelty,
@@ -1597,13 +1672,15 @@ class _OnlineCoreAutogradBoundary(torch.autograd.Function):
             )
         elif ctx.native_cuda:
             from .kernels.triton import cuda_core_online_replay
+            from .kernels.core_persistent import online_operand_scope
 
-            eligibility, parameter_gradients, input_gradient = cuda_core_online_replay(
-                ctx.core,
-                ctx.tape,
-                signals,
-                ctx.eligibility,
-            )
+            with online_operand_scope(None if ctx.frame.probing else ctx.operand_cache):
+                eligibility, parameter_gradients, input_gradient = cuda_core_online_replay(
+                    ctx.core,
+                    ctx.tape,
+                    signals,
+                    ctx.eligibility,
+                )
         else:
             eligibility, parameter_gradients, input_gradient = core_online_replay_reference(
                 ctx.core,
@@ -1611,7 +1688,8 @@ class _OnlineCoreAutogradBoundary(torch.autograd.Function):
                 signals,
                 ctx.eligibility,
             )
-        ctx.frame.complete(eligibility)
+        if not ctx.frame.probing:
+            ctx.frame.complete(eligibility)
         ordered_parameter_gradients = tuple(
             parameter_gradients[parameter] for parameter in _core_parameter_tuple(ctx.core)
         )
@@ -1711,10 +1789,22 @@ def _find_online_module(model, predicate):
 
 
 def _online_backbone(model):
-    backbone = _find_online_module(model, lambda candidate: callable(getattr(candidate, "validate_online", None)))
+    from .capacity import DABSNCapacitySubsystem
+    from .model import DABSNBackbone, DABSNBlock
+
+    backbone = _find_online_module(model, lambda candidate: isinstance(candidate, DABSNBackbone))
+    if backbone is not None and isinstance(model, DABSNBackbone):
+        return backbone
+    modules = tuple(model.modules()) if isinstance(model, torch.nn.Module) else ()
+    blocks = [m for m in modules if isinstance(m, DABSNBlock)]
+    if len(blocks) != 1:
+        raise TypeError("online temporal state requires exactly one DABSNBlock")
+    block = blocks[0]
+    if any(isinstance(m, DABSNCapacitySubsystem) and m is not block.capacity_module for m in modules):
+        raise ValueError("online credit for standalone Capacity requires cross-chunk input credit")
     if backbone is None:
-        raise TypeError("online temporal state requires a model with a canonical DABSN backbone")
-    return backbone
+        backbone = next((m for m in modules if isinstance(m, DABSNBackbone)), None)
+    return block if backbone is None else backbone
 
 
 def _online_engram(model):
@@ -1727,10 +1817,29 @@ def _online_engram(model):
 def _online_blocks(model) -> tuple:
     backbone = _online_backbone(model)
     from .model import DABSNBlock
+    if isinstance(backbone, DABSNBlock):
+        return (backbone,)
     layer = backbone.layer
     while not isinstance(layer, DABSNBlock) and hasattr(layer, "module"):
         layer = layer.module
     return (layer,)
+
+
+def _capacity_contract(block):
+    if block.capacity_module is None:
+        return {}
+    if block.capacity_behind:
+        raise ValueError("behind Capacity requires BPTT")
+    contract = asdict(block.capacity_module.config)
+    contract.pop("placement")
+    return contract
+
+
+def _initial_capacity(block, batch, device, recurrent_dtype, eligibility_dtype):
+    recurrent, eligibility = block.capacity_module.initial_online_state(
+        batch, device=device, recurrent_dtype=recurrent_dtype, eligibility_dtype=eligibility_dtype
+    )
+    return recurrent, eligibility
 
 
 def initial_online_temporal_state(
@@ -1777,9 +1886,8 @@ def initial_online_temporal_state(
         capacity_recurrent = {}
         capacity_eligibility = {}
         if getattr(block, "capacity_module", None) is not None:
-            capacity_recurrent, capacity_eligibility = block.capacity_module.initial_online_state(
-                batch, device=device, recurrent_dtype=dtype, eligibility_dtype=eligibility_dtype
-            )
+            capacity_recurrent, capacity_eligibility = _initial_capacity(
+                block, batch, device, dtype, eligibility_dtype)
         layers.append(
             OnlineLayerState(
                 core_recurrent=core_recurrent,
@@ -1798,7 +1906,7 @@ def initial_online_temporal_state(
                 ),
                 capacity_recurrent=capacity_recurrent,
                 capacity_eligibility=capacity_eligibility,
-                capacity_contract=asdict(block.capacity_module.config) if block.capacity_module is not None else {},
+                capacity_contract=_capacity_contract(block),
             )
         )
     return OnlineTemporalState(
@@ -1983,7 +2091,7 @@ def load_online_temporal_state(
         if capacity_contract:
             capacity_contract.setdefault("capacity_ratio", None)
             capacity_contract.setdefault("activation", "tanh")
-        expected_capacity_contract = asdict(block.capacity_module.config) if block.capacity_module is not None else {}
+        expected_capacity_contract = _capacity_contract(block)
         if capacity_contract != expected_capacity_contract:
             raise ValueError(f"online Capacity contract does not match layer {index}")
         core_recurrent_raw = _checkpoint_sequence(
@@ -2380,6 +2488,8 @@ def prepare_online_temporal_state(
     blocks = _online_blocks(model)
     layers: list[OnlineLayerState] = []
     for block, layer in zip(blocks, state.layers):
+        if block.capacity_behind or layer.capacity_contract.get("placement") == "behind":
+            raise ValueError("behind Capacity requires BPTT")
         fresh_core = tuple(
             value.detach()
             for value in block.core.initial_state(
@@ -2413,10 +2523,8 @@ def prepare_online_temporal_state(
         if getattr(block, "capacity_module", None) is not None:
             recurrent_dtype = layer.capacity_recurrent["features"].dtype
             eligibility_dtype = layer.capacity_eligibility["key"].dtype
-            fresh_capacity_recurrent, fresh_capacity_eligibility = block.capacity_module.initial_online_state(
-                state.batch_size, device=device, recurrent_dtype=recurrent_dtype,
-                eligibility_dtype=eligibility_dtype
-            )
+            fresh_capacity_recurrent, fresh_capacity_eligibility = _initial_capacity(
+                block, state.batch_size, device, recurrent_dtype, eligibility_dtype)
         if reset_all:
             layers.append(
                 OnlineLayerState(
@@ -3160,7 +3268,8 @@ class _OnlineLongReadAutogradBoundary(torch.autograd.Function):
                 output_gradient,
                 ctx.eligibility,
             )
-        ctx.frame.complete(eligibility)
+        if not ctx.frame.probing:
+            ctx.frame.complete(eligibility)
         ordered = tuple(
             parameter_gradients[parameter]
             for parameter in _long_parameter_tuple(ctx.read)

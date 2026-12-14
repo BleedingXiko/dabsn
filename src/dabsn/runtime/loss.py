@@ -119,8 +119,15 @@ class ChunkedLinearCrossEntropy(torch.autograd.Function):
         acc = ctx.acc
         n_rows, _ = hidden.shape
         scale = (grad_output / denom).to(acc)
-        weight_acc = weight.to(acc)
         autocast_dtype = ctx.autocast_dtype
+        low_grad_gemm = (
+            autocast_dtype in (torch.bfloat16, torch.float16)
+            and os.environ.get("DABSN_LOSS_FP32_GRAD_PRODUCTS", "0") != "1"
+        )
+        weight_op = weight.to(autocast_dtype) if low_grad_gemm else weight.to(acc)
+        use_bmm16 = low_grad_gemm and hidden.is_cuda
+        if use_bmm16:
+            from ..kernels.bmm16 import bmm16
 
         grad_hidden = torch.empty_like(hidden)
         grad_weight = torch.zeros_like(weight, dtype=acc)
@@ -149,9 +156,28 @@ class ChunkedLinearCrossEntropy(torch.autograd.Function):
                 probs = probs * valid.to(probs.dtype).unsqueeze(-1) * scale
             if grad_bias is not None:
                 grad_bias += probs.sum(dim=0)
-            with torch.autocast(hidden.device.type, enabled=False):
-                grad_hidden[start:stop] = (probs @ weight_acc).to(hidden.dtype)
-                grad_weight += probs.transpose(0, 1) @ hid_c.to(acc)
+            if low_grad_gemm:
+                # Follow the forward autocast policy (matching PyTorch's
+                # F.cross_entropy(F.linear(x, w, b).float(), y)), keeping
+                # softmax and grad_weight accumulation in FP32.
+                probs_op = probs.to(autocast_dtype)
+                hid_op = hid_c if hid_c.dtype == autocast_dtype else hid_c.to(autocast_dtype)
+                with torch.autocast(hidden.device.type, enabled=False):
+                    grad_hidden[start:stop] = torch.mm(probs_op, weight_op).to(hidden.dtype)
+                    if use_bmm16:
+                        bmm16(
+                            probs_op.transpose(0, 1).unsqueeze(0),
+                            hid_op.unsqueeze(0),
+                            op_dtype=autocast_dtype,
+                            out=grad_weight.unsqueeze(0),
+                            accumulate=True,
+                        )
+                    else:
+                        grad_weight += torch.mm(probs_op.transpose(0, 1), hid_op).to(acc)
+            else:
+                with torch.autocast(hidden.device.type, enabled=False):
+                    grad_hidden[start:stop] = (probs @ weight_op).to(hidden.dtype)
+                    grad_weight += probs.transpose(0, 1) @ hid_c.to(acc)
 
         grad_weight = grad_weight.to(weight.dtype)
         if grad_bias is not None:

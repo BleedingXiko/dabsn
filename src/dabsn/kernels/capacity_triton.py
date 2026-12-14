@@ -653,7 +653,7 @@ def _choose_group_cfg(op: str, device, lowp: int, dim0: int, dim1: int, work: in
     from . import autotune
 
     default_cfg = GROUP_CONFIG[op]
-    if not autotune.enabled():
+    if not autotune.enabled() and autotune.manual("capacity_" + op) is None:
         return default_cfg
     candidates = dict(_GROUP_TILE_CANDIDATES[op])
     if lowp and dim0 >= 256:

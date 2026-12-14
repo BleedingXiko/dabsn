@@ -335,6 +335,34 @@ def _split_raw_decode(q, w, krow, nrow, pos, ck, kb, cq, scal):
     return out
 
 
+def _decode_values(launch, device, b, r, n, h, bn, ht, layout):
+    """Time the value product including the final reduction. Never allocate
+    more partial outputs than the original two-wave schedule."""
+    from . import autotune
+    from ._arch import sm_count
+
+    maximum = max(1, min(triton.cdiv(n, bn), triton.cdiv(2 * sm_count(device), b * ht)))
+
+    def run(count):
+        span = triton.cdiv(triton.cdiv(n, count), bn) * bn
+        spans = triton.cdiv(n, span)
+        part = torch.empty((spans, b, r, h), device=device, dtype=torch.float32)
+        with torch.cuda.device(device):
+            launch(part, spans, span)
+        return part[0] if spans == 1 else part.sum(0)
+
+    if maximum <= 1 or torch.compiler.is_compiling() or (
+        not autotune.enabled() and autotune.manual("read_decode_values") is None
+    ):
+        return run(maximum)
+    key = ("read_decode_values", layout, b, r, autotune.bucket(n), h, bn, maximum)
+    choices = {"full": lambda: run(maximum), "single": lambda: run(1)}
+    if maximum > 2:
+        choices["half"] = lambda: run((maximum + 1) // 2)
+    selected = autotune.choose(key, device, choices)
+    return choices.get(selected, choices["full"])()
+
+
 def _decode_core(q: Tensor, w: Tensor, vn: Tensor, krow: Tensor, nrow: Tensor, pos: Tensor,
                  ck: Tensor, kb: Tensor, cq: Tensor, scal: Tensor, op,
                  inverse_norm: Tensor | None = None) -> Tensor:
@@ -343,7 +371,6 @@ def _decode_core(q: Tensor, w: Tensor, vn: Tensor, krow: Tensor, nrow: Tensor, p
     q [B,R,H] normalized FP32 queries; w/vn bank rows read through krow/nrow
     (vn may be w itself); pos [B,N] relative positions (INVALID = not visible);
     ck [B,N,4], kb [B,N], cq [B,R,4] FP32; scal = (scale, sg, pg, ig, cg)."""
-    from ._arch import sm_count
     from .read_chunk_glue import forward_glue
 
     B, R, H = q.shape
@@ -364,18 +391,15 @@ def _decode_core(q: Tensor, w: Tensor, vn: Tensor, krow: Tensor, nrow: Tensor, p
             INP=inp, BQ=BQ, BN=BN_S, BH=BH_S, PREPARED=inverse_norm is not None, num_warps=4)
     wsp, wi, _ = forward_glue(raw, kb, cq, ck, pos, scal, 0, R, True, out_dtype=op)
     BH_V, BN_V = 64, 64
-    target = 2 * sm_count(device)
     ht = triton.cdiv(H, BH_V)
-    spans = max(1, min(triton.cdiv(N, BN_V), triton.cdiv(target, B * ht)))
-    span = triton.cdiv(triton.cdiv(N, spans), BN_V) * BN_V
-    spans = triton.cdiv(N, span)
-    part = torch.empty((spans, B, R, H), device=device, dtype=torch.float32)
-    with torch.cuda.device(device):
+
+    def launch(part, spans, span):
         _values_kernel[(B, ht, spans)](
             wsp, wi, w, vn, krow, nrow, part, B, R, N, H, span, w.stride(0), w.stride(1),
             krow.stride(0), vn.stride(0), vn.stride(1), USE16=op is not None, OP=top, INP=inp,
             BQ=BQ, BN=BN_V, BH=BH_V, num_warps=4)
-    return part[0] if spans == 1 else part.sum(0)
+    layout = ("bank", str(op), inp, str(w.dtype), w is vn, inverse_norm is not None)
+    return _decode_values(launch, device, B, R, N, H, BN_V, ht, layout)
 
 
 def _scal(scale, short_gain, pad_gain, induct_gain, cocktail_gain) -> Tensor:
@@ -477,7 +501,6 @@ def prepared_read_decode(query: Tensor, query_cocktail: Tensor, query_starts: Te
         ptrs = (_page_ptrs(pages, query.device)
                 if os.environ.get("DABSN_PREPARED_ZERO_COPY", "1") == "1" else None)
     if ptrs is not None:
-        from ._arch import sm_count
         from .read_chunk_glue import forward_glue
 
         P = int(pages[0].write.shape[1])
@@ -506,17 +529,14 @@ def prepared_read_decode(query: Tensor, query_cocktail: Tensor, query_starts: Te
                 WT=wt, INP=inp, BQ=BQ, BN=BN, BH=BH, num_warps=4)
         scal = _scal(scale, short_gain, pad_gain, induct_gain, cocktail_gain)
         wsp, wi, _ = forward_glue(raw, kb, cq, ck, pos, scal, 0, R, True, out_dtype=None)
-        target = 2 * sm_count(device)
         ht = triton.cdiv(H, BH)
-        spans = max(1, min(nt, triton.cdiv(target, B * ht)))
-        span = triton.cdiv(triton.cdiv(N, spans), BN) * BN
-        spans = triton.cdiv(N, span)
-        part = torch.empty((spans, B, R, H), device=device, dtype=torch.float32)
-        with torch.cuda.device(device):
+
+        def launch(part, spans, span):
             _paged_values_kernel[(B, ht, spans)](
                 wsp, wi, ptrs, part, B, R, N, H, P, span, WT=wt, INP=inp, BQ=BQ, BN=BN, BH=BH,
                 num_warps=4)
-        out = part[0] if spans == 1 else part.sum(0)
+        layout = ("paged", P, str(w_dtype), inp)
+        out = _decode_values(launch, device, B, R, N, H, BN, ht, layout)
         return out.to(query.dtype)
 
     batch, rows, hidden = query.shape

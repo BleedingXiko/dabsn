@@ -103,8 +103,12 @@ def _choose_bmm16_tile(a: Tensor, b: Tensor, out: Tensor, op_dtype: torch.dtype,
     from . import autotune
 
     default_tile = _tile(Bt, M, N, K)
-    if (_FORCED_TILE is not None or not autotune.enabled()
-            or torch.cuda.is_current_stream_capturing()):
+    if _FORCED_TILE is not None:
+        return default_tile
+    pinned = autotune.manual("bmm16")
+    if pinned is not None:
+        return _BMM16_TILE_MAP[pinned]
+    if not autotune.enabled() or torch.cuda.is_current_stream_capturing():
         return default_tile
     key = ("bmm16_tile", str(op_dtype), _bmm16_bucket(M), _bmm16_bucket(N), _bmm16_bucket(K))
     # Use a scratch output buffer during measurement so accumulate=True never mutates caller's out.
